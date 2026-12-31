@@ -25,7 +25,6 @@
 //!   - `SILICAVM_SEED=<u64>`           : Deterministic synthetic identity seed.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -684,20 +683,50 @@ fn read_guest_page(mem: &GuestMemory, pa: u64, buf: &mut [u8; 4096]) -> bool {
     mem.read_exact_at_addr(buf, GuestAddress(pa)).is_ok()
 }
 
-/// Fast 128-bit page content fingerprint (two independent 64-bit mixing lanes) used to
-/// detect CPU/GPU page mutations without allocating or copying a multi-100 MiB snapshot.
+/// Fast 4-lane SIMD-friendly 256-bit page fingerprint (4 independent 64-bit lanes inside
+/// the inner loop so LLVM auto-vectorizes to AArch64 NEON at full DRAM bandwidth).
 #[inline]
-fn hash_page_128(data: &[u8]) -> (u64, u64) {
-    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
-    for chunk in data.chunks_exact(8) {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
-        h0 = (h0 ^ w).wrapping_mul(0x0000_0100_0000_01b3);
-        h1 = h1
-            .rotate_left(13)
-            .wrapping_add(w.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+fn hash_page_256_fast(data: &[u8]) -> [u64; 4] {
+    let mut a0: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut a1: u64 = 0xbf58_476d_1ce4_e5b9;
+    let mut a2: u64 = 0x94d0_49bb_1331_11eb;
+    let mut a3: u64 = 0xd6e8_feb8_6659_fd93;
+    for chunk in data.chunks_exact(32) {
+        let w0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(chunk[24..32].try_into().unwrap());
+        a0 = a0.rotate_left(13).wrapping_add(w0);
+        a1 = a1.rotate_left(17).wrapping_add(w1);
+        a2 = a2.rotate_left(23).wrapping_add(w2);
+        a3 = a3.rotate_left(29).wrapping_add(w3);
     }
-    (h0, h1)
+    [
+        a0 ^ a2.rotate_left(31),
+        a1 ^ a3.rotate_left(27),
+        a2 ^ a0.rotate_left(19),
+        a3 ^ a1.rotate_left(11),
+    ]
+}
+
+/// Ensure the physical SM8750 OLED panel backlight is actively lit after `DRM_IOCTL_MODE_SETCRTC`
+/// (Samsung SDE resets `actual_brightness=0` across `dsi_panel_disable`/`enable` and only sends
+/// `ss_brightness_dcs` when a changed value is written to `panel0-backlight/brightness`).
+fn ensure_host_backlight_on() {
+    const BL_PATH: &str = "/sys/class/backlight/panel0-backlight/brightness";
+    const SAVED_PATH: &str = "/data/local/tmp/silicavm/host_brightness.saved";
+    let saved = std::fs::read_to_string(SAVED_PATH)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let cur = std::fs::read_to_string(BL_PATH)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let target = saved.max(cur).clamp(1800, 6000);
+    // Write `target - 1` then `target` so the Linux backlight driver always invokes update_status.
+    let _ = std::fs::write(BL_PATH, format!("{}\n", target.saturating_sub(1)));
+    let _ = std::fs::write(BL_PATH, format!("{target}\n"));
 }
 
 type DisplayMailbox = Arc<(
@@ -925,9 +954,13 @@ impl MdssDisplayAdapter {
 
                     match flip_res {
                         Ok(()) => {
+                            let was_inactive = active_mode_ubwc.is_none();
                             presented_ubwc = true;
                             active_mode_ubwc = Some(true);
                             presented_count += 1;
+                            if was_inactive {
+                                ensure_host_backlight_on();
+                            }
                             if has_double_buf {
                                 ubwc_back_idx ^= 1;
                             }
@@ -1260,9 +1293,8 @@ impl Suspendable for IpccGlinkAdapter {
 /// signals `gmu_hfi_evt` / `kgsl_evt` GICv3 SPIs.
 struct GpuMirrorSyncState {
     last_ttbr0: u64,
-    ro_synced: HashSet<(u64, u64, u64)>,
-    page_hashes: HashMap<u64, (u64, u64)>,
-    wr_pages: Vec<(u64, u64, (u64, u64))>,
+    page_hashes: HashMap<u64, [u64; 4]>,
+    wr_pages: Vec<(u64, u64, [u64; 4])>,
     submit_count: u64,
 }
 
@@ -1270,7 +1302,6 @@ impl Default for GpuMirrorSyncState {
     fn default() -> Self {
         Self {
             last_ttbr0: 0,
-            ro_synced: HashSet::new(),
             page_hashes: HashMap::with_capacity(8192),
             wr_pages: Vec::with_capacity(8192),
             submit_count: 0,
@@ -1374,7 +1405,6 @@ impl AdrenoGpuAdapter {
         let same_ttbr0 = sync_st.last_ttbr0 == pt_ttbr0;
         if !same_ttbr0 {
             sync_st.last_ttbr0 = pt_ttbr0;
-            sync_st.ro_synced.clear();
             sync_st.page_hashes.clear();
         }
 
@@ -1387,58 +1417,65 @@ impl AdrenoGpuAdapter {
             }
         }
 
-        // Incremental copy-in using 128-bit page hashes (avoids rewriting unchanged pages
-        // and completely eliminates the old multi-100 MiB `pre_exec_snap` copy).
+        // Zero-copy GuestMemory slice copy-in:
+        //  - GPU-RO (`!wr`) pages can STILL be written by the guest CPU (PM4 IBs, uniforms,
+        //    texture uploads), so we ALWAYS compare against guest RAM (NEON memcmp) and copy
+        //    any changed pages, while skipping them completely on GPU writeback.
+        //  - GPU-RW (`wr`) pages use a 4-lane NEON-vectorizable 256-bit fingerprint to skip
+        //    rewriting unchanged pages AND detect exact GPU-modified pages on writeback without
+        //    allocating a multi-100 MiB snapshot.
         let mut synced_in = 0usize;
         let mut missed = 0usize;
         let mut min_miss_va = u64::MAX;
         let mut max_miss_va = 0u64;
         sync_st.wr_pages.clear();
-        let mut page_buf = [0u8; 4096];
 
         for &(va, pa, sz, wr) in &spans {
+            let len = sz as usize;
+            let Some(dst_span) = mirror.slice_mut(va, len) else {
+                missed += len / 4096;
+                min_miss_va = min_miss_va.min(va);
+                max_miss_va = max_miss_va.max(va + sz);
+                continue;
+            };
+            let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), len) else {
+                continue;
+            };
+            // SAFETY: `vslice` is valid for `len` bytes backed by live crosvm guest RAM mmap.
+            let src_span = unsafe { std::slice::from_raw_parts(vslice.as_ptr(), len) };
+
             if !wr {
-                if same_ttbr0 && sync_st.ro_synced.contains(&(va, pa, sz)) {
-                    continue;
-                }
-                let len = sz as usize;
-                if let Some(dst) = mirror.slice_mut(va, len) {
-                    if mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok() {
-                        synced_in += len / 4096;
-                        sync_st.ro_synced.insert((va, pa, sz));
-                    }
+                if !same_ttbr0 {
+                    dst_span.copy_from_slice(src_span);
+                    synced_in += len / 4096;
                 } else {
-                    missed += (sz / 4096) as usize;
-                    min_miss_va = min_miss_va.min(va);
-                    max_miss_va = max_miss_va.max(va + sz);
+                    let mut off = 0usize;
+                    while off + 4096 <= len {
+                        let s_pg = &src_span[off..off + 4096];
+                        let d_pg = &mut dst_span[off..off + 4096];
+                        if s_pg != d_pg {
+                            d_pg.copy_from_slice(s_pg);
+                            synced_in += 1;
+                        }
+                        off += 4096;
+                    }
                 }
                 continue;
             }
 
-            let len = sz as usize;
-            if let Some(dst_span) = mirror.slice_mut(va, len) {
-                let mut off = 0usize;
-                while off + 4096 <= len {
-                    let cur_va = va + off as u64;
-                    let cur_pa = pa + off as u64;
-                    if mem
-                        .read_exact_at_addr(&mut page_buf, GuestAddress(cur_pa))
-                        .is_ok()
-                    {
-                        let h = hash_page_128(&page_buf);
-                        if !same_ttbr0 || sync_st.page_hashes.get(&cur_va) != Some(&h) {
-                            dst_span[off..off + 4096].copy_from_slice(&page_buf);
-                            sync_st.page_hashes.insert(cur_va, h);
-                            synced_in += 1;
-                        }
-                        sync_st.wr_pages.push((cur_va, cur_pa, h));
-                    }
-                    off += 4096;
+            let mut off = 0usize;
+            while off + 4096 <= len {
+                let cur_va = va + off as u64;
+                let cur_pa = pa + off as u64;
+                let s_pg = &src_span[off..off + 4096];
+                let h = hash_page_256_fast(s_pg);
+                if !same_ttbr0 || sync_st.page_hashes.get(&cur_va) != Some(&h) {
+                    dst_span[off..off + 4096].copy_from_slice(s_pg);
+                    sync_st.page_hashes.insert(cur_va, h);
+                    synced_in += 1;
                 }
-            } else {
-                missed += (sz / 4096) as usize;
-                min_miss_va = min_miss_va.min(va);
-                max_miss_va = max_miss_va.max(va + sz);
+                sync_st.wr_pages.push((cur_va, cur_pa, h));
+                off += 4096;
             }
         }
         let in_us = t_start.elapsed().as_micros();
@@ -1462,14 +1499,17 @@ impl AdrenoGpuAdapter {
         let gpu_us = t_gpu.elapsed().as_micros();
 
         // Diff-only writeback: hash each writable 4 KiB page in the host mirror and write back
-        // ONLY pages whose 128-bit fingerprint changed during GPU execution.
+        // ONLY pages whose 256-bit fingerprint changed during GPU execution.
         let t_out = Instant::now();
         let mut synced_out = 0usize;
         for &(va, pa, pre_h) in &sync_st.wr_pages {
             if let Some(src) = mirror.slice(va, 4096) {
-                let post_h = hash_page_128(src);
+                let post_h = hash_page_256_fast(src);
                 if post_h != pre_h {
-                    if mem.write_all_at_addr(src, GuestAddress(pa)).is_ok() {
+                    if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), 4096) {
+                        // SAFETY: `vslice` is valid for 4096 bytes of guest RAM.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(vslice.as_mut_ptr(), 4096) };
+                        dst.copy_from_slice(src);
                         synced_out += 1;
                     }
                     sync_st.page_hashes.insert(va, post_h);
