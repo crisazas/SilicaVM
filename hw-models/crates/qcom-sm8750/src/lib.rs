@@ -37,8 +37,8 @@ pub use ipcc_glink::{
 pub use keymint_ta::Sm8750KeyMintTa;
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
 pub use mdss_sde::{
-    CommittedFrame, Sm8750MdssSde, SM8750_DPU_HW_VERSION, SM8750_DSI_CTRL_HW_VERSION,
-    SM8750_MDSS_BASE, SM8750_MDSS_SIZE,
+    CommittedFrame, MdssIrqBankState, Sm8750MdssSde, SM8750_DPU_HW_VERSION,
+    SM8750_DSI_CTRL_HW_VERSION, SM8750_MDSS_BASE, SM8750_MDSS_SIZE,
 };
 pub use mink_qtee::{MinkInvokeTrace, Sm8750MinkQtee};
 pub use qsee_smc::{

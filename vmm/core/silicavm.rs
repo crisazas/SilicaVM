@@ -742,7 +742,8 @@ struct MdssDisplayAdapter {
     inner: Sm8750MdssSde,
     mem: GuestMemory,
     smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
-    irq_evt: Option<IrqEdgeEvent>,
+    irq_evt: Option<Arc<IrqEdgeEvent>>,
+    irq_banks: Arc<std::sync::Mutex<qcom_sm8750::MdssIrqBankState>>,
     last_seq: u64,
     last_cb_idx: Option<usize>,
     trace_budget: u32,
@@ -756,6 +757,42 @@ impl MdssDisplayAdapter {
         smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
         irq_evt: Option<IrqEdgeEvent>,
     ) -> Self {
+        let irq_evt = irq_evt.map(Arc::new);
+        let irq_banks = inner.irq_state_handle();
+
+        // Hardware 120 Hz VSYNC/TE ticker (`8333 us` period): delivers `INTF_TEAR_RD_PTR` /
+        // `INTF_VSYNC` / `PP_RD_PTR` IRQs whenever guest `msm_drm` has VSYNC enabled, eliminating
+        // the 100 ms `wait_for_vblank` / `wait_for_wr_ptr` timeouts that previously capped UI at 10 FPS.
+        if let Some(ref evt) = irq_evt {
+            let vsync_banks = Arc::clone(&irq_banks);
+            let vsync_evt = Arc::clone(evt);
+            let _ = std::thread::Builder::new()
+                .name("silicavm-vsync".to_string())
+                .spawn(move || {
+                    const PERIOD: std::time::Duration = std::time::Duration::from_micros(8333);
+                    let mut next_tick = Instant::now() + PERIOD;
+                    loop {
+                        let now = Instant::now();
+                        if next_tick > now {
+                            std::thread::sleep(next_tick - now);
+                        }
+                        next_tick += PERIOD;
+                        let now2 = Instant::now();
+                        if next_tick + PERIOD < now2 {
+                            next_tick = now2 + PERIOD;
+                        }
+                        let should_pulse = vsync_banks
+                            .lock()
+                            .ok()
+                            .map(|mut st| st.raise_vsync())
+                            .unwrap_or(false);
+                        if should_pulse {
+                            let _ = vsync_evt.trigger();
+                        }
+                    }
+                });
+        }
+
         let present_enabled = std::env::var("SILICAVM_DISPLAY_PRESENT")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -780,6 +817,8 @@ impl MdssDisplayAdapter {
                                     Arc::new((std::sync::Mutex::new(None), Condvar::new()));
                                 let mb_worker = Arc::clone(&mb);
                                 let mem_worker = mem.clone();
+                                let banks_worker = Arc::clone(&irq_banks);
+                                let evt_worker = irq_evt.clone();
                                 let _ = std::thread::Builder::new()
                                     .name("silicavm-display".to_string())
                                     .spawn(move || {
@@ -789,6 +828,8 @@ impl MdssDisplayAdapter {
                                             drm,
                                             panel,
                                             fb,
+                                            banks_worker,
+                                            evt_worker,
                                         );
                                     });
                                 Some(mb)
@@ -816,6 +857,7 @@ impl MdssDisplayAdapter {
             mem,
             smmu,
             irq_evt,
+            irq_banks,
             last_seq: 0,
             last_cb_idx: None,
             trace_budget: 16,
@@ -829,6 +871,8 @@ impl MdssDisplayAdapter {
         drm: HostDrmDisplay,
         panel: DisplayConnectorSummary,
         mut linear_fb: DumbFramebuffer,
+        irq_banks: Arc<std::sync::Mutex<qcom_sm8750::MdssIrqBankState>>,
+        irq_evt: Option<Arc<IrqEdgeEvent>>,
     ) {
         let mut host_ubwc_fbs: [Option<DumbFramebuffer>; 2] = [None, None];
         let mut ubwc_spec: Option<(u16, u16, u32, usize)> = None;
@@ -1065,12 +1109,43 @@ impl MdssDisplayAdapter {
                     }
                 }
             }
+
+            // Signal commit completion (`WR_PTR` / `PP_DONE` / `CTL_DONE`) immediately after
+            // copying & flipping the frame so guest `msm_drm` wakes in ~1.2 ms instead of 100 ms.
+            let should_pulse = irq_banks
+                .lock()
+                .ok()
+                .map(|mut st| st.raise_commit_done())
+                .unwrap_or(false);
+            if should_pulse {
+                if let Some(ref evt) = irq_evt {
+                    let _ = evt.trigger();
+                }
+            }
+        }
+    }
+
+    fn pulse_commit_done(&self) {
+        let should_pulse = self
+            .irq_banks
+            .lock()
+            .ok()
+            .map(|mut st| st.raise_commit_done())
+            .unwrap_or(false);
+        if should_pulse {
+            if let Some(ref evt) = self.irq_evt {
+                let _ = evt.trigger();
+            }
         }
     }
 
     fn scanout_committed_frame(&mut self) {
+        let kickoff = self.inner.take_ctl_kickoff_pending();
         let frame = self.inner.latest_committed_frame();
         if frame.seq == 0 || frame.seq == self.last_seq {
+            if kickoff {
+                self.pulse_commit_done();
+            }
             return;
         }
         self.last_seq = frame.seq;
@@ -1083,12 +1158,19 @@ impl MdssDisplayAdapter {
             Some((hit.0, hit.1, st.contexts[hit.0].clone()))
         });
 
+        let mut enqueued = false;
         if let Some((cb_idx, first_pa, ctx)) = translated {
             self.last_cb_idx = Some(cb_idx);
             if self.trace_budget > 0 {
                 self.trace_budget -= 1;
+                let en_summary = self
+                    .irq_banks
+                    .lock()
+                    .ok()
+                    .map(|st| st.enabled_summary())
+                    .unwrap_or_default();
                 base::info!(
-                    "[silicavm-mdss] commit #{} pipe={:#x} iova={:#x} meta={:#x} {}x{} stride={} fmt={:#x} ubwc={} pa={:#x}",
+                    "[silicavm-mdss] commit #{} pipe={:#x} iova={:#x} meta={:#x} {}x{} stride={} fmt={:#x} ubwc={} pa={:#x} irq_en={:x?}",
                     frame.seq,
                     frame.pipe_base,
                     frame.iova,
@@ -1098,7 +1180,8 @@ impl MdssDisplayAdapter {
                     frame.stride,
                     frame.format,
                     frame.ubwc_enabled,
-                    first_pa
+                    first_pa,
+                    en_summary
                 );
             }
             if let Some(ref mb) = self.mailbox {
@@ -1106,12 +1189,13 @@ impl MdssDisplayAdapter {
                 if let Ok(mut slot) = lock.lock() {
                     *slot = Some((frame, ctx));
                     cvar.notify_one();
+                    enqueued = true;
                 }
             }
         }
 
-        if let Some(ref evt) = self.irq_evt {
-            let _ = evt.trigger();
+        if !enqueued {
+            self.pulse_commit_done();
         }
     }
 }

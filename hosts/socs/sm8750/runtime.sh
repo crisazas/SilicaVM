@@ -374,12 +374,13 @@ start_thermal_watchdog_guard() {
       b_l1=43000; b_l2=46000; b_l3=48000; b_shut=50000
       ;;
     *)
-      # auto / balanced: ~85% peak Oryon speed at half the thermal budget
-      l0_p0=2688000; l0_p6=3340800; l0_gpu=832
-      l1_p0=2400000; l1_p6=2841600; l1_gpu=607
-      l2_p0=1958400; l2_p6=2400000; l2_gpu=443
-      l3_p0=1516800; l3_p6=1920000; l3_gpu=350
-      b_l1=42000; b_l2=45000; b_l3=47500; b_shut=50000
+      # auto / balanced (tuned for Zero-Copy VBO): full native Oryon speed below 43C,
+      # smoothly stepping down only when battery actually warms up.
+      l0_p0=3532800; l0_p6=4473600; l0_gpu=1100
+      l1_p0=2918400; l1_p6=3513600; l1_gpu=832
+      l2_p0=2400000; l2_p6=2841600; l2_gpu=607
+      l3_p0=1795200; l3_p6=2256000; l3_gpu=443
+      b_l1=43000; b_l2=45500; b_l3=48000; b_shut=50000
       ;;
   esac
 
@@ -1346,6 +1347,7 @@ cmd_start() {
 
   setsid "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" </dev/null >"${vmm_log_file}" 2>&1 &
   local vm_pid="$!"
+  renice -n -5 "${vm_pid}" >/dev/null 2>&1 || true
   echo "${vm_pid}" > "${PID_FILE}"
   echo "${run_label}" > "${ACTIVE_INST_FILE}"
   rm -f "${SKIP_RESTORE_FLAG}" 2>/dev/null || true

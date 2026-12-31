@@ -77,7 +77,135 @@ const DSI_HW_VERSION: u64 = 0x000;
 const DSI_STATUS: u64 = 0x00c;
 const DSI_CMD_MODE_DMA_SW_TRIGGER: u64 = 0x090;
 const DSI_INT_CTRL: u64 = 0x110;
+const MDSS_INTR_MDP_BIT: u32 = 1 << 0;
 const MDSS_INTR_DSI0_BIT: u32 = 1 << 4;
+
+// DPU v12.0 (`SM8750`) MDP/INTF interrupt bank masks verified against stock `msm_drm.ko`:
+//  - MDP_INTR (`0x1010` EN / `0x1014` STATUS / `0x1018` CLR):
+//      PP_DONE(1..4) = bits 8..11, PP_WR_PTR(1..9) = bits 13,17,21,25,27,29,31
+//      PP_RD_PTR(1..9) = bits 12,16,20,24,26,28,30
+//  - MDP_INTR2 (`0x1008` EN / `0x100c` STATUS / `0x102c` CLR):
+//      CTL_DONE(1..6) = bits 0..5, CTL_START(1..6) = bits 9..13,23, PP_DONE(5..6) = bits 30..31
+//  - INTF_x (`+0x1c0` EN / `+0x1c4` STATUS / `+0x1c8` CLR):
+//      INTF_VSYNC = bit 1, PP_RD_PTR = bit 9 (excludes bit 0 INTF_UNDERRUN!)
+//  - INTF_x_TEAR (`+0x41c` EN / `+0x420` STATUS / `+0x424` CLR):
+//      AUTO_REF = bit 0, WR_PTR = bit 1, SYNC_WR_PTR = bit 4
+//      RD_PTR = bit 2, LINE_COUNT = bit 6 (excludes bit 3 TEAR_CHECK_ERR!)
+const MDP_INTR_EN_OFF: u64 = 0x1010;
+const MDP_INTR_STATUS_OFF: u64 = 0x1014;
+const MDP_INTR_CLEAR_OFF: u64 = 0x1018;
+const MDP_INTR2_EN_OFF: u64 = 0x1008;
+const MDP_INTR2_STATUS_OFF: u64 = 0x100c;
+const MDP_INTR2_CLEAR_OFF: u64 = 0x102c;
+
+const MASK_MDP_INTR_COMMIT: u32 = 0xaaaa_2f00;
+const MASK_MDP_INTR_VSYNC: u32 = 0x5555_1000;
+const MASK_MDP_INTR2_COMMIT: u32 = 0xc080_3e3f;
+const MASK_INTF_VSYNC: u32 = 0x0000_0202;
+const MASK_INTF_TEAR_COMMIT: u32 = 0x0000_0013;
+const MASK_INTF_TEAR_VSYNC: u32 = 0x0000_0044;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntrRegRole {
+    En,
+    Status,
+    Clear,
+}
+
+fn classify_mdp_intr_reg(reg: u64) -> Option<(u64, IntrRegRole, u32, u32)> {
+    match reg {
+        MDP_INTR_EN_OFF => Some((MDP_INTR_EN_OFF, IntrRegRole::En, MASK_MDP_INTR_COMMIT, MASK_MDP_INTR_VSYNC)),
+        MDP_INTR_STATUS_OFF => Some((MDP_INTR_EN_OFF, IntrRegRole::Status, MASK_MDP_INTR_COMMIT, MASK_MDP_INTR_VSYNC)),
+        MDP_INTR_CLEAR_OFF => Some((MDP_INTR_EN_OFF, IntrRegRole::Clear, MASK_MDP_INTR_COMMIT, MASK_MDP_INTR_VSYNC)),
+        MDP_INTR2_EN_OFF => Some((MDP_INTR2_EN_OFF, IntrRegRole::En, MASK_MDP_INTR2_COMMIT, 0)),
+        MDP_INTR2_STATUS_OFF => Some((MDP_INTR2_EN_OFF, IntrRegRole::Status, MASK_MDP_INTR2_COMMIT, 0)),
+        MDP_INTR2_CLEAR_OFF => Some((MDP_INTR2_EN_OFF, IntrRegRole::Clear, MASK_MDP_INTR2_COMMIT, 0)),
+        r if (0x02000..0x90000).contains(&r) => {
+            let base = r & !0xfff;
+            match r & 0xfff {
+                0x1c0 => Some((base | 0x1c0, IntrRegRole::En, 0, MASK_INTF_VSYNC)),
+                0x1c4 => Some((base | 0x1c0, IntrRegRole::Status, 0, MASK_INTF_VSYNC)),
+                0x1c8 => Some((base | 0x1c0, IntrRegRole::Clear, 0, MASK_INTF_VSYNC)),
+                0x41c => Some((base | 0x41c, IntrRegRole::En, MASK_INTF_TEAR_COMMIT, MASK_INTF_TEAR_VSYNC)),
+                0x420 => Some((base | 0x41c, IntrRegRole::Status, MASK_INTF_TEAR_COMMIT, MASK_INTF_TEAR_VSYNC)),
+                0x424 => Some((base | 0x41c, IntrRegRole::Clear, MASK_INTF_TEAR_COMMIT, MASK_INTF_TEAR_VSYNC)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Thread-safe MDP/INTF interrupt bank state shared between `Sm8750MdssSde`, the
+/// async DRM presenter thread (raises `WR_PTR`/`PP_DONE`/`CTL_DONE` after scanout),
+/// and the 120 Hz hardware VSYNC/TE ticker thread (raises `RD_PTR`/`INTF_VSYNC`).
+#[derive(Debug, Default)]
+pub struct MdssIrqBankState {
+    en: HashMap<u64, u32>,
+    status: HashMap<u64, u32>,
+    pub vsync_count: u64,
+    pub commit_irq_count: u64,
+}
+
+impl MdssIrqBankState {
+    pub fn has_pending_mdp(&self) -> bool {
+        self.status.values().any(|&v| v != 0)
+    }
+
+    pub fn enabled_summary(&self) -> Vec<(u64, u32)> {
+        self.en
+            .iter()
+            .filter(|&(_, &m)| m != 0)
+            .map(|(&k, &m)| (k, m))
+            .collect()
+    }
+
+    /// Assert all currently enabled non-error commit-completion interrupts
+    /// (`WR_PTR`, `SYNC_WR_PTR`, `PP_DONE`, `CTL_START`, `CTL_DONE`).
+    /// Returns `true` if at least one enabled bit was asserted.
+    pub fn raise_commit_done(&mut self) -> bool {
+        let mut fired = false;
+        for (&en_reg, &en_mask) in &self.en {
+            if en_mask == 0 {
+                continue;
+            }
+            if let Some((_, _, commit_mask, _)) = classify_mdp_intr_reg(en_reg) {
+                let bits = en_mask & commit_mask;
+                if bits != 0 {
+                    *self.status.entry(en_reg).or_insert(0) |= bits;
+                    fired = true;
+                }
+            }
+        }
+        if fired {
+            self.commit_irq_count = self.commit_irq_count.wrapping_add(1);
+        }
+        fired
+    }
+
+    /// Assert all currently enabled non-error VSYNC / TE interrupts
+    /// (`INTF_TEAR_RD_PTR`, `INTF_VSYNC`, `PP_RD_PTR`, `LINE_COUNT`).
+    /// Returns `true` if at least one enabled bit was asserted.
+    pub fn raise_vsync(&mut self) -> bool {
+        let mut fired = false;
+        for (&en_reg, &en_mask) in &self.en {
+            if en_mask == 0 {
+                continue;
+            }
+            if let Some((_, _, _, vsync_mask)) = classify_mdp_intr_reg(en_reg) {
+                let bits = en_mask & vsync_mask;
+                if bits != 0 {
+                    *self.status.entry(en_reg).or_insert(0) |= bits;
+                    fired = true;
+                }
+            }
+        }
+        if fired {
+            self.vsync_count = self.vsync_count.wrapping_add(1);
+        }
+        fired
+    }
+}
 
 // DSI0 PHY/PLL @ 0x95000..0x95900 (0x0ae9_5000..0x0ae9_5900)
 const DSI0_PHY_BASE: u64 = 0x95000;
@@ -107,6 +235,8 @@ pub struct Sm8750MdssSde {
     frame_counter: u32,
     dsi_int_ctrl: u32,
     irq_pending: bool,
+    ctl_kickoff_pending: bool,
+    irq_banks: Arc<Mutex<MdssIrqBankState>>,
     last_frame: Arc<Mutex<CommittedFrame>>,
 }
 
@@ -122,13 +252,25 @@ impl Sm8750MdssSde {
             frame_counter: 1,
             dsi_int_ctrl: 0,
             irq_pending: false,
+            ctl_kickoff_pending: false,
+            irq_banks: Arc::new(Mutex::new(MdssIrqBankState::default())),
             last_frame: Arc::new(Mutex::new(CommittedFrame::default())),
         }
+    }
+
+    pub fn irq_state_handle(&self) -> Arc<Mutex<MdssIrqBankState>> {
+        Arc::clone(&self.irq_banks)
     }
 
     pub fn take_irq_pending(&mut self) -> bool {
         let was = self.irq_pending;
         self.irq_pending = false;
+        was
+    }
+
+    pub fn take_ctl_kickoff_pending(&mut self) -> bool {
+        let was = self.ctl_kickoff_pending;
+        self.ctl_kickoff_pending = false;
         was
     }
 
@@ -211,10 +353,33 @@ impl MmioDevice for Sm8750MdssSde {
 
     fn read(&mut self, offset: u64, _width: AccessWidth) -> u64 {
         let reg = offset & !3;
+        if let Some((en_reg, role, _, _)) = classify_mdp_intr_reg(reg) {
+            if let Ok(st) = self.irq_banks.lock() {
+                let val = match role {
+                    IntrRegRole::En => st.en.get(&en_reg).copied().unwrap_or(0),
+                    IntrRegRole::Status => st.status.get(&en_reg).copied().unwrap_or(0),
+                    IntrRegRole::Clear => 0,
+                };
+                return val as u64;
+            }
+        }
         let val = match reg {
             REG_MDSS_HW_VERSION | REG_MDP_HW_VERSION => SM8750_DPU_HW_VERSION,
             REG_MDSS_UBWC_DEC_HW_VERSION => 0x5000_0001, // UBWC v5.0
-            REG_MDSS_HW_INTR_STATUS => self.regs.get(&reg).copied().unwrap_or(0),
+            REG_MDSS_HW_INTR_STATUS => {
+                let mdp_bit = self
+                    .irq_banks
+                    .lock()
+                    .ok()
+                    .map(|st| if st.has_pending_mdp() { MDSS_INTR_MDP_BIT } else { 0 })
+                    .unwrap_or(0);
+                let dsi_bit = if (self.dsi_int_ctrl & 0x5555_5555) != 0 {
+                    MDSS_INTR_DSI0_BIT
+                } else {
+                    0
+                };
+                mdp_bit | dsi_bit
+            }
             r if r == DSI0_CTRL_BASE + DSI_HW_VERSION => SM8750_DSI_CTRL_HW_VERSION,
             r if r == DSI0_CTRL_BASE + DSI_STATUS => 0, // controller idle / FIFO empty
             r if r == DSI0_CTRL_BASE + DSI_INT_CTRL => self.dsi_int_ctrl,
@@ -242,6 +407,23 @@ impl MmioDevice for Sm8750MdssSde {
         let reg = offset & !3;
         let v = value as u32;
         self.regs.insert(reg, v);
+
+        // Track DPU v12 MDP/INTF interrupt enable & W1C clear registers
+        if let Some((en_reg, role, _, _)) = classify_mdp_intr_reg(reg) {
+            if let Ok(mut st) = self.irq_banks.lock() {
+                match role {
+                    IntrRegRole::En => {
+                        st.en.insert(en_reg, v);
+                    }
+                    IntrRegRole::Clear => {
+                        if let Some(cur) = st.status.get_mut(&en_reg) {
+                            *cur &= !v;
+                        }
+                    }
+                    IntrRegRole::Status => {}
+                }
+            }
+        }
 
         // Track recency of SSPP source buffer updates so active pipes beat stale unstaged pipes
         if v != 0 {
@@ -300,6 +482,7 @@ impl MmioDevice for Sm8750MdssSde {
             || reg == CTL1_BASE + CTL_FLUSH
             || reg == CTL1_SDE_BASE + CTL_FLUSH;
         if (is_ctl_start || is_ctl_flush) && v != 0 {
+            self.ctl_kickoff_pending = true;
             self.snapshot_active_plane(is_ctl_start);
             // Self-clear CTL_START/CTL_FLUSH so polling completes immediately
             self.regs.insert(reg, 0);
