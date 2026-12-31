@@ -36,8 +36,14 @@ CROSVM_SOCK="${STAGE_DIR}/crosvm.sock"
 PID_FILE="${STAGE_DIR}/crosvm.pid"
 ACTIVE_INST_FILE="${STAGE_DIR}/active_instance"
 GUARD_PID_FILE="${STAGE_DIR}/guard.pid"
+SUPERVISOR_PID_FILE="${STAGE_DIR}/supervisor.pid"
 FEEDER_PID_FILE="${STAGE_DIR}/console-feeder.pid"
 SPLITTER_PID_FILE="${STAGE_DIR}/logcat-splitter.pid"
+HOST_STATE_FILE="${STAGE_DIR}/host.state"
+ZRAM_STATE_FILE="${STAGE_DIR}/zram.state"
+STOPPED_SVCS_FILE="${STAGE_DIR}/stopped_svcs.state"
+STOPPED_HALS_FILE="${STAGE_DIR}/stopped_hals.state"
+SKIP_RESTORE_FLAG="${STAGE_DIR}/.skip-restore.once"
 SAVED_BRIGHTNESS_FILE="${STAGE_DIR}/host_brightness.saved"
 BACKLIGHT_PATH="/sys/class/backlight/panel0-backlight/brightness"
 
@@ -297,10 +303,202 @@ cmd_smoke_test() {
   echo "[OK] SM8750 pre-flight smoke test passed (non-destructive)."
 }
 
+detect_composer_svc() {
+  local c
+  for c in vendor.qti.hardware.display.composer vendor.qti.hardware.display.composer-service vendor.composer-hal-3-0 vendor.hwcomposer-3-0 vendor.hwcomposer-2-4; do
+    if [ -n "$(getprop "init.svc.${c}" 2>/dev/null || true)" ]; then
+      printf '%s' "${c}"
+      return 0
+    fi
+  done
+  getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -m1 -E 'hwcomposer|display\.composer|graphics\.composer' || true
+}
+
+save_host_state_once() {
+  [ -f "${HOST_STATE_FILE}" ] && return 0
+  local composer_svc orig_swappiness orig_vfs orig_extfrag orig_p0_gov orig_p0_max orig_p6_max gpu_hw_max
+  local orig_softdog orig_rescue orig_zygote_sec orig_zygote_next orig_acq orig_cma orig_byp
+  composer_svc="$(detect_composer_svc)"
+  orig_swappiness="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 100)"
+  orig_vfs="$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null || echo 100)"
+  orig_extfrag="$(cat /proc/sys/vm/extfrag_threshold 2>/dev/null || echo 500)"
+  orig_p0_gov="$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || echo walt)"
+  orig_p0_max="$(cat /sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq 2>/dev/null || echo 3532800)"
+  orig_p6_max="$(cat /sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq 2>/dev/null || echo 4473600)"
+  gpu_hw_max="$(cat /sys/kernel/gpu/gpu_max_clock 2>/dev/null || echo 1200)"
+  orig_softdog="$(getprop persist.vendor.softdog 2>/dev/null || true)"
+  orig_rescue="$(getprop persist.sys.disable_rescue 2>/dev/null || true)"
+  orig_zygote_sec="$(getprop init.svc.zygote_secondary 2>/dev/null || true)"
+  orig_zygote_next="$(getprop init.svc.zygote_next 2>/dev/null || true)"
+  orig_acq="$(cat "${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || echo 512)"
+  orig_cma="$(cat "${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || echo 1536)"
+  orig_byp="$(cat "${HP_PARAM}/cma_bypass_floor_mb" 2>/dev/null || echo 1024)"
+  cat > "${HOST_STATE_FILE}" <<HSTATE
+COMPOSER_SVC='${composer_svc}'
+ORIG_SWAPPINESS='${orig_swappiness}'
+ORIG_VFS_PRESSURE='${orig_vfs}'
+ORIG_EXTFRAG='${orig_extfrag}'
+ORIG_P0_GOV='${orig_p0_gov}'
+ORIG_P0_MAX='${orig_p0_max}'
+ORIG_P6_MAX='${orig_p6_max}'
+GPU_HW_MAX_MHZ='${gpu_hw_max}'
+ORIG_SOFTDOG='${orig_softdog}'
+ORIG_RESCUE='${orig_rescue}'
+ORIG_ZYGOTE_SEC='${orig_zygote_sec}'
+ORIG_ZYGOTE_NEXT='${orig_zygote_next}'
+ORIG_ACQ_FLOOR='${orig_acq}'
+ORIG_CMA_FLOOR='${orig_cma}'
+ORIG_BYPASS_FLOOR='${orig_byp}'
+HSTATE
+}
+
+# Start lightweight anti-resurrection + softdog feeder + 4-level reversible SIOP thermal guard
+# (every 2s, ~0.2% CPU) matching OneOS S25 thermal envelopes, plus 50C emergency VM shutdown.
+start_thermal_watchdog_guard() {
+  local tprof="${1:-auto}"
+  local l0_p0 l0_p6 l0_gpu l1_p0 l1_p6 l1_gpu l2_p0 l2_p6 l2_gpu l3_p0 l3_p6 l3_gpu
+  local b_l1 b_l2 b_l3 b_shut
+  case "${tprof}" in
+    cool)
+      l0_p0=2112000; l0_p6=2400000; l0_gpu=607
+      l1_p0=1795200; l1_p6=2256000; l1_gpu=443
+      l2_p0=1516800; l2_p6=1920000; l2_gpu=350
+      l3_p0=1200000; l3_p6=1555200; l3_gpu=222
+      b_l1=40000; b_l2=43000; b_l3=46000; b_shut=49000
+      ;;
+    performance)
+      l0_p0=3532800; l0_p6=4473600; l0_gpu=1200
+      l1_p0=2918400; l1_p6=3513600; l1_gpu=832
+      l2_p0=2400000; l2_p6=2841600; l2_gpu=607
+      l3_p0=1795200; l3_p6=2256000; l3_gpu=443
+      b_l1=43000; b_l2=46000; b_l3=48000; b_shut=50000
+      ;;
+    *)
+      # auto / balanced: ~85% peak Oryon speed at half the thermal budget
+      l0_p0=2688000; l0_p6=3340800; l0_gpu=832
+      l1_p0=2400000; l1_p6=2841600; l1_gpu=607
+      l2_p0=1958400; l2_p6=2400000; l2_gpu=443
+      l3_p0=1516800; l3_p6=1920000; l3_gpu=350
+      b_l1=42000; b_l2=45000; b_l3=47500; b_shut=50000
+      ;;
+  esac
+
+  # Release stuck Samsung SSRM/SIOP touch-boost votes and apply initial L0 envelope
+  echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
+  echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+  echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+  echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
+  echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+  echo "${l0_p0}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+  echo "${l0_p6}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+  echo "${l0_gpu}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+
+  if [ -f "${GUARD_PID_FILE}" ]; then
+    kill -9 "$(cat "${GUARD_PID_FILE}" 2>/dev/null || true)" 2>/dev/null || true
+    rm -f "${GUARD_PID_FILE}"
+  fi
+  local thermal_log="${LOGS_DIR}/thermal.log"
+  local exit_reason="${LOGS_DIR}/last-exit-reason.txt"
+  : > "${thermal_log}"
+  rm -f "${exit_reason}"
+
+  setsid sh -c '
+    STAGE="$1"; CROSVM_BIN="$2"; CROSVM_SOCK="$3"; THERMAL_LOG="$4"; EXIT_REASON="$5"
+    L0_P0="$6"; L0_P6="$7"; L0_GPU="$8"
+    L1_P0="$9"; L1_P6="${10}"; L1_GPU="${11}"
+    L2_P0="${12}"; L2_P6="${13}"; L2_GPU="${14}"
+    L3_P0="${15}"; L3_P6="${16}"; L3_GPU="${17}"
+    B_L1="${18}"; B_L2="${19}"; B_L3="${20}"; B_SHUT="${21}"
+    BATT_ZONE=""
+    for z in /sys/class/thermal/thermal_zone*; do
+      [ "$(cat "$z/type" 2>/dev/null)" = "battery" ] && { BATT_ZONE="$z/temp"; break; }
+    done
+    tlevel=0
+    n=0
+    apply_tlevel() {
+      lvl="$1"; bt_now="${2:-0}"
+      echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
+      echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+      echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+      echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
+      echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+      case "$lvl" in
+        0) p0="$L0_P0"; p6="$L0_P6"; gm="$L0_GPU" ;;
+        1) p0="$L1_P0"; p6="$L1_P6"; gm="$L1_GPU" ;;
+        2) p0="$L2_P0"; p6="$L2_P6"; gm="$L2_GPU" ;;
+        3) p0="$L3_P0"; p6="$L3_P6"; gm="$L3_GPU" ;;
+      esac
+      echo "$p0" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+      echo "$p6" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+      echo "$gm" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+      echo "$(date "+%F %T") [thermal] L${tlevel} -> L${lvl} (battery=${bt_now} mC, p0=${p0} p6=${p6} gpu=${gm} MHz)" >> "$THERMAL_LOG" 2>/dev/null || true
+      tlevel="$lvl"
+    }
+    while true; do
+      [ "$(getprop init.svc.zygote 2>/dev/null)" = "running" ] && setprop ctl.stop zygote 2>/dev/null || true
+      [ "$(getprop init.svc.zygote_secondary 2>/dev/null)" = "running" ] && setprop ctl.stop zygote_secondary 2>/dev/null || true
+      [ "$(getprop init.svc.surfaceflinger 2>/dev/null)" = "running" ] && setprop ctl.stop surfaceflinger 2>/dev/null || true
+      [ -c /dev/watchdog ] && printf V > /dev/watchdog 2>/dev/null || true
+      [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+      n=$((n + 1))
+      if [ $((n % 2)) -eq 0 ]; then
+        for s in bootanim bootchecker bootchecker-bootc dumpstate dumpstatez bugreport bugreportd bugreportm; do
+          [ "$(getprop init.svc.$s 2>/dev/null)" = "running" ] && setprop ctl.stop "$s" 2>/dev/null || true
+        done
+      fi
+      if [ $((n % 3)) -eq 0 ] && [ -n "$BATT_ZONE" ]; then
+        bt="$(cat "$BATT_ZONE" 2>/dev/null || echo 0)"
+        if [ "$bt" -ge "$B_SHUT" ] 2>/dev/null; then
+          msg="[THERMAL EMERGENCY] battery=${bt} mC >= ${B_SHUT} mC -> stopping VM cleanly"
+          echo "$(date "+%F %T") ${msg}" >> "$THERMAL_LOG" 2>/dev/null || true
+          printf "%s\n" "${msg}" > "$EXIT_REASON" 2>/dev/null || true
+          timeout 4 "$CROSVM_BIN" stop "$CROSVM_SOCK" >/dev/null 2>&1 || true
+          break
+        elif [ "$bt" -ge "$B_L3" ] 2>/dev/null; then
+          [ "$tlevel" -ne 3 ] && apply_tlevel 3 "$bt"
+        elif [ "$bt" -ge "$B_L2" ] 2>/dev/null; then
+          if [ "$tlevel" -lt 2 ] || { [ "$tlevel" -eq 3 ] && [ "$bt" -le $((B_L3 - 1500)) ]; }; then
+            apply_tlevel 2 "$bt"
+          fi
+        elif [ "$bt" -ge "$B_L1" ] 2>/dev/null; then
+          if [ "$tlevel" -lt 1 ] || { [ "$tlevel" -ge 2 ] && [ "$bt" -le $((B_L2 - 2000)) ]; }; then
+            apply_tlevel 1 "$bt"
+          elif [ "$tlevel" -eq 3 ] && [ "$bt" -le $((B_L3 - 1500)) ]; then
+            apply_tlevel 2 "$bt"
+          fi
+        elif [ "$bt" -le $((B_L1 - 2000)) ] 2>/dev/null; then
+          [ "$tlevel" -ne 0 ] && apply_tlevel 0 "$bt"
+        else
+          [ "$tlevel" -ge 2 ] && apply_tlevel 1 "$bt"
+        fi
+      fi
+      sleep 2
+    done
+  ' _ \
+    "${STAGE_DIR}" "${CROSVM_BIN}" "${CROSVM_SOCK}" "${thermal_log}" "${exit_reason}" \
+    "${l0_p0}" "${l0_p6}" "${l0_gpu}" \
+    "${l1_p0}" "${l1_p6}" "${l1_gpu}" \
+    "${l2_p0}" "${l2_p6}" "${l2_gpu}" \
+    "${l3_p0}" "${l3_p6}" "${l3_gpu}" \
+    "${b_l1}" "${b_l2}" "${b_l3}" "${b_shut}" \
+    </dev/null >/dev/null 2>&1 &
+  echo "$!" > "${GUARD_PID_FILE}"
+}
+
 # Full One UI stop + zram0 UNMOVABLE slab reset + 2-stage gh_hugepage_reserve harvest
 # so the guest ALWAYS receives the maximum safe contiguous RAM on 12 GiB SM8750 hosts.
 harvest_max_ram_full() {
+  local tprof="${1:-auto}"
   echo "==> [Auto-Max RAM] Stopping One UI framework cleanly (zygote -> surfaceflinger -> unused HALs)..."
+  save_host_state_once
+
+  # Acquire host wakelock and wake panel BEFORE stopping One UI
+  echo "silicavm_active" > /sys/power/wake_lock 2>/dev/null || true
+  if [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ]; then
+    input keyevent KEYCODE_WAKEUP 2>/dev/null || true
+    sleep 0.5
+  fi
+
   setprop persist.sys.disable_rescue true 2>/dev/null || true
   setprop sys.rescue_boot_count 0 2>/dev/null || true
   setprop crashrecovery.rescue_boot_count 0 2>/dev/null || true
@@ -312,12 +510,12 @@ harvest_max_ram_full() {
   if [ -n "${zygote_pids}" ]; then
     child_pids="$(ps -A -o PID,PPID,NAME | awk -v zp=" ${zygote_pids} " '
       NR==1 { next }
-      $3 ~ /(crosvm|adbd|ksud|magisk|kernelsu)/ { next }
+      $3 ~ /(crosvm|silicavm-ctl|adbd|ksud|magisk|kernelsu)/ { next }
       index(zp, " " $2 " ") > 0 { printf "%s ", $1 }
     ')"
   fi
 
-  # Preserve host panel brightness so stop --restore-host can restore it cleanly
+  # Preserve host panel brightness so restore_oneui can restore it cleanly
   if [ -r "${BACKLIGHT_PATH}" ]; then
     local cur_bl
     cur_bl="$(cat "${BACKLIGHT_PATH}" 2>/dev/null || echo 0)"
@@ -331,20 +529,51 @@ harvest_max_ram_full() {
   echo "$$" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
   echo "$$" > /dev/cpuset/cgroup.procs 2>/dev/null || true
 
+  # Stop zygote FIRST and wait until stopped so surfaceflinger.rc ("onrestart restart zygote")
+  # never fires bootchecker.rc's 9.5-minute sysrq watchdog.
   setprop ctl.stop zygote 2>/dev/null || true
   setprop ctl.stop zygote_secondary 2>/dev/null || true
-  sleep 1
+  local w=0
+  while [ "${w}" -lt 30 ] && [ "$(getprop init.svc.zygote 2>/dev/null || true)" != "stopped" ]; do
+    w=$((w + 1)); sleep 0.1
+  done
+
   setprop ctl.stop surfaceflinger 2>/dev/null || true
+  w=0
+  while [ "${w}" -lt 30 ] && [ "$(getprop init.svc.surfaceflinger 2>/dev/null || true)" != "stopped" ]; do
+    [ "${w}" -ge 15 ] && kill -9 $(pidof surfaceflinger 2>/dev/null || true) 2>/dev/null || true
+    w=$((w + 1)); sleep 0.1
+  done
+
   # Release /dev/dri/card0 DRM master so SilicaVM can present native UBWC v5.0 frames
+  local comp_svc
+  comp_svc="$(detect_composer_svc)"
+  if [ -n "${comp_svc}" ]; then
+    setprop ctl.stop "${comp_svc}" 2>/dev/null || true
+    w=0
+    while [ "${w}" -lt 30 ] && [ "$(getprop "init.svc.${comp_svc}" 2>/dev/null || true)" != "stopped" ]; do
+      w=$((w + 1)); sleep 0.1
+    done
+  fi
   for comp in $(getprop | sed -n 's/^\[init\.svc\.\([^]]*display\.composer[^]]*\)\]: \[running\]$/\1/p' || true); do
     setprop ctl.stop "${comp}" 2>/dev/null || true
   done
   setprop ctl.stop vendor.qti.hardware.display.composer 2>/dev/null || true
-  [ -n "${child_pids}" ] && kill -9 ${child_pids} 2>/dev/null || true
 
-  # Keep host SoC awake and wake Samsung sec_input out of AOD/LPM gesture-only mode
-  # so /dev/input/event* emits full MT Protocol B coordinates while SilicaVM owns the OLED.
-  echo "silicavm_active" > /sys/power/wake_lock 2>/dev/null || true
+  for proc in bootanimation app_process64 zygote64 zygote_secondary webview_zygote system_server; do
+    kill -9 $(pidof "${proc}" 2>/dev/null || true) 2>/dev/null || true
+  done
+  [ -n "${child_pids}" ] && kill -9 ${child_pids} 2>/dev/null || true
+  local u_pids
+  u_pids="$(ps -A -o PID,USER,NAME | awk '
+    NR==1 { next }
+    $3 ~ /(crosvm|silicavm-ctl|adbd|ksud|magisk|kernelsu)/ { next }
+    $2 ~ /^u[0-9]+_/ { printf "%s ", $1 }
+  ')"
+  [ -n "${u_pids}" ] && kill -9 ${u_pids} 2>/dev/null || true
+
+  # Wake Samsung sec_input out of AOD/LPM gesture-only mode so /dev/input/event*
+  # emits full MT Protocol B coordinates while SilicaVM owns the OLED.
   if [ -r /sys/class/sec/tsp/enabled ] && [ -w /sys/class/sec/tsp/enabled ]; then
     if [ "$(cat /sys/class/sec/tsp/enabled 2>/dev/null || echo 1)" = "0" ]; then
       echo "2,1" > /sys/class/sec/tsp/enabled 2>/dev/null || echo "22,0" > /sys/class/sec/tsp/enabled 2>/dev/null || true
@@ -362,23 +591,48 @@ harvest_max_ram_full() {
   [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
   setprop persist.vendor.softdog off 2>/dev/null || true
 
-  # Stop unused framework services and vendor HALs
+  # Stop unused framework services and vendor HALs and record them for clean One UI restoration
+  local stopped_svcs="" stopped_hals=""
   for s in cameraserver audioserver media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond perfservice perfsdkserver; do
-    [ "$(getprop init.svc.${s} 2>/dev/null)" = "running" ] && setprop ctl.stop "${s}" 2>/dev/null || true
+    if [ "$(getprop "init.svc.${s}" 2>/dev/null || true)" = "running" ]; then
+      setprop ctl.stop "${s}" 2>/dev/null || true
+      stopped_svcs="${stopped_svcs} ${s}"
+    fi
   done
-  local hal_pat='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|qti\.hardware\.perf|perf2-hal|perf-hal|vendor\.perfservice|audio-hal|audiohalservice|secaudiohal|vendor\.samsung\.hardware\.thermal|camera[.-]provider'
+  local hal_pat='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|sensors[.-]multihal|qti\.hardware\.perf|perf2-hal|perf-hal|vendor\.perfservice|audio-hal|audiohalservice|secaudiohal|vendor\.samsung\.hardware\.thermal|camera[.-]provider'
   for s in $(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -E "${hal_pat}" || true); do
     setprop ctl.stop "${s}" 2>/dev/null || true
+    stopped_hals="${stopped_hals} ${s}"
   done
+  [ -n "${stopped_svcs}" ] && printf '%s\n' "${stopped_svcs}" >> "${STOPPED_SVCS_FILE}"
+  [ -n "${stopped_hals}" ] && printf '%s\n' "${stopped_hals}" >> "${STOPPED_HALS_FILE}"
 
-  # Switch policy0 to schedutil (500 us) so idle E-cores drop to 556 MHz instead of WALT 2.7 GHz floor
-  if grep -qw schedutil /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null; then
-    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
-    echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null || true
-  fi
+  # Switch policy0 to schedutil (500 us) so idle E/P cores drop straight to 556 MHz
+  # while keeping Prime policy6 responsive under the 4-level SIOP thermal guard.
+  for pol in /sys/devices/system/cpu/cpufreq/policy*; do
+    if grep -qw schedutil "${pol}/scaling_available_governors" 2>/dev/null; then
+      echo schedutil > "${pol}/scaling_governor" 2>/dev/null || true
+      echo 500 > "${pol}/schedutil/rate_limit_us" 2>/dev/null || true
+    fi
+  done
+  start_thermal_watchdog_guard "${tprof}"
 
-  # Reset zram0 to free UNMOVABLE zsmalloc slabs & detach any RAM Plus UFS backing_dev
+  # Snapshot original zram0 / RAM Plus state once, then reset zram0 to free UNMOVABLE slabs
   if [ -b "${ZRAM_DEV}" ]; then
+    local cur_zram_size
+    cur_zram_size="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+    if [ ! -f "${ZRAM_STATE_FILE}" ] && [ "${cur_zram_size}" != "${TEMP_ZRAM_BYTES}" ]; then
+      local orig_z_act=0 orig_z_back orig_z_algo
+      grep -q "^/dev/block/zram0" /proc/swaps 2>/dev/null && orig_z_act=1
+      orig_z_back="$(cat /sys/block/zram0/backing_dev 2>/dev/null || echo none)"
+      orig_z_algo="$(sed -n 's/.*\[\([^]]*\)\].*/\1/p' /sys/block/zram0/comp_algorithm 2>/dev/null || true)"
+      cat > "${ZRAM_STATE_FILE}" <<ZSTATE
+ORIG_ZRAM_ACTIVE=${orig_z_act}
+ORIG_ZRAM_SIZE=${cur_zram_size}
+ORIG_ZRAM_BACKING='${orig_z_back}'
+ORIG_ZRAM_ALGO='${orig_z_algo}'
+ZSTATE
+    fi
     swapoff "${ZRAM_DEV}" 2>/dev/null || true
     echo 1 > /sys/block/zram0/reset 2>/dev/null || true
   fi
@@ -402,12 +656,23 @@ harvest_max_ram_full() {
 
   # Stage 1 + Stage 2 hugepage sweeps with temporary 10 GiB RAM-only zram0
   if [ -d "${HP_PARAM}" ]; then
-    local target_pages pool_max
+    local target_pages pool_max cur_avail
     target_pages=$(( (MAX_MEM_MIB + 128) / 2 ))
     pool_max="$(cat "${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4972)"
     [ "${target_pages}" -gt "${pool_max}" ] 2>/dev/null && target_pages="${pool_max}"
 
+    # Cancel and wait for any background boot_acquire from load.sh so pool_want takes effect
     echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
+    w=0
+    while [ "${w}" -lt 20 ]; do
+      case "$(cat "${HP_PARAM}/refill_stat" 2>/dev/null || true)" in *acquire_active=0*) break ;; esac
+      w=$((w + 1)); sleep 0.5
+    done
+    for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/gh-hugepage-reserve\/load\.sh/{print $1}'); do
+      [ "${p}" != "$$" ] && kill -9 "${p}" 2>/dev/null || true
+    done
+    echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
+
     echo 64 > "${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true
     echo 64 > "${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true
     echo 64 > "${HP_PARAM}/cma_bypass_floor_mb" 2>/dev/null || true
@@ -419,8 +684,12 @@ harvest_max_ram_full() {
     sleep 1
 
     # Stage 1 sweeps (no swap active)
+    local prev_cur=-1
     for pass in 1 2 3; do
-      [ "$(pool_avail_pages)" -ge "${target_pages}" ] 2>/dev/null && break
+      cur_avail="$(pool_avail_pages)"
+      [ "${cur_avail}" -ge "${target_pages}" ] 2>/dev/null && break
+      [ "${pass}" -gt 1 ] && [ "${cur_avail}" -le "${prev_cur}" ] 2>/dev/null && break
+      prev_cur="${cur_avail}"
       echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
       echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
       echo 3 > "${HP_PARAM}/acquire" 2>/dev/null || echo 2 > "${HP_PARAM}/acquire" 2>/dev/null || true
@@ -454,56 +723,263 @@ harvest_max_ram_full() {
   fi
 }
 
-cmd_stop() {
-  local restore_host=0
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --restore-host) restore_host=1; shift ;;
-      *) shift ;;
-    esac
+restore_oneui_full() {
+  local rmode="${1:-fast}"
+  set +e
+  echo "==> Restoring One UI cleanly (return_mode=${rmode})..."
+
+  # Load saved host state if present
+  local COMPOSER_SVC="" ORIG_SWAPPINESS="100" ORIG_VFS_PRESSURE="100" ORIG_EXTFRAG="500"
+  local ORIG_P0_GOV="walt" ORIG_P0_MAX="3532800" ORIG_P6_MAX="4473600" GPU_HW_MAX_MHZ="1200"
+  local ORIG_SOFTDOG="" ORIG_RESCUE="" ORIG_ZYGOTE_SEC="" ORIG_ZYGOTE_NEXT=""
+  local ORIG_ACQ_FLOOR="512" ORIG_CMA_FLOOR="1536" ORIG_BYPASS_FLOOR="1024"
+  [ -f "${HOST_STATE_FILE}" ] && . "${HOST_STATE_FILE}" 2>/dev/null || true
+  [ -n "${COMPOSER_SVC}" ] || COMPOSER_SVC="$(detect_composer_svc)"
+
+  [ -w /sys/class/lcd/panel/vrr_lfd ] && echo "client=disp scope=normal fix=0" > /sys/class/lcd/panel/vrr_lfd 2>/dev/null || true
+  echo "silicavm_active" > /sys/power/wake_unlock 2>/dev/null || true
+
+  if [ "${rmode}" = "reboot" ]; then
+    rm -f "${HOST_STATE_FILE}" "${ZRAM_STATE_FILE}" "${STOPPED_SVCS_FILE}" "${STOPPED_HALS_FILE}" 2>/dev/null || true
+    setprop persist.vendor.softdog "${ORIG_SOFTDOG}" 2>/dev/null || true
+    setprop persist.sys.disable_rescue "${ORIG_RESCUE:-false}" 2>/dev/null || true
+    [ -w "${BACKLIGHT_PATH}" ] && echo 200 > "${BACKLIGHT_PATH}" 2>/dev/null || true
+    sync
+    sleep 0.3
+    echo "==> Returning to One UI via full reboot..."
+    /system/bin/reboot 2>/dev/null || reboot 2>/dev/null || svc power reboot 2>/dev/null || true
+    return 0
+  fi
+
+  echo "${ORIG_SWAPPINESS}" > /proc/sys/vm/swappiness 2>/dev/null || true
+  echo "${ORIG_VFS_PRESSURE}" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+  echo "${ORIG_EXTFRAG}" > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
+
+  # Gentle clocks during One UI BOOT_COMPLETED burst to prevent thermal spikes
+  echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+  echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+  echo 2400000 > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+  echo 2841600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+  echo 607 > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+
+  # Flip hugepages back into CMA reservoir (two-step kernel state machine) so One UI gets
+  # generous non-CMA headroom while keeping 4 GiB warm for fast re-entry.
+  if [ -d "${HP_PARAM}" ]; then
+    local pmax w rw oneui_cma_cap r_acq r_cma r_byp
+    pmax="$(cat "${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4588)"
+    echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
+    w=0
+    while [ "${w}" -lt 30 ]; do
+      if grep -q '^active_vms=0$' "${HP_PARAM}/refill_stat" 2>/dev/null && \
+         grep -q '^served=0$' "${HP_PARAM}/refill_stat" 2>/dev/null && \
+         grep -q '^acquire_active=0$' "${HP_PARAM}/refill_stat" 2>/dev/null; then
+        break
+      fi
+      w=$((w + 1)); sleep 0.25
+    done
+    echo 1 > "${HP_PARAM}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
+    r_acq="${ORIG_ACQ_FLOOR:-512}"; [ "${r_acq}" -lt 512 ] 2>/dev/null && r_acq=512
+    r_cma="${ORIG_CMA_FLOOR:-1536}"; [ "${r_cma}" -lt 1536 ] 2>/dev/null && r_cma=1536
+    r_byp="${ORIG_BYPASS_FLOOR:-1024}"; [ "${r_byp}" -lt 1024 ] 2>/dev/null && r_byp=1024
+    oneui_cma_cap=2048
+    [ "${pmax}" -lt "${oneui_cma_cap}" ] 2>/dev/null && oneui_cma_cap="${pmax}"
+    echo "${r_acq}" > "${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true
+    echo "${r_cma}" > "${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true
+    echo "${r_byp}" > "${HP_PARAM}/cma_bypass_floor_mb" 2>/dev/null || true
+    echo 512 > "${HP_PARAM}/pool_want" 2>/dev/null || true
+    rw=0
+    while [ "${rw}" -lt 24 ]; do
+      grep -q '^acquire_active=0$' "${HP_PARAM}/refill_stat" 2>/dev/null && break
+      rw=$((rw + 1)); sleep 0.25
+    done
+    echo "${oneui_cma_cap}" > "${HP_PARAM}/pool_want_with_cma" 2>/dev/null || true
+    echo 1 > "${HP_PARAM}/reconcile" 2>/dev/null || true
+    rw=0
+    while [ "${rw}" -lt 24 ]; do
+      grep -q '^acquire_active=0$' "${HP_PARAM}/refill_stat" 2>/dev/null && break
+      rw=$((rw + 1)); sleep 0.25
+    done
+  fi
+
+  # Restore original zram0 / RAM Plus configuration cleanly
+  if [ -f "${ZRAM_STATE_FILE}" ]; then
+    . "${ZRAM_STATE_FILE}" 2>/dev/null || true
+    if [ -b "${ZRAM_DEV}" ]; then
+      swapoff "${ZRAM_DEV}" 2>/dev/null || true
+      echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+      if [ "${ORIG_ZRAM_ACTIVE:-0}" = "1" ] && [ -n "${ORIG_ZRAM_SIZE:-}" ] && [ "${ORIG_ZRAM_SIZE}" != "0" ]; then
+        [ -n "${ORIG_ZRAM_ALGO:-}" ] && echo "${ORIG_ZRAM_ALGO}" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        if [ -n "${ORIG_ZRAM_BACKING:-}" ] && [ "${ORIG_ZRAM_BACKING}" != "none" ] && [ -b "${ORIG_ZRAM_BACKING}" ]; then
+          echo "${ORIG_ZRAM_BACKING}" > /sys/block/zram0/backing_dev 2>/dev/null || true
+        fi
+        echo "${ORIG_ZRAM_SIZE}" > /sys/block/zram0/disksize 2>/dev/null || true
+        mkswap "${ZRAM_DEV}" >/dev/null 2>&1 || true
+        swapon "${ZRAM_DEV}" 2>/dev/null || true
+      fi
+    fi
+    rm -f "${ZRAM_STATE_FILE}"
+  fi
+
+  # Restore panel brightness
+  if [ -r "${SAVED_BRIGHTNESS_FILE}" ] && [ -w "${BACKLIGHT_PATH}" ]; then
+    cat "${SAVED_BRIGHTNESS_FILE}" > "${BACKLIGHT_PATH}" 2>/dev/null || true
+  fi
+
+  local stopped_hals="" stopped_svcs=""
+  [ -f "${STOPPED_HALS_FILE}" ] && stopped_hals="$(cat "${STOPPED_HALS_FILE}" 2>/dev/null || true)"
+  [ -f "${STOPPED_SVCS_FILE}" ] && stopped_svcs="$(cat "${STOPPED_SVCS_FILE}" 2>/dev/null || true)"
+  rm -f "${STOPPED_HALS_FILE}" "${STOPPED_SVCS_FILE}" "${HOST_STATE_FILE}"
+
+  # Start display composer & stopped vendor HALs first
+  [ -n "${COMPOSER_SVC}" ] && setprop ctl.start "${COMPOSER_SVC}" 2>/dev/null || true
+  setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
+  for s in ${stopped_hals}; do
+    setprop ctl.start "${s}" 2>/dev/null || true
   done
+
+  # Cleanly restart Samsung health HAL BEFORE zygote/soft-reboot to avoid 66s BatteryService binder deadlock
+  local health_svcs hw=0
+  health_svcs="$(getprop | sed -n 's/^\[init\.svc\.\([^]]*health[^]]*\)\]: \[.*\]$/\1/p' || true)"
+  for hs in ${health_svcs}; do
+    setprop ctl.stop "${hs}" 2>/dev/null || true
+  done
+  sleep 0.5
+  for hs in ${health_svcs}; do
+    setprop ctl.start "${hs}" 2>/dev/null || true
+  done
+  while [ "${hw}" -lt 20 ]; do
+    case "$(service check android.hardware.health.IHealth/default 2>/dev/null || true)" in
+      *": found"*) break ;;
+    esac
+    hw=$((hw + 1)); sleep 0.25
+  done
+
+  setprop persist.vendor.softdog "${ORIG_SOFTDOG}" 2>/dev/null || true
+
+  # Optional ksud soft-reboot return mode (preserves KernelSU/dfroot while restarting full Android userspace)
+  if [ "${rmode}" = "soft-reboot" ]; then
+    local ksud_bin=""
+    ksud_bin="$(command -v ksud 2>/dev/null || true)"
+    [ -x "${ksud_bin}" ] || [ ! -x /data/adb/ksud ] || ksud_bin=/data/adb/ksud
+    [ -x "${ksud_bin}" ] || [ ! -x /data/adb/ksu/bin/ksud ] || ksud_bin=/data/adb/ksu/bin/ksud
+    if [ -x "${ksud_bin}" ]; then
+      echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
+      echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+      echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
+      echo 1017600 > /sys/devices/system/cpu/cpufreq/policy6/scaling_min_freq 2>/dev/null || true
+      echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+      [ "${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+      echo "${ORIG_P0_GOV}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+      echo "${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+      echo "${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+      setprop persist.sys.disable_rescue "${ORIG_RESCUE:-false}" 2>/dev/null || true
+      setprop dev.bootcomplete 0 2>/dev/null || true
+      sync
+      sleep 0.4
+      echo "==> Returning to One UI via ${ksud_bin} soft-reboot..."
+      "${ksud_bin}" soft-reboot >/dev/null 2>&1 || true
+      return 0
+    fi
+    echo "[WARN] ksud not found for soft-reboot; falling back to fast in-place One UI restore."
+  fi
+
+  # Fast full in-place One UI restoration (zero reboot, preserves temp-root)
+  sleep 0.3
+  setprop ctl.start surfaceflinger 2>/dev/null || true
+  for s in ${stopped_svcs}; do
+    setprop ctl.start "${s}" 2>/dev/null || true
+  done
+  sleep 0.4
+  setprop dev.bootcomplete 0 2>/dev/null || true
+  timeout 10 vdc volume abort_fuse >/dev/null 2>&1 || true
+  [ "${ORIG_ZYGOTE_NEXT}" = "running" ] && setprop ctl.restart zygote_next 2>/dev/null || true
+  setprop ctl.restart netd 2>/dev/null || true
+  local n=0
+  while [ "${n}" -lt 20 ] && [ "$(getprop init.svc.zygote 2>/dev/null || true)" != "running" ]; do
+    sleep 0.5; n=$((n + 1))
+  done
+  [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ] || setprop ctl.start zygote 2>/dev/null || true
+  [ "${ORIG_ZYGOTE_SEC}" = "running" ] && setprop ctl.start zygote_secondary 2>/dev/null || true
+
+  local t=0 ss=""
+  while [ "${t}" -lt 45 ]; do
+    ss="$(pidof system_server 2>/dev/null || true)"
+    [ -n "${ss}" ] && break
+    sleep 1; t=$((t + 1))
+  done
+  echo "    One UI system_server back (pid=${ss:-pending}, waited ${t}s)"
+  sleep 10
+  echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
+  echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
+  [ "${GPU_HW_MAX_MHZ}" -gt 0 ] 2>/dev/null && echo "${GPU_HW_MAX_MHZ}" > /sys/kernel/gpu/gpu_max_clock 2>/dev/null || true
+  echo "${ORIG_P0_GOV}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+  echo "${ORIG_P0_MAX}" > /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || true
+  echo "${ORIG_P6_MAX}" > /sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 2>/dev/null || true
+  setprop persist.sys.disable_rescue "${ORIG_RESCUE:-false}" 2>/dev/null || true
+  echo "[OK] Returned to One UI cleanly."
+}
+
+stop_vm_processes_only() {
   if [ -S "${CROSVM_SOCK}" ]; then
     timeout 4 "${CROSVM_BIN}" stop "${CROSVM_SOCK}" >/dev/null 2>&1 || true
   fi
   if is_vm_running; then
+    local pid w=0
     pid="$(cat "${PID_FILE}")"
     echo "==> Stopping crosvm (pid=${pid})..."
-    kill -TERM "${pid}" 2>/dev/null || true
-    sleep 1
-    [ -d "/proc/${pid}" ] && kill -KILL "${pid}" 2>/dev/null || true
+    while [ "${w}" -lt 16 ] && [ -d "/proc/${pid}" ]; do
+      w=$((w + 1)); sleep 0.25
+    done
+    if [ -d "/proc/${pid}" ]; then
+      kill -TERM "${pid}" 2>/dev/null || true
+      sleep 1
+      [ -d "/proc/${pid}" ] && kill -KILL "${pid}" 2>/dev/null || true
+    fi
     rm -f "${PID_FILE}" "${CROSVM_SOCK}" "${ACTIVE_INST_FILE}"
     echo "[OK] crosvm stopped."
   else
     rm -f "${ACTIVE_INST_FILE}"
     echo "[INFO] No running VM found."
   fi
-  if [ -f "${GUARD_PID_FILE}" ]; then
-    gpid="$(cat "${GUARD_PID_FILE}" 2>/dev/null || true)"
-    [ -n "${gpid}" ] && kill -9 "${gpid}" 2>/dev/null || true
-    rm -f "${GUARD_PID_FILE}"
-  fi
-  if [ -f "${FEEDER_PID_FILE}" ]; then
-    fpid="$(cat "${FEEDER_PID_FILE}" 2>/dev/null || true)"
-    [ -n "${fpid}" ] && kill -9 "${fpid}" 2>/dev/null || true
-    rm -f "${FEEDER_PID_FILE}"
-  fi
-  if [ -f "${SPLITTER_PID_FILE}" ]; then
-    spid="$(cat "${SPLITTER_PID_FILE}" 2>/dev/null || true)"
-    [ -n "${spid}" ] && kill -9 "${spid}" 2>/dev/null || true
-    rm -f "${SPLITTER_PID_FILE}"
-  fi
-  rm -f "${LOGS_DIR}"/*-console.in 2>/dev/null || true
-  echo "silicavm_active" > /sys/power/wake_unlock 2>/dev/null || true
-  if [ "${restore_host}" = "1" ] || [ "${SILICAVM_RESTORE_HOST_DISPLAY:-0}" = "1" ]; then
-    echo "==> Restoring host display composer, backlight, and One UI..."
-    if [ -r "${SAVED_BRIGHTNESS_FILE}" ] && [ -w "${BACKLIGHT_PATH}" ]; then
-      cat "${SAVED_BRIGHTNESS_FILE}" > "${BACKLIGHT_PATH}" 2>/dev/null || true
+  for pf in "${GUARD_PID_FILE}" "${FEEDER_PID_FILE}" "${SPLITTER_PID_FILE}"; do
+    if [ -f "${pf}" ]; then
+      local p
+      p="$(cat "${pf}" 2>/dev/null || true)"
+      [ -n "${p}" ] && kill -9 "${p}" 2>/dev/null || true
+      rm -f "${pf}"
     fi
-    setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
-    sleep 1
-    setprop ctl.start surfaceflinger 2>/dev/null || true
-    setprop ctl.start zygote 2>/dev/null || true
-    echo "[OK] Host display restoration requested."
+  done
+  rm -f "${LOGS_DIR}"/*-console.in 2>/dev/null || true
+}
+
+cmd_stop() {
+  local restore_host=0 restore_mode="fast" from_supervisor=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --restore-host) restore_host=1; shift ;;
+      --return-mode) restore_mode="$2"; shift 2 ;;
+      --from-supervisor) from_supervisor=1; shift ;;
+      *) shift ;;
+    esac
+  done
+  if [ "${restore_host}" != "1" ] && [ "${SILICAVM_RESTORE_HOST_DISPLAY:-0}" != "1" ]; then
+    # Tell the button-sentinel supervisor NOT to revive One UI on this explicit developer stop
+    touch "${SKIP_RESTORE_FLAG}" 2>/dev/null || true
+  fi
+  if [ "${from_supervisor}" != "1" ] && [ -f "${SUPERVISOR_PID_FILE}" ]; then
+    local spid
+    spid="$(cat "${SUPERVISOR_PID_FILE}" 2>/dev/null || true)"
+    [ -n "${spid}" ] && [ "${spid}" != "$$" ] && kill -9 "${spid}" 2>/dev/null || true
+    rm -f "${SUPERVISOR_PID_FILE}"
+  else
+    rm -f "${SUPERVISOR_PID_FILE}" 2>/dev/null || true
+  fi
+  stop_vm_processes_only
+  if [ "${restore_host}" = "1" ] || [ "${SILICAVM_RESTORE_HOST_DISPLAY:-0}" = "1" ]; then
+    rm -f "${SKIP_RESTORE_FLAG}" 2>/dev/null || true
+    restore_oneui_full "${restore_mode}"
+  else
+    echo "silicavm_active" > /sys/power/wake_unlock 2>/dev/null || true
   fi
 }
 
@@ -739,7 +1215,7 @@ cmd_start() {
     # Ignore HUP/PIPE because stopping One UI / zygote terminates the launching Android app
     # and closes its stdout pipe; runtime.sh must finish harvesting RAM and launching crosvm.
     trap '' HUP PIPE
-    harvest_max_ram_full
+    harvest_max_ram_full "${thermal}"
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-1}"
   else
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-0}"
@@ -872,6 +1348,7 @@ cmd_start() {
   local vm_pid="$!"
   echo "${vm_pid}" > "${PID_FILE}"
   echo "${run_label}" > "${ACTIVE_INST_FILE}"
+  rm -f "${SKIP_RESTORE_FLAG}" 2>/dev/null || true
   if [ "${bringup_logcat}" = "1" ]; then
     setsid sh -c '
       while [ ! -f "$1" ]; do sleep 0.2; done
@@ -879,7 +1356,25 @@ cmd_start() {
     ' _ "${log_file}" "${logcat_file}" </dev/null >/dev/null 2>&1 &
     echo "$!" > "${SPLITTER_PID_FILE}"
   fi
-  echo "[OK] crosvm started (pid=${vm_pid}, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, display=${SILICAVM_DISPLAY_PRESENT}, logcat=${bringup_logcat}, overlay=${ufs_overlay:-none})"
+  # Spawn detached hardware button sentinel (Vol+ + Vol- held 1.5s OR VM exit -> full One UI return)
+  if [ "${switch_mode}" = "full" ] && [ -x "${CTL_BIN}" ]; then
+    if [ -f "${SUPERVISOR_PID_FILE}" ]; then
+      kill -9 "$(cat "${SUPERVISOR_PID_FILE}" 2>/dev/null || true)" 2>/dev/null || true
+      rm -f "${SUPERVISOR_PID_FILE}"
+    fi
+    local sup_log="${LOGS_DIR}/return-supervisor.log"
+    setsid sh -c '
+      CTL="$1"; VM_PID="$2"; SKIP_FLAG="$3"; RT="$4"; RMODE="$5"; SUP_LOG="$6"
+      "${CTL}" button-sentinel --pid "${VM_PID}" --hold-ms 1500 --skip-flag "${SKIP_FLAG}" >>"${SUP_LOG}" 2>&1
+      rc=$?
+      if [ "${rc}" -eq 0 ]; then
+        sh "${RT}" stop --from-supervisor --restore-host --return-mode "${RMODE}" >>"${SUP_LOG}" 2>&1 || true
+      fi
+    ' _ "${CTL_BIN}" "${vm_pid}" "${SKIP_RESTORE_FLAG}" "${STAGE_DIR}/runtime.sh" "${return_mode}" "${sup_log}" \
+      </dev/null >/dev/null 2>&1 &
+    echo "$!" > "${SUPERVISOR_PID_FILE}"
+  fi
+  echo "[OK] crosvm started (pid=${vm_pid}, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, display=${SILICAVM_DISPLAY_PRESENT}, return=${return_mode}, hold Vol+ + Vol- 1.5s to return to One UI)"
 }
 
 SUBCMD="${1:-status}"

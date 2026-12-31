@@ -49,9 +49,11 @@ fn usage() {
            instances reset --id <instance_id>\n\
            instances delete --id <instance_id>\n\
          \n\
-         Hardware Phase-2 diagnostics:\n\
+         Hardware Phase-2 diagnostics & session guard:\n\
            probe-phase2 [--json]   Verify physical Adreno 830 /dev/kgsl-3d0 PM4 execution,\n\
-                                   Qualcomm SDE KMS /dev/dri/card0, and evdev multitouch\n"
+                                   Qualcomm SDE KMS /dev/dri/card0, and evdev multitouch\n\
+           button-sentinel --pid <vm_pid> [--hold-ms 1500] [--skip-flag <path>]\n\
+                                   Wait for Vol+ + Vol- chord or VM exit to return to One UI\n"
     );
 }
 
@@ -781,6 +783,161 @@ fn cmd_probe_phase2(json: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Hardware button chord sentinel: monitors all Linux evdev nodes exposing
+/// `KEY_VOLUMEUP` (115) or `KEY_VOLUMEDOWN` (114). Exits with status 0 when both
+/// keys are held simultaneously for `hold_ms` (default 1500 ms) OR when `vm_pid`
+/// exits (unless `skip_flag` exists, in which case it exits with status 2 so fast
+/// developer restarts keep One UI stopped).
+fn cmd_button_sentinel(args: &[String]) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    const EV_KEY: u16 = 0x01;
+    const KEY_VOLUMEDOWN: u16 = 114;
+    const KEY_VOLUMEUP: u16 = 115;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct InputEvent {
+        tv_sec: i64,
+        tv_usec: i64,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    // `_IOC(_IOC_READ, 'E', 0x20 + EV_KEY, 96)` = (2 << 30) | (96 << 16) | (b'E' << 8) | 0x21
+    const EVIOCGBIT_KEY_96: u64 = (2u64 << 30) | (96u64 << 16) | ((b'E' as u64) << 8) | 0x21;
+
+    let vm_pid: u32 = flag_val(args, "--pid")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let hold_ms: u64 = flag_val(args, "--hold-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1500);
+    let skip_flag = flag_val(args, "--skip-flag").map(PathBuf::from);
+    let hold_dur = Duration::from_millis(hold_ms.max(250));
+
+    let mut files: Vec<fs::File> = Vec::new();
+    let mut watched_names: Vec<String> = Vec::new();
+    for idx in 0..32u32 {
+        let dev = format!("/dev/input/event{idx}");
+        let Ok(file) = fs::OpenOptions::new().read(true).open(&dev) else {
+            continue;
+        };
+        let fd = file.as_raw_fd();
+        let mut bits = [0u8; 96];
+        let rc = unsafe { libc::ioctl(fd, EVIOCGBIT_KEY_96 as libc::c_ulong as _, bits.as_mut_ptr()) };
+        if rc < 0 {
+            continue;
+        }
+        let has_bit = |code: u16| -> bool {
+            let byte_idx = (code / 8) as usize;
+            let bit_idx = (code % 8) as u8;
+            byte_idx < bits.len() && (bits[byte_idx] & (1u8 << bit_idx)) != 0
+        };
+        if has_bit(KEY_VOLUMEUP) || has_bit(KEY_VOLUMEDOWN) {
+            unsafe {
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+            let name = fs::read_to_string(format!("/sys/class/input/event{idx}/device/name"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| dev.clone());
+            watched_names.push(format!("{dev}({name})"));
+            files.push(file);
+        }
+    }
+
+    println!(
+        "[SENTINEL] Watching Vol+ + Vol- ({hold_ms}ms) on [{}] for vm_pid={vm_pid}",
+        watched_names.join(", ")
+    );
+
+    let mut pfds: Vec<libc::pollfd> = files
+        .iter()
+        .map(|f| libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+
+    let mut vol_up = false;
+    let mut vol_down = false;
+    let mut chord_start: Option<Instant> = None;
+    let mut raw = [0u8; core::mem::size_of::<InputEvent>()];
+
+    loop {
+        if vm_pid != 0 && !Path::new(&format!("/proc/{vm_pid}")).exists() {
+            if let Some(ref flag) = skip_flag {
+                if flag.exists() {
+                    let _ = fs::remove_file(flag);
+                    println!("[SENTINEL] VM pid {vm_pid} stopped with skip-restore flag; exiting.");
+                    std::process::exit(2);
+                }
+            }
+            println!("[SENTINEL] VM pid {vm_pid} exited -> triggering One UI return.");
+            return Ok(());
+        }
+
+        if let Some(t0) = chord_start {
+            if t0.elapsed() >= hold_dur {
+                println!(
+                    "[SENTINEL] Vol+ + Vol- held for {}ms -> returning to One UI.",
+                    hold_ms
+                );
+                return Ok(());
+            }
+        }
+
+        if pfds.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100) };
+        if n <= 0 {
+            continue;
+        }
+
+        for pfd in &mut pfds {
+            if (pfd.revents & libc::POLLIN) == 0 {
+                continue;
+            }
+            loop {
+                let got = unsafe {
+                    libc::read(
+                        pfd.fd,
+                        raw.as_mut_ptr() as *mut libc::c_void,
+                        raw.len(),
+                    )
+                };
+                if got != raw.len() as isize {
+                    break;
+                }
+                let ev: InputEvent =
+                    unsafe { core::ptr::read_unaligned(raw.as_ptr() as *const InputEvent) };
+                if ev.type_ == EV_KEY {
+                    match ev.code {
+                        KEY_VOLUMEUP => vol_up = ev.value != 0,
+                        KEY_VOLUMEDOWN => vol_down = ev.value != 0,
+                        _ => {}
+                    }
+                    if vol_up && vol_down {
+                        if chord_start.is_none() {
+                            chord_start = Some(Instant::now());
+                        }
+                    } else {
+                        chord_start = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.is_empty() || raw_args[0] == "-h" || raw_args[0] == "--help" {
@@ -807,6 +964,7 @@ fn main() {
 
     let res = match (group, action) {
         ("probe-phase2", _) => cmd_probe_phase2(has_flag(&raw_args[idx + 1..], "--json")),
+        ("button-sentinel", _) => cmd_button_sentinel(&raw_args[idx + 1..]),
         ("images", "list") => cmd_images_list(&root, has_flag(rest, "--json")),
         ("images", "adopt-legacy") => cmd_images_adopt_legacy(&root, rest),
         ("images", "import") => cmd_images_import(&root, rest),

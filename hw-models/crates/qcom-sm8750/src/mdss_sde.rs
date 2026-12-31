@@ -87,6 +87,7 @@ const DSI0_PHY_END: u64 = 0x95900;
 #[derive(Debug, Clone, Default)]
 pub struct CommittedFrame {
     pub seq: u64,
+    pub pipe_base: u64,
     pub iova: u32,
     pub meta_iova: u32,
     pub width: u16,
@@ -100,6 +101,9 @@ pub struct Sm8750MdssSde {
     base: u64,
     size: u64,
     regs: HashMap<u64, u32>,
+    pipe_write_seq: HashMap<u64, u64>,
+    write_clock: u64,
+    last_snapshot_write_clock: u64,
     frame_counter: u32,
     dsi_int_ctrl: u32,
     irq_pending: bool,
@@ -112,6 +116,9 @@ impl Sm8750MdssSde {
             base,
             size,
             regs: HashMap::new(),
+            pipe_write_seq: HashMap::new(),
+            write_clock: 0,
+            last_snapshot_write_clock: 0,
             frame_counter: 1,
             dsi_int_ctrl: 0,
             irq_pending: false,
@@ -136,10 +143,18 @@ impl Sm8750MdssSde {
             .unwrap_or_default()
     }
 
-    fn snapshot_active_plane(&mut self) {
-        // Select the largest active SSPP plane (area = width * height) so full-screen
-        // 1080x2340 frames always take precedence over auxiliary status/cursor pipes.
-        let mut best: Option<(u64, u32, u64)> = None;
+    fn snapshot_active_plane(&mut self, is_ctl_start: bool) {
+        // Deduplicate back-to-back `CTL_FLUSH` + `CTL_START` for the exact same frame when
+        // no SSPP source address was reprogrammed between them (prevents double scanout).
+        if is_ctl_start && self.write_clock != 0 && self.write_clock == self.last_snapshot_write_clock
+        {
+            return;
+        }
+        // Select the most recently programmed active full-screen SSPP plane (preferring
+        // full-screen planes over tiny overlay/cursor pipes, and breaking ties by recency
+        // so switching SSPP pipes across Activity/Wizard transitions never scans out a
+        // stale/freed pipe whose memory is being reused by the GPU).
+        let mut best: Option<(u64, u32, (bool, u64, u64))> = None;
         for &pbase in SSPP_BASES_SDE.iter().chain(SSPP_BASES.iter()) {
             let addr = self.regs.get(&(pbase + SSPP_SRC0_ADDR)).copied().unwrap_or(0);
             if addr != 0 {
@@ -147,12 +162,18 @@ impl Sm8750MdssSde {
                 let w = u64::from(sz & 0xffff);
                 let h = u64::from((sz >> 16) & 0xffff);
                 let area = w.saturating_mul(h);
-                if best.map(|(_, _, best_area)| area > best_area).unwrap_or(true) {
-                    best = Some((pbase, addr, area));
+                let is_fullscreen = w >= 900 && h >= 1800;
+                let wseq = self.pipe_write_seq.get(&pbase).copied().unwrap_or(0);
+                let rank = (is_fullscreen, wseq, area);
+                if best.map(|(_, _, br)| rank > br).unwrap_or(true) {
+                    best = Some((pbase, addr, rank));
                 }
             }
         }
         let (pbase, iova) = best.map(|(b, a, _)| (b, a)).unwrap_or((SSPP_BASES_SDE[0], 0));
+        if iova == 0 {
+            return;
+        }
         let src_size = self.regs.get(&(pbase + SSPP_SRC_SIZE)).copied().unwrap_or(0);
         let width = (src_size & 0xffff) as u16;
         let height = ((src_size >> 16) & 0xffff) as u16;
@@ -160,9 +181,11 @@ impl Sm8750MdssSde {
         let format = self.regs.get(&(pbase + SSPP_SRC_FORMAT)).copied().unwrap_or(0);
         let meta_iova = self.regs.get(&(pbase + SSPP_SRC2_ADDR)).copied().unwrap_or(0);
         let op_mode = self.regs.get(&(pbase + SSPP_SRC_OP_MODE)).copied().unwrap_or(0);
+        self.last_snapshot_write_clock = self.write_clock;
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if let Ok(mut f) = self.last_frame.lock() {
             f.seq = f.seq.wrapping_add(1);
+            f.pipe_base = pbase;
             f.iova = iova;
             f.meta_iova = meta_iova;
             f.width = width;
@@ -220,6 +243,17 @@ impl MmioDevice for Sm8750MdssSde {
         let v = value as u32;
         self.regs.insert(reg, v);
 
+        // Track recency of SSPP source buffer updates so active pipes beat stale unstaged pipes
+        if v != 0 {
+            for &pbase in SSPP_BASES_SDE.iter().chain(SSPP_BASES.iter()) {
+                if reg == pbase + SSPP_SRC0_ADDR || reg == pbase + SSPP_SRC2_ADDR {
+                    self.write_clock = self.write_clock.wrapping_add(1);
+                    self.pipe_write_seq.insert(pbase, self.write_clock);
+                    break;
+                }
+            }
+        }
+
         // DSI0 command-mode DMA trigger: complete immediately and raise CMD_MODE_DMA_DONE IRQ
         if reg == DSI0_CTRL_BASE + DSI_CMD_MODE_DMA_SW_TRIGGER && v != 0 {
             self.dsi_int_ctrl |= 0x0000_0001; // CMD_MODE_DMA_DONE_STAT
@@ -259,15 +293,14 @@ impl MmioDevice for Sm8750MdssSde {
         }
 
         // Capture atomic frame commit on CTL0/CTL1 FLUSH/START (raw or +0x1000 sde-off)
-        if (reg == CTL0_BASE + CTL_START
-            || reg == CTL0_BASE + CTL_FLUSH
+        let is_ctl_start = reg == CTL0_BASE + CTL_START
             || reg == CTL1_BASE + CTL_START
+            || reg == CTL1_SDE_BASE + CTL_START;
+        let is_ctl_flush = reg == CTL0_BASE + CTL_FLUSH
             || reg == CTL1_BASE + CTL_FLUSH
-            || reg == CTL1_SDE_BASE + CTL_START
-            || reg == CTL1_SDE_BASE + CTL_FLUSH)
-            && v != 0
-        {
-            self.snapshot_active_plane();
+            || reg == CTL1_SDE_BASE + CTL_FLUSH;
+        if (is_ctl_start || is_ctl_flush) && v != 0 {
+            self.snapshot_active_plane(is_ctl_start);
             // Self-clear CTL_START/CTL_FLUSH so polling completes immediately
             self.regs.insert(reg, 0);
         }

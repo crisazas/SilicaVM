@@ -519,7 +519,7 @@ impl HostDrmDisplay {
         })
     }
 
-    /// Scan out `fb` directly onto the active Qualcomm SDE CRTC (requires DRM master, i.e. One UI stopped).
+    /// Scan out `fb` directly onto the active Qualcomm SDE CRTC (full modeset; requires DRM master).
     pub fn present(&self, panel: &DisplayConnectorSummary, fb: &DumbFramebuffer) -> io::Result<()> {
         let mut conn = panel.connector_id;
         let mut crtc = DrmModeCrtc {
@@ -534,6 +534,42 @@ impl HostDrmDisplay {
             mode: panel.preferred_mode,
         };
         drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_SETCRTC, &mut crtc)
+    }
+
+    /// Tear-free, modeset-free VSYNC page flip onto an already-active CRTC.
+    /// Avoids the full SDE atomic modeset overhead and flicker of `DRM_IOCTL_MODE_SETCRTC`.
+    pub fn page_flip(
+        &self,
+        panel: &DisplayConnectorSummary,
+        fb: &DumbFramebuffer,
+    ) -> io::Result<()> {
+        #[repr(C)]
+        struct DrmModeCrtcPageFlip {
+            crtc_id: u32,
+            fb_id: u32,
+            flags: u32,
+            reserved: u32,
+            user_data: u64,
+        }
+        // `_IOWR('d', 0xB0, struct drm_mode_crtc_page_flip)` (size = 24 = 0x18)
+        const DRM_IOCTL_MODE_PAGE_FLIP: u64 = 0xc018_64b0;
+        let mut flip = DrmModeCrtcPageFlip {
+            crtc_id: panel.crtc_id,
+            fb_id: fb.fb_id,
+            flags: 0,
+            reserved: 0,
+            user_data: 0,
+        };
+        for attempt in 0..4 {
+            match drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_PAGE_FLIP, &mut flip) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn destroy_fb(&self, fb: DumbFramebuffer) {
