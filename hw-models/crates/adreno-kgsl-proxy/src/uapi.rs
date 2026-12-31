@@ -26,8 +26,17 @@ pub const KGSL_CONTEXT_NO_FAULT_TOLERANCE: u32 = 0x0000_0200;
 // KGSL memory flags
 pub const KGSL_MEMFLAGS_USE_CPU_MAP: u64 = 0x1000_0000;
 pub const KGSL_MEMFLAGS_IOCOHERENT: u64 = 0x8000_0000;
+pub const KGSL_MEMFLAGS_VBO: u64 = 1u64 << 34;
 pub const KGSL_CACHEMODE_WRITECOMBINE: u64 = 0 << 26;
 pub const KGSL_CACHEMODE_WRITEBACK: u64 = 3 << 26;
+
+// KGSL GPU object import types
+pub const KGSL_USER_MEM_TYPE_ADDR: u32 = 2;
+pub const KGSL_USER_MEM_TYPE_DMABUF: u32 = 3;
+
+// KGSL VBO range bind operations
+pub const KGSL_GPUMEM_RANGE_OP_BIND: u32 = 1;
+pub const KGSL_GPUMEM_RANGE_OP_UNBIND: u32 = 2;
 
 // KGSL GPU object cache sync operations
 pub const KGSL_CACHE_OP_INV: u32 = 0x01;
@@ -186,7 +195,53 @@ pub struct KgslGpuobjSync {
     pub count: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KgslGpuobjImport {
+    pub priv_ptr: u64,
+    pub priv_len: u64,
+    pub flags: u64,
+    pub mem_type: u32,
+    pub id: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KgslGpuobjImportUseraddr {
+    pub virtaddr: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KgslGpumemBindRange {
+    pub child_offset: u64,
+    pub target_offset: u64,
+    pub length: u64,
+    pub child_id: u32,
+    pub op: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KgslGpumemBindRanges {
+    pub ranges: u64,
+    pub ranges_nents: u32,
+    pub ranges_size: u32,
+    pub id: u32,
+    pub flags: u32,
+    pub fence_id: u32,
+    pub padding: u32,
+}
+
+pub const IOCTL_KGSL_GPUOBJ_IMPORT: u64 =
+    ioc(IOC_RDWR, KGSL_IOC_TYPE, 0x48, core::mem::size_of::<KgslGpuobjImport>());
 pub const IOCTL_KGSL_GPU_COMMAND: u64 =
     ioc(IOC_RDWR, KGSL_IOC_TYPE, 0x4a, core::mem::size_of::<KgslGpuCommand>());
 pub const IOCTL_KGSL_GPUOBJ_SYNC: u64 =
     ioc(IOC_WRITE, KGSL_IOC_TYPE, 0x4b, core::mem::size_of::<KgslGpuobjSync>());
+pub const IOCTL_KGSL_GPUMEM_BIND_RANGES: u64 = ioc(
+    IOC_RDWR,
+    KGSL_IOC_TYPE,
+    0x56,
+    core::mem::size_of::<KgslGpumemBindRanges>(),
+);

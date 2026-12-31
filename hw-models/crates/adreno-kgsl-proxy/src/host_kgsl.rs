@@ -27,6 +27,26 @@ pub struct HostGpuProperties {
 
 use std::sync::atomic::{fence, Ordering};
 
+/// Virtual Buffer Object (`KGSL_MEMFLAGS_VBO`) reserving a multi-GiB GPU VA window
+/// with zero physical RAM cost; backing physical pages are bound dynamically via
+/// `IOCTL_KGSL_GPUMEM_BIND_RANGES`.
+pub struct HostVboObject {
+    pub id: u32,
+    pub gpuaddr: u64,
+    pub flags: u64,
+    pub size: u64,
+}
+
+/// Zero-copy imported host userspace memory region (`KGSL_USER_MEM_TYPE_ADDR`),
+/// pinning guest RAM pages directly for hardware-coherent Adreno DMA.
+pub struct HostImportedRam {
+    pub id: u32,
+    pub gpuaddr: u64,
+    pub flags: u64,
+    pub coherent: bool,
+    pub size: u64,
+}
+
 /// CPU+GPU mapped allocation backed by a physical host `/dev/kgsl-3d0` GPU object.
 pub struct HostGpuObject {
     pub id: u32,
@@ -329,6 +349,89 @@ impl HostKgslDevice {
         })
     }
 
+    /// Allocate a sparse Virtual Buffer Object (`KGSL_MEMFLAGS_VBO`) reserving `size` bytes
+    /// of contiguous GPU virtual address space with zero physical RAM allocation.
+    pub fn alloc_vbo(&self, size: u64) -> io::Result<HostVboObject> {
+        let aligned = size.max(4096).div_ceil(4096) * 4096;
+        let mut alloc = KgslGpuobjAlloc {
+            size: aligned,
+            flags: KGSL_MEMFLAGS_VBO,
+            va_len: 0,
+            mmapsize: 0,
+            id: 0,
+            metadata_len: 0,
+            metadata: 0,
+        };
+        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_ALLOC, &mut alloc)?;
+
+        let mut info = KgslGpuobjInfo {
+            id: alloc.id,
+            ..Default::default()
+        };
+        if let Err(e) = do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_INFO, &mut info) {
+            let _ = self.free_gpuobj_id(alloc.id);
+            return Err(e);
+        }
+        Ok(HostVboObject {
+            id: alloc.id,
+            gpuaddr: info.gpuaddr,
+            flags: info.flags,
+            size: info.size.max(aligned),
+        })
+    }
+
+    /// Import an existing page-aligned host virtual address range (such as `crosvm`'s
+    /// Gunyah-shared guest RAM `memfd` mapping) for zero-copy hardware-coherent GPU DMA.
+    pub fn import_useraddr(&self, virtaddr: u64, size: u64) -> io::Result<HostImportedRam> {
+        let aligned = size.max(4096).div_ceil(4096) * 4096;
+        let useraddr = KgslGpuobjImportUseraddr { virtaddr };
+        let mut imp = KgslGpuobjImport {
+            priv_ptr: (&useraddr as *const KgslGpuobjImportUseraddr) as u64,
+            priv_len: aligned,
+            flags: KGSL_CACHEMODE_WRITEBACK | KGSL_MEMFLAGS_IOCOHERENT,
+            mem_type: KGSL_USER_MEM_TYPE_ADDR,
+            id: 0,
+        };
+        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_IMPORT, &mut imp)?;
+
+        let mut info = KgslGpuobjInfo {
+            id: imp.id,
+            ..Default::default()
+        };
+        if let Err(e) = do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_INFO, &mut info) {
+            let _ = self.free_gpuobj_id(imp.id);
+            return Err(e);
+        }
+        Ok(HostImportedRam {
+            id: imp.id,
+            gpuaddr: info.gpuaddr,
+            flags: info.flags,
+            coherent: (info.flags & KGSL_MEMFLAGS_IOCOHERENT) != 0,
+            size: info.size.max(aligned),
+        })
+    }
+
+    /// Synchronously bind or unbind a batch of backing ranges inside a VBO.
+    pub fn bind_vbo_ranges(&self, vbo_id: u32, ranges: &[KgslGpumemBindRange]) -> io::Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        const MAX_BATCH: usize = 2048;
+        for chunk in ranges.chunks(MAX_BATCH) {
+            let mut req = KgslGpumemBindRanges {
+                ranges: chunk.as_ptr() as u64,
+                ranges_nents: chunk.len() as u32,
+                ranges_size: core::mem::size_of::<KgslGpumemBindRange>() as u32,
+                id: vbo_id,
+                flags: 0,
+                fence_id: 0,
+                padding: 0,
+            };
+            do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUMEM_BIND_RANGES, &mut req)?;
+        }
+        Ok(())
+    }
+
     /// Explicitly flush/invalidate CPU caches for a non-I/O-coherent KGSL GPU object.
     pub fn sync_gpuobj(&self, id: u32, offset: u64, length: u64, op: u32) -> io::Result<()> {
         let obj = KgslGpuobjSyncObj {
@@ -495,27 +598,42 @@ impl Drop for HostKgslDevice {
 /// `/dev/kgsl-3d0` `kgsl_process_private` address space and per-guest-context
 /// Adreno 830 draw contexts.
 ///
-/// Exploits Qualcomm SM8750's identical VA layout on host and guest:
-///   - Non-SVM arena (`0x40_0000_0000 .. 0x40_1000_0000`, 256 MiB): mapped 1:1 by
-///     a single contiguous `IOCTL_KGSL_GPUOBJ_ALLOC`. Because Linux `msm_kgsl` shares
-///     one GPU VA space per host process, all guest contexts share this single arena
-///     synchronously while keeping isolated hardware `drawctxt_id` handles.
-///   - SVM allocations (`< 0x40_0000_0000`): mapped 1:1 on demand via gap-aware
-///     `KGSL_MEMFLAGS_USE_CPU_MAP` + `mmap(hint = guest_va)`.
+/// Primary mode (**Zero-Copy Direct-DMA VBO**):
+///   - Reserves an 8 GiB sparse Virtual Buffer Object (`KGSL_MEMFLAGS_VBO`, 0 bytes physical RAM)
+///     at `0x40_0000_0000 .. 0x42_0000_0000`.
+///   - Lazily imports 32 MiB chunks of `crosvm`'s Gunyah-shared guest RAM via
+///     `IOCTL_KGSL_GPUOBJ_IMPORT(KGSL_USER_MEM_TYPE_ADDR, KGSL_MEMFLAGS_IOCOHERENT)`.
+///   - Dynamically binds guest SMMU VA->PA spans into the VBO via batched
+///     `IOCTL_KGSL_GPUMEM_BIND_RANGES` so the physical Adreno 830 executes directly against
+///     guest DRAM with hardware I/O coherency (zero CPU copy-in, zero writeback, zero hashing).
 ///
-/// Because every shader binary, bindless texture descriptor, UBWC render target, and
-/// PM4 IB sits at the exact same GPU VA on the host Adreno 830, guest command streams
-/// execute natively on the physical GPU with zero pointer rewriting.
+/// Fallback mode (legacy shadow arena):
+///   - Contiguous `IOCTL_KGSL_GPUOBJ_ALLOC` arena if VBO allocation is unavailable.
 pub struct HostKgslContextMirror {
     dev: HostKgslDevice,
-    non_svm_arena: HostGpuObject,
+    non_svm_arena: Option<HostGpuObject>,
+    vbo: Option<HostVboObject>,
+    ram_regions: Vec<(u64, u64, u64)>,
+    ram_chunks: HashMap<(usize, u64), HostImportedRam>,
+    bound_vbo: BTreeMap<u64, (u64, u64)>,
+    last_vbo_ttbr0: u64,
+    last_vbo_spans: Vec<(u64, u64, u64)>,
     svm_regions: BTreeMap<u64, HostGpuObject>,
     guest_ctxs: HashMap<(u64, u32), u32>,
 }
 
 impl HostKgslContextMirror {
-    /// Preferred contiguous 1:1 non-SVM mirror arena sizes (768 MiB -> 512 MiB -> 384 MiB -> 256 MiB).
-    /// Full Android 17 SystemUI + SetupWizard contexts can map >256 MiB of GPU buffers.
+    /// Preferred sparse VBO window sizes (8 GiB -> 4 GiB -> 2 GiB) at zero RAM cost.
+    const VBO_FALLBACK_SIZES: [u64; 3] = [
+        8 * 1024 * 1024 * 1024,
+        4 * 1024 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+    ];
+    /// Lazy guest-RAM import chunk size (32 MiB): balances one-time `get_user_pages` latency
+    /// (~7 ms/chunk) with minimal pinned footprint.
+    const RAM_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+
+    /// Preferred contiguous 1:1 non-SVM mirror arena sizes for legacy fallback mode.
     pub const NON_SVM_ARENA_BYTES: usize = 768 * 1024 * 1024;
     const ARENA_FALLBACK_SIZES: [usize; 4] = [
         768 * 1024 * 1024,
@@ -523,6 +641,51 @@ impl HostKgslContextMirror {
         384 * 1024 * 1024,
         256 * 1024 * 1024,
     ];
+
+    /// Construct a zero-copy VBO mirror over `ram_regions` (`(guest_pa_start, host_va_start, size)`).
+    pub fn new_zero_copy_vbo(mut ram_regions: Vec<(u64, u64, u64)>) -> io::Result<Self> {
+        ram_regions.retain(|&(_, hva, sz)| hva != 0 && sz >= 4096);
+        ram_regions.sort_by_key(|&(gpa, _, _)| gpa);
+        if ram_regions.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no guest RAM regions provided for zero-copy VBO",
+            ));
+        }
+        let mut dev = HostKgslDevice::open()?;
+        let mut last_err = None;
+        let mut vbo = None;
+        for &sz in &Self::VBO_FALLBACK_SIZES {
+            match dev.alloc_vbo(sz) {
+                Ok(obj) => {
+                    vbo = Some(obj);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let vbo = match vbo {
+            Some(obj) => obj,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "failed to allocate KGSL VBO")
+                }))
+            }
+        };
+        let _ = dev.ensure_draw_context()?;
+        Ok(Self {
+            dev,
+            non_svm_arena: None,
+            vbo: Some(vbo),
+            ram_regions,
+            ram_chunks: HashMap::with_capacity(64),
+            bound_vbo: BTreeMap::new(),
+            last_vbo_ttbr0: 0,
+            last_vbo_spans: Vec::new(),
+            svm_regions: BTreeMap::new(),
+            guest_ctxs: HashMap::new(),
+        })
+    }
 
     pub fn new() -> io::Result<Self> {
         let mut dev = HostKgslDevice::open()?;
@@ -548,39 +711,253 @@ impl HostKgslContextMirror {
         let _ = dev.ensure_draw_context()?;
         Ok(Self {
             dev,
-            non_svm_arena,
+            non_svm_arena: Some(non_svm_arena),
+            vbo: None,
+            ram_regions: Vec::new(),
+            ram_chunks: HashMap::new(),
+            bound_vbo: BTreeMap::new(),
+            last_vbo_ttbr0: 0,
+            last_vbo_spans: Vec::new(),
             svm_regions: BTreeMap::new(),
             guest_ctxs: HashMap::new(),
         })
     }
 
+    pub fn is_zero_copy_vbo(&self) -> bool {
+        self.vbo.is_some()
+    }
+
+    pub fn imported_ram_chunks(&self) -> usize {
+        self.ram_chunks.len()
+    }
+
     pub fn non_svm_base(&self) -> u64 {
-        self.non_svm_arena.gpuaddr
+        if let Some(ref vbo) = self.vbo {
+            vbo.gpuaddr
+        } else if let Some(ref arena) = self.non_svm_arena {
+            arena.gpuaddr
+        } else {
+            0x40_0000_0000
+        }
     }
 
     pub fn non_svm_end(&self) -> u64 {
-        self.non_svm_arena.gpuaddr + self.non_svm_arena.size as u64
+        if let Some(ref vbo) = self.vbo {
+            vbo.gpuaddr + vbo.size
+        } else if let Some(ref arena) = self.non_svm_arena {
+            arena.gpuaddr + arena.size as u64
+        } else {
+            0x40_0000_0000
+        }
     }
 
     pub fn arena_flags(&self) -> u64 {
-        self.non_svm_arena.flags
+        if let Some(ref vbo) = self.vbo {
+            vbo.flags
+        } else if let Some(ref arena) = self.non_svm_arena {
+            arena.flags
+        } else {
+            0
+        }
     }
 
     pub fn arena_coherent(&self) -> bool {
-        self.non_svm_arena.coherent
+        if self.vbo.is_some() {
+            self.ram_chunks.values().all(|c| c.coherent)
+        } else if let Some(ref arena) = self.non_svm_arena {
+            arena.coherent
+        } else {
+            false
+        }
+    }
+
+    fn ensure_ram_chunk(&mut self, pa: u64) -> Option<(u32, u64, u64)> {
+        let mut found = None;
+        for (idx, &(gpa, hva, sz)) in self.ram_regions.iter().enumerate() {
+            if pa >= gpa && pa < gpa + sz {
+                found = Some((idx, gpa, hva, sz));
+                break;
+            }
+        }
+        let (reg_idx, gpa, hva, reg_sz) = found?;
+        let reg_off = pa - gpa;
+        let chunk_off = (reg_off / Self::RAM_CHUNK_BYTES) * Self::RAM_CHUNK_BYTES;
+        let chunk_len = Self::RAM_CHUNK_BYTES.min(reg_sz - chunk_off);
+        let key = (reg_idx, chunk_off);
+        if !self.ram_chunks.contains_key(&key) {
+            let imp = self.dev.import_useraddr(hva + chunk_off, chunk_len).ok()?;
+            self.ram_chunks.insert(key, imp);
+        }
+        let obj = self.ram_chunks.get(&key)?;
+        let in_chunk_off = reg_off - chunk_off;
+        let avail = chunk_len - in_chunk_off;
+        Some((obj.id, in_chunk_off, avail))
+    }
+
+    fn vbo_is_bound(&self, va: u64, len: u64, pa: u64) -> bool {
+        if let Some((&k, &(k_len, k_pa))) = self.bound_vbo.range(..=va).next_back() {
+            let off = va - k;
+            if off + len <= k_len && k_pa + off == pa {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_vbo_bound(&mut self, va: u64, len: u64, pa: u64) {
+        let end = va + len;
+        let mut overlap: Vec<(u64, u64, u64)> = Vec::new();
+        if let Some((&k, &(k_len, k_pa))) = self.bound_vbo.range(..va).next_back() {
+            if k + k_len > va {
+                overlap.push((k, k_len, k_pa));
+            }
+        }
+        for (&k, &(k_len, k_pa)) in self.bound_vbo.range(va..end) {
+            overlap.push((k, k_len, k_pa));
+        }
+        for (k, k_len, k_pa) in overlap {
+            self.bound_vbo.remove(&k);
+            if k < va {
+                self.bound_vbo.insert(k, (va - k, k_pa));
+            }
+            let k_end = k + k_len;
+            if k_end > end {
+                let tail_off = end - k;
+                self.bound_vbo.insert(end, (k_end - end, k_pa + tail_off));
+            }
+        }
+        self.bound_vbo.insert(va, (len, pa));
+    }
+
+    /// Synchronize guest SMMU VA->PA spans into the 8 GiB sparse VBO via batched
+    /// `IOCTL_KGSL_GPUMEM_BIND_RANGES`. Only spans that differ from currently bound VBO
+    /// ranges are rebound; unchanged submissions perform zero ioctls and zero memory copies.
+    ///
+    /// Returns `(rebound_range_ops, missed_pages)`.
+    pub fn sync_vbo_spans(
+        &mut self,
+        pt_ttbr0: u64,
+        spans: &[(u64, u64, u64, bool)],
+    ) -> io::Result<(usize, usize)> {
+        let (vbo_id, vbo_base, vbo_end) = match self.vbo {
+            Some(ref vbo) => (vbo.id, vbo.gpuaddr, vbo.gpuaddr + vbo.size),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "sync_vbo_spans called on non-VBO mirror",
+                ))
+            }
+        };
+
+        // Ultra-fast path: identical ttbr0 and identical non-SVM spans -> 0 ioctls!
+        if self.last_vbo_ttbr0 == pt_ttbr0 && !self.last_vbo_spans.is_empty() {
+            let mut idx = 0usize;
+            let mut same = true;
+            for &(va, pa, sz, _wr) in spans {
+                if va >= vbo_base && va + sz <= vbo_end {
+                    if self.last_vbo_spans.get(idx) != Some(&(va, pa, sz)) {
+                        same = false;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            if same && idx == self.last_vbo_spans.len() {
+                return Ok((0, 0));
+            }
+        }
+
+        let mut bind_ops: Vec<KgslGpumemBindRange> = Vec::new();
+        let mut bound_to_record: Vec<(u64, u64, u64)> = Vec::new();
+        let mut new_spans: Vec<(u64, u64, u64)> = Vec::with_capacity(spans.len());
+        let mut missed_pages = 0usize;
+
+        for &(va, pa, sz, _wr) in spans {
+            if va < vbo_base || va + sz > vbo_end {
+                continue;
+            }
+            new_spans.push((va, pa, sz));
+            if self.vbo_is_bound(va, sz, pa) {
+                continue;
+            }
+            let mut cur_off = 0u64;
+            while cur_off < sz {
+                let cur_va = va + cur_off;
+                let cur_pa = pa + cur_off;
+                let Some((child_id, child_off, max_seg)) = self.ensure_ram_chunk(cur_pa) else {
+                    missed_pages += ((sz - cur_off) / 4096) as usize;
+                    break;
+                };
+                let seg = (sz - cur_off).min(max_seg);
+                bind_ops.push(KgslGpumemBindRange {
+                    child_offset: child_off,
+                    target_offset: cur_va - vbo_base,
+                    length: seg,
+                    child_id,
+                    op: KGSL_GPUMEM_RANGE_OP_BIND,
+                });
+                bound_to_record.push((cur_va, seg, cur_pa));
+                cur_off += seg;
+            }
+        }
+
+        if !bind_ops.is_empty() {
+            if let Err(e) = self.dev.bind_vbo_ranges(vbo_id, &bind_ops) {
+                self.bound_vbo.clear();
+                self.last_vbo_spans.clear();
+                self.last_vbo_ttbr0 = 0;
+                return Err(e);
+            }
+            for (cur_va, seg, cur_pa) in bound_to_record {
+                self.record_vbo_bound(cur_va, seg, cur_pa);
+            }
+        }
+
+        self.last_vbo_ttbr0 = pt_ttbr0;
+        self.last_vbo_spans = new_spans;
+        Ok((bind_ops.len(), missed_pages))
+    }
+
+    pub fn is_va_mapped(&self, va: u64, len: u64) -> bool {
+        if let Some(ref vbo) = self.vbo {
+            if va >= vbo.gpuaddr && va.saturating_add(len) <= vbo.gpuaddr + vbo.size {
+                return true;
+            }
+        }
+        if let Some(ref arena) = self.non_svm_arena {
+            if va >= arena.gpuaddr && va.saturating_add(len) <= arena.gpuaddr + arena.size as u64 {
+                return true;
+            }
+        }
+        if let Some((&k, obj)) = self.svm_regions.range(..=va).next_back() {
+            let off = va - k;
+            if off.saturating_add(len) <= obj.size as u64 {
+                return true;
+            }
+        }
+        false
     }
 
     fn sync_range_to_gpu(&self, min_va: u64, max_va: u64) {
         fence(Ordering::SeqCst);
-        if !self.non_svm_arena.coherent {
-            let base = self.non_svm_arena.gpuaddr;
-            let end = base + self.non_svm_arena.size as u64;
-            let lo = min_va.max(base);
-            let hi = max_va.min(end);
-            if hi > lo {
+        if let Some(ref arena) = self.non_svm_arena {
+            if !arena.coherent {
+                let base = arena.gpuaddr;
+                let end = base + arena.size as u64;
+                let lo = min_va.max(base);
+                let hi = max_va.min(end);
+                if hi > lo {
+                    let _ = self
+                        .dev
+                        .sync_gpuobj(arena.id, lo - base, hi - lo, KGSL_CACHE_OP_FLUSH);
+                }
+            }
+        }
+        for chunk in self.ram_chunks.values() {
+            if !chunk.coherent {
                 let _ = self
                     .dev
-                    .sync_gpuobj(self.non_svm_arena.id, lo - base, hi - lo, KGSL_CACHE_OP_FLUSH);
+                    .sync_gpuobj(chunk.id, 0, chunk.size, KGSL_CACHE_OP_FLUSH);
             }
         }
         for obj in self.svm_regions.values() {
@@ -593,15 +970,24 @@ impl HostKgslContextMirror {
     }
 
     fn sync_range_from_gpu(&self, min_va: u64, max_va: u64) {
-        if !self.non_svm_arena.coherent {
-            let base = self.non_svm_arena.gpuaddr;
-            let end = base + self.non_svm_arena.size as u64;
-            let lo = min_va.max(base);
-            let hi = max_va.min(end);
-            if hi > lo {
+        if let Some(ref arena) = self.non_svm_arena {
+            if !arena.coherent {
+                let base = arena.gpuaddr;
+                let end = base + arena.size as u64;
+                let lo = min_va.max(base);
+                let hi = max_va.min(end);
+                if hi > lo {
+                    let _ = self
+                        .dev
+                        .sync_gpuobj(arena.id, lo - base, hi - lo, KGSL_CACHE_OP_INV);
+                }
+            }
+        }
+        for chunk in self.ram_chunks.values() {
+            if !chunk.coherent {
                 let _ = self
                     .dev
-                    .sync_gpuobj(self.non_svm_arena.id, lo - base, hi - lo, KGSL_CACHE_OP_INV);
+                    .sync_gpuobj(chunk.id, 0, chunk.size, KGSL_CACHE_OP_INV);
             }
         }
         for obj in self.svm_regions.values() {
@@ -622,7 +1008,6 @@ impl HostKgslContextMirror {
         let mut all_ok = true;
 
         while cur < end {
-            // Skip past any existing region covering `cur`
             if let Some((&k, obj)) = self.svm_regions.range(..=cur).next_back() {
                 let reg_end = k + obj.size as u64;
                 if reg_end > cur {
@@ -630,7 +1015,6 @@ impl HostKgslContextMirror {
                     continue;
                 }
             }
-            // Clamp next allocation end so it doesn't overlap the next existing region
             let next_existing = self
                 .svm_regions
                 .range(cur..)
@@ -653,11 +1037,13 @@ impl HostKgslContextMirror {
 
     /// Return a mutable slice into the host shadow mapping for `[va, va + len)`.
     pub fn slice_mut(&mut self, va: u64, len: usize) -> Option<&mut [u8]> {
-        let base = self.non_svm_arena.gpuaddr;
-        let size = self.non_svm_arena.size as u64;
-        if va >= base && va + (len as u64) <= base + size {
-            let off = (va - base) as usize;
-            return Some(&mut self.non_svm_arena.as_mut_slice()[off..off + len]);
+        if let Some(ref mut arena) = self.non_svm_arena {
+            let base = arena.gpuaddr;
+            let size = arena.size as u64;
+            if va >= base && va + (len as u64) <= base + size {
+                let off = (va - base) as usize;
+                return Some(&mut arena.as_mut_slice()[off..off + len]);
+            }
         }
         if let Some((&k, obj)) = self.svm_regions.range_mut(..=va).next_back() {
             let off = (va - k) as usize;
@@ -670,11 +1056,13 @@ impl HostKgslContextMirror {
 
     /// Return a read-only slice into the host shadow mapping for `[va, va + len)`.
     pub fn slice(&self, va: u64, len: usize) -> Option<&[u8]> {
-        let base = self.non_svm_arena.gpuaddr;
-        let size = self.non_svm_arena.size as u64;
-        if va >= base && va + (len as u64) <= base + size {
-            let off = (va - base) as usize;
-            return Some(&self.non_svm_arena.as_slice()[off..off + len]);
+        if let Some(ref arena) = self.non_svm_arena {
+            let base = arena.gpuaddr;
+            let size = arena.size as u64;
+            if va >= base && va + (len as u64) <= base + size {
+                let off = (va - base) as usize;
+                return Some(&arena.as_slice()[off..off + len]);
+            }
         }
         if let Some((&k, obj)) = self.svm_regions.range(..=va).next_back() {
             let off = (va - k) as usize;
@@ -698,7 +1086,7 @@ impl HostKgslContextMirror {
         timeout_ms: u32,
     ) -> io::Result<u32> {
         for &(addr, sz) in ibs {
-            if self.slice(addr, sz as usize).is_none() {
+            if !self.is_va_mapped(addr, sz) {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrNotAvailable,
                     format!(
@@ -748,5 +1136,17 @@ impl Drop for HostKgslContextMirror {
             self.dev.destroy_draw_context(ctx_id);
         }
         self.guest_ctxs.clear();
+        if let Some(vbo) = self.vbo.take() {
+            let _ = self.dev.free_gpuobj_id(vbo.id);
+        }
+        for (_, chunk) in self.ram_chunks.drain() {
+            let _ = self.dev.free_gpuobj_id(chunk.id);
+        }
+        if let Some(arena) = self.non_svm_arena.take() {
+            let _ = self.dev.free_gpuobj(arena);
+        }
+        for (_, obj) in std::mem::take(&mut self.svm_regions) {
+            let _ = self.dev.free_gpuobj(obj);
+        }
     }
 }

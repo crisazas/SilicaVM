@@ -1383,10 +1383,23 @@ impl AdrenoGpuAdapter {
         }
 
         if host_mirror.is_none() {
-            let m = HostKgslContextMirror::new()
-                .map_err(|e| format!("HostKgslContextMirror::new failed: {e}"))?;
+            let ram_regions: Vec<(u64, u64, u64)> = mem
+                .regions()
+                .map(|r| (r.guest_addr.0, r.host_addr as u64, r.size as u64))
+                .collect();
+            let m = match HostKgslContextMirror::new_zero_copy_vbo(ram_regions) {
+                Ok(vbo_mirror) => vbo_mirror,
+                Err(vbo_err) => {
+                    base::warn!(
+                        "[silicavm-gpu] zero-copy VBO unavailable ({vbo_err}); falling back to shadow arena"
+                    );
+                    HostKgslContextMirror::new()
+                        .map_err(|e| format!("HostKgslContextMirror::new failed: {e}"))?
+                }
+            };
             base::info!(
-                "[silicavm-gpu] created shared 1:1 Adreno830 host mirror (arena={:#x}..{:#x}, flags={:#x}, coherent={}, first ttbr0={:#x} tsz={} spans={})",
+                "[silicavm-gpu] created shared 1:1 Adreno830 host mirror (mode={}, arena={:#x}..{:#x}, flags={:#x}, coherent={}, first ttbr0={:#x} tsz={} spans={})",
+                if m.is_zero_copy_vbo() { "zero-copy-vbo" } else { "shadow-arena" },
                 m.non_svm_base(),
                 m.non_svm_end(),
                 m.arena_flags(),
@@ -1402,88 +1415,126 @@ impl AdrenoGpuAdapter {
         let min_va = spans.first().map(|p| p.0).unwrap_or(0);
         let max_va = spans.last().map(|p| p.0 + p.2).unwrap_or(0);
 
+        let non_svm_base = mirror.non_svm_base();
+        let non_svm_end = mirror.non_svm_end();
+        let vbo_mode = mirror.is_zero_copy_vbo();
+
         let same_ttbr0 = sync_st.last_ttbr0 == pt_ttbr0;
         if !same_ttbr0 {
             sync_st.last_ttbr0 = pt_ttbr0;
             sync_st.page_hashes.clear();
         }
 
-        // Ensure any mapped SVM ranges (`< non_svm_base` or high 39-bit SVM `>= 0x50_0000_0000`)
-        // have 1:1 host mappings.
-        let non_svm_base = mirror.non_svm_base();
-        for &(va, _pa, sz, _wr) in &spans {
-            if va < non_svm_base || va >= 0x50_0000_0000 {
-                mirror.ensure_svm_range(va, sz as usize);
-            }
-        }
-
-        // Zero-copy GuestMemory slice copy-in:
-        //  - GPU-RO (`!wr`) pages can STILL be written by the guest CPU (PM4 IBs, uniforms,
-        //    texture uploads), so we ALWAYS compare against guest RAM (NEON memcmp) and copy
-        //    any changed pages, while skipping them completely on GPU writeback.
-        //  - GPU-RW (`wr`) pages use a 4-lane NEON-vectorizable 256-bit fingerprint to skip
-        //    rewriting unchanged pages AND detect exact GPU-modified pages on writeback without
-        //    allocating a multi-100 MiB snapshot.
         let mut synced_in = 0usize;
         let mut missed = 0usize;
         let mut min_miss_va = u64::MAX;
         let mut max_miss_va = 0u64;
         sync_st.wr_pages.clear();
 
-        for &(va, pa, sz, wr) in &spans {
-            let len = sz as usize;
-            let Some(dst_span) = mirror.slice_mut(va, len) else {
-                missed += len / 4096;
-                min_miss_va = min_miss_va.min(va);
-                max_miss_va = max_miss_va.max(va + sz);
-                continue;
-            };
-            let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), len) else {
-                continue;
-            };
-            // SAFETY: `vslice` is valid for `len` bytes backed by live crosvm guest RAM mmap.
-            let src_span = unsafe { std::slice::from_raw_parts(vslice.as_ptr(), len) };
+        if vbo_mode {
+            // Zero-Copy Direct-DMA VBO path: bind changed guest SMMU VA->PA ranges directly
+            // into the 8 GiB host VBO backed by Gunyah-shared guest DRAM (0 CPU copies, 0 hashing).
+            let (rebound, vbo_missed) = mirror
+                .sync_vbo_spans(pt_ttbr0, &spans)
+                .map_err(|e| format!("sync_vbo_spans failed: {e}"))?;
+            synced_in = rebound;
+            missed += vbo_missed;
 
-            if !wr {
-                if !same_ttbr0 {
-                    dst_span.copy_from_slice(src_span);
-                    synced_in += len / 4096;
-                } else {
+            // Handle any rare SVM allocations outside `[non_svm_base, non_svm_end)`.
+            for &(va, pa, sz, wr) in &spans {
+                if va >= non_svm_base && va + sz <= non_svm_end {
+                    continue;
+                }
+                mirror.ensure_svm_range(va, sz as usize);
+                let len = sz as usize;
+                let Some(dst_span) = mirror.slice_mut(va, len) else {
+                    missed += len / 4096;
+                    min_miss_va = min_miss_va.min(va);
+                    max_miss_va = max_miss_va.max(va + sz);
+                    continue;
+                };
+                let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), len) else {
+                    continue;
+                };
+                let src_span = unsafe { std::slice::from_raw_parts(vslice.as_ptr(), len) };
+                dst_span.copy_from_slice(src_span);
+                if wr {
                     let mut off = 0usize;
                     while off + 4096 <= len {
                         let s_pg = &src_span[off..off + 4096];
-                        let d_pg = &mut dst_span[off..off + 4096];
-                        if s_pg != d_pg {
-                            d_pg.copy_from_slice(s_pg);
-                            synced_in += 1;
-                        }
+                        sync_st
+                            .wr_pages
+                            .push((va + off as u64, pa + off as u64, hash_page_256_fast(s_pg)));
                         off += 4096;
                     }
                 }
-                continue;
+            }
+        } else {
+            // Legacy shadow-arena fallback (copies changed pages into host shadow GPU object).
+            for &(va, _pa, sz, _wr) in &spans {
+                if va < non_svm_base || va >= 0x50_0000_0000 {
+                    mirror.ensure_svm_range(va, sz as usize);
+                }
             }
 
-            let mut off = 0usize;
-            while off + 4096 <= len {
-                let cur_va = va + off as u64;
-                let cur_pa = pa + off as u64;
-                let s_pg = &src_span[off..off + 4096];
-                let h = hash_page_256_fast(s_pg);
-                if !same_ttbr0 || sync_st.page_hashes.get(&cur_va) != Some(&h) {
-                    dst_span[off..off + 4096].copy_from_slice(s_pg);
-                    sync_st.page_hashes.insert(cur_va, h);
-                    synced_in += 1;
+            for &(va, pa, sz, wr) in &spans {
+                let len = sz as usize;
+                let Some(dst_span) = mirror.slice_mut(va, len) else {
+                    missed += len / 4096;
+                    min_miss_va = min_miss_va.min(va);
+                    max_miss_va = max_miss_va.max(va + sz);
+                    continue;
+                };
+                let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), len) else {
+                    continue;
+                };
+                // SAFETY: `vslice` is valid for `len` bytes backed by live crosvm guest RAM mmap.
+                let src_span = unsafe { std::slice::from_raw_parts(vslice.as_ptr(), len) };
+
+                if !wr {
+                    if !same_ttbr0 {
+                        dst_span.copy_from_slice(src_span);
+                        synced_in += len / 4096;
+                    } else {
+                        let mut off = 0usize;
+                        while off + 4096 <= len {
+                            let s_pg = &src_span[off..off + 4096];
+                            let d_pg = &mut dst_span[off..off + 4096];
+                            if s_pg != d_pg {
+                                d_pg.copy_from_slice(s_pg);
+                                synced_in += 1;
+                            }
+                            off += 4096;
+                        }
+                    }
+                    continue;
                 }
-                sync_st.wr_pages.push((cur_va, cur_pa, h));
-                off += 4096;
+
+                let mut off = 0usize;
+                while off + 4096 <= len {
+                    let cur_va = va + off as u64;
+                    let cur_pa = pa + off as u64;
+                    let s_pg = &src_span[off..off + 4096];
+                    let h = hash_page_256_fast(s_pg);
+                    if !same_ttbr0 || sync_st.page_hashes.get(&cur_va) != Some(&h) {
+                        dst_span[off..off + 4096].copy_from_slice(s_pg);
+                        sync_st.page_hashes.insert(cur_va, h);
+                        synced_in += 1;
+                    }
+                    sync_st.wr_pages.push((cur_va, cur_pa, h));
+                    off += 4096;
+                }
             }
         }
         let in_us = t_start.elapsed().as_micros();
 
         let mut ib_head = [0u32; 4];
-        if let Some(s) = mirror.slice(ib0, 16) {
-            for j in 0..4 {
-                ib_head[j] = u32::from_le_bytes(s[j * 4..(j + 1) * 4].try_into().unwrap());
+        if let Some(ib_pa) = SmmuSharedState::walk_table(pt_ttbr0, tsz, ib0, &|p| read_guest_u64(mem, p)) {
+            let mut raw = [0u8; 16];
+            if mem.read_exact_at_addr(&mut raw, GuestAddress(ib_pa)).is_ok() {
+                for j in 0..4 {
+                    ib_head[j] = u32::from_le_bytes(raw[j * 4..(j + 1) * 4].try_into().unwrap());
+                }
             }
         }
 
@@ -1498,8 +1549,8 @@ impl AdrenoGpuAdapter {
             })?;
         let gpu_us = t_gpu.elapsed().as_micros();
 
-        // Diff-only writeback: hash each writable 4 KiB page in the host mirror and write back
-        // ONLY pages whose 256-bit fingerprint changed during GPU execution.
+        // Writeback is a complete no-op (`0 us`) in Zero-Copy VBO mode (only runs for legacy
+        // shadow arena or rare SVM spans).
         let t_out = Instant::now();
         let mut synced_out = 0usize;
         for &(va, pa, pre_h) in &sync_st.wr_pages {
