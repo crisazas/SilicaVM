@@ -1,0 +1,36 @@
+# Guest SoC Platform Topology: Samsung Exynos 1380 (s5e8835)
+
+schema_version = 1
+id = "exynos-s5e8835"
+vendor = "samsung"
+arch = "aarch64"
+min_ram_mb = 3072
+recommended_ram_mb = 4096
+timer_freq_hz = 26000000
+
+[gpu]
+required_family = "mali-valhall-jm"
+model = "mali-g68-mp5"
+preferred_mode = "same-silicon-proxy"
+fallback_mode = "cross-gpu-emu"
+
+[stealth]
+forbid_virtio_nodes = true
+forbid_hypervisor_dt_strings = ["qemu", "crosvm", "virtio"]
+selinux_mode = "enforcing"
+verified_boot_state = "green"
+bootloader_locked = true
+
+[hw_models]
+required = [
+  "soc/exynos-s5e8835/gicv3",
+  "soc/exynos-s5e8835/uart",
+  "soc/exynos-s5e8835/cmu-pmu",
+  "soc/exynos-s5e8835/ufs",
+  "soc/exynos-s5e8835/thermal",
+  "security/trustzone/rkp-uh-stub",
+  "security/strongbox",
+  "gpu/mali-jm-proxy",
+  "peripherals/dpu-fb",
+  "peripherals/touch-i2c",
+]

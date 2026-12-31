@@ -1,0 +1,47 @@
+# Host SoC Definition: Qualcomm Snapdragon 8 Elite (SM8750 / Pakala)
+
+schema_version = 1
+id = "sm8750"
+vendor = "qualcomm"
+marketing_name = "Snapdragon 8 Elite"
+arch = "aarch64"
+
+[hypervisor]
+backend = "gunyah"
+device_node = "/dev/gunyah"
+vm_mode = "protected-vm-pseudo-unprotected"
+requires_unlocked_bootloader = false
+requires_root = true
+root_notes = "Works on locked-bootloader hosts via temporary root / KernelSU without tripping Knox."
+timer_freq_hz = 19200000
+
+[cpu]
+total_cores = 8
+layout = "4E+4P"
+clusters = [
+  { name = "efficiency", cpus = [0, 1, 2, 3], max_freq_khz = 3532800 },
+  { name = "performance", cpus = [4, 5], max_freq_khz = 3532800 },
+  { name = "prime", cpus = [6, 7], max_freq_khz = 4473600 },
+]
+
+[gpu]
+family = "adreno-8xx"
+model = "adreno-830"
+device_node = "/dev/kgsl-3d0"
+proxy_backend = "adreno-kgsl-proxy"
+
+[kernel]
+kmi = "android15-6.6"
+required_modules = [
+  "gh-hugepage-reserve",
+  "gunyah-host-share",
+  "udmabuf",
+]
+
+[bridges]
+display = "qcom-sde-kms"
+audio = "qcom-agm-direct"
+sensors = "qcom-ssc-qrtr"
+wifi = "af-packet-nl80211"
+bluetooth = "aidl-hci-direct"
+video_vpu = "msm-vidc-v4l2"

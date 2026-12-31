@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Local OEM firmware integrity lock for: samsung-s25-ultra-stock (SM-S938B)
+# Place your own extracted stock images under firmware/samsung-s25-ultra-stock/
+# and replace PENDING_SHA256 entries before staging. Never commit OEM binaries.
+
+[metadata]
+profile = "samsung-s25-ultra-stock"
+build_id = "PENDING_BUILD_ID"
+security_patch = "PENDING_PATCH_DATE"
+
+[[artifacts]]
+name = "boot.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "init_boot.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "vendor_boot.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "vbmeta.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "super.img"
+required = true
+sha256 = "PENDING_SHA256"

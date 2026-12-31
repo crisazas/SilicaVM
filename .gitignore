@@ -1,0 +1,40 @@
+# Build outputs and local staging (never commit)
+out/
+build/
+target/
+*.o
+*.a
+*.so
+*.ko
+*.elf
+*.bin
+
+# Proprietary OEM firmware, ROM images, disk images, and keyboxes (never commit)
+firmware/
+keyboxes/
+*.img
+*.img.lz4
+*.raw
+*.qcow2
+*.tar.md5
+*.pit
+*.xml.keybox
+keybox.xml
+
+# Local secrets & environment overrides
+.env
+.env.local
+*.pem
+*.key
+*.p12
+*.jks
+
+# Python / OS / IDE noise
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log

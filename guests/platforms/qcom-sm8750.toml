@@ -1,0 +1,38 @@
+# Guest SoC Platform Topology: Qualcomm Snapdragon 8 Elite (SM8750)
+
+schema_version = 1
+id = "qcom-sm8750"
+vendor = "qualcomm"
+arch = "aarch64"
+min_ram_mb = 4096
+recommended_ram_mb = 6144
+timer_freq_hz = 19200000
+
+[gpu]
+required_family = "adreno-8xx"
+model = "adreno-830"
+preferred_mode = "same-silicon-proxy"
+fallback_mode = "cross-gpu-emu"
+
+[stealth]
+forbid_virtio_nodes = true
+forbid_hypervisor_dt_strings = ["qemu", "crosvm", "virtio", "droidvm"]
+selinux_mode = "enforcing"
+verified_boot_state = "green"
+bootloader_locked = true
+
+[hw_models]
+required = [
+  "soc/qcom-sm8750/gicv3",
+  "soc/qcom-sm8750/uart",
+  "soc/qcom-sm8750/rpmh-clk",
+  "soc/qcom-sm8750/ufs-ice",
+  "soc/qcom-sm8750/thermal",
+  "security/trustzone/qsee-smc",
+  "security/strongbox",
+  "gpu/adreno-kgsl-proxy",
+  "peripherals/dpu-fb",
+  "peripherals/touch-i2c",
+  "peripherals/wifi",
+  "peripherals/bt-hci",
+]

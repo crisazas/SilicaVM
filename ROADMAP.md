@@ -1,0 +1,63 @@
+# Implementation Roadmap
+
+This roadmap tracks the incremental milestones to bring up an **untouched Samsung Galaxy S25 stock guest (`SM8750` / Adreno 830)** on a **Galaxy S25 host (`SM-S931B`) over `/dev/gunyah`**, and then generalize across additional hosts and emulated chips.
+
+---
+
+## Phase 0 — Repository Foundation & Reproducible Toolchains (Current)
+- [x] Define decoupled `Host × VMM/HW-Models × Guest` layout.
+- [x] Pin upstream `crosvm`, `gh-hugepage-reserve`, `gunyah_host_mod`, Rust, NDK, and GKI DDK digests in [VERSIONS.env](VERSIONS.env).
+- [x] Create initial manifests for `samsung-s25-pa1q`, `samsung-s25-ultra-pa3q`, `samsung-tab-s10-lite`, and `samsung-s25-stock`.
+- [x] Implement manifest schema validator (`scripts/validate-manifests.py`) and unified CLI wrappers (`build.sh`, `stage.sh`, `run.sh`, `audit-stealth.sh`).
+- [ ] Verify containerized `crosvm` (`aarch64-linux-android`) + GKI 6.6 host module builds inside Docker on Linux x86_64.
+
+**Exit Criteria**: `./scripts/validate-manifests.py` passes cleanly; Docker images build reproducible `crosvm` and GKI `.ko` binaries verified by SHA-256.
+
+---
+
+## Phase 1 — Stealth Gunyah Bring-up & Headless Stock Kernel Boot
+- [ ] Boot a minimal ARM64 Linux/GKI test kernel over `/dev/gunyah` on `samsung-s25-pa1q` using `crosvm` + `gh-hugepage-reserve` + real GICv3 SPIs.
+- [ ] Implement the **Stealth FDT Builder** (`vmm/core/`) that strips all `virtio`/`crosvm` DT nodes and loads the authentic `SM8750` Device Tree layout.
+- [ ] Implement Phase-1 `hw-models/soc/qcom-sm8750/` MMIO + SMC stubs required for the **untouched Samsung S25 stock kernel** to reach `init` and `logcat` over emulated UART/ramconsole:
+  - GICv3 + ARM Generic Timer (19.2 MHz native `SM8750` frequency — zero scaling needed on same-silicon!).
+  - Essential `SCM` / `QSEE` / Samsung hypervisor (`UH`/`RKP`) SMC/HVC trap handlers.
+  - Clock/RPMh/regulator/interconnect stub MMIO models.
+  - Emulated **UFS + ICE (Inline Crypto Engine)** controller backed by local raw disk images (`super`, `userdata`, `metadata`, `vbmeta`, `vendor_boot`).
+  - Thermal zone stubs (`sysfs` thermal hierarchy).
+
+**Exit Criteria**: Untouched Samsung S25 stock kernel boots under `/dev/gunyah`, mounts `dm-verity` partitions with `SELinux Enforcing`, and reaches Android `init` / `servicemanager` with zero `virtio` entries in `/sys` or `/dev`.
+
+---
+
+## Phase 2 — Same-Silicon Adreno 830 GPU Proxy (`adreno-kgsl-proxy`) & Display
+- [ ] Reverse-map and implement the minimal Adreno 830 MMIO + GMU initialization register set so the guest's untouched `msm_kgsl` driver attaches cleanly and creates `/dev/kgsl-3d0`.
+- [ ] Implement guest GPU page-table shadowing (`SMMU` / `CP_SMMU_TABLE_UPDATE` tracking) mapped to host `/dev/kgsl-3d0` buffer objects.
+- [ ] Forward user-mode **PM4 Indirect Buffers** (with native A8xx shader binaries untouched) to host `/dev/kgsl-3d0` and inject completion fences via GICv3 SPIs.
+- [ ] Connect emulated Qualcomm DPU/framebuffer scanout zero-copy to host **Qualcomm SDE KMS** (`1080×2340@120Hz` on S25).
+- [ ] Connect emulated Samsung **I2C touch controller** directly to host touchscreen input (full control without ADB).
+
+**Exit Criteria**: Full One UI stock home screen renders smoothly at 60–120 Hz using untouched Samsung GLES/Vulkan drivers; Google's **DroidGuasso** test scenes match the physical host byte-for-byte.
+
+---
+
+## Phase 3 — Peripherals, TrustZone & Pluggable StrongBox
+- [ ] Bridge Wi-Fi, Bluetooth HCI, battery/fuel-gauge, and Qualcomm SSC sensors through emulated native hardware interfaces (no `virtio-net`/`virtio-input` visible to guest).
+- [ ] Implement `hw-models/security/trustzone/` (`smcinvoke` / `qseecom` / KeyMint transport).
+- [ ] Implement **StrongBox Mode A** (`strongbox-emu` with runtime local keybox + per-instance synthetic hardware identity).
+- [ ] Prototype **StrongBox Mode B** (`strongbox-host-bridge`) leveraging the locked-bootloader S25 host's genuine hardware StrongBox when host and guest builds match.
+- [ ] Run automated stealth & integrity suite (`scripts/audit-stealth.sh`): verify `sysfs`/`/dev`/DTB cleanliness, Verified Boot Green, SELinux Enforcing, CPU timing stability, Play Integrity Strong, UChecker, and Duck Detector.
+
+**Exit Criteria**: Stock S25 guest passes all stealth audits and integrity checks with zero root/Magisk/modules inside the guest.
+
+---
+
+## Phase 4 — Multi-Host Expansion
+- [ ] Add verified `host.toml` support for **Galaxy S25 Ultra (`samsung-s25-ultra-pa3q`)** over the shared `sm8750` host stack.
+- [ ] Add **KVM backend** (`vmm/backends/kvm/`) and `hosts/socs/s5e8835/` for **Galaxy Tab S10 Lite** (`Exynos 1380` with unlocked custom RKP-free kernel) + `mali-jm-proxy` for Mali-G68 MP5.
+
+---
+
+## Phase 5 — Multi-Guest & Cross-Chip Emulation
+- [ ] Add guest profiles sharing `SM8750` (e.g. `samsung-s25-ultra-stock`, other Snapdragon 8 Elite devices).
+- [ ] Add `s5e8835` guest profiles (Galaxy A54 / A35 / Tab S9 FE) running same-silicon on Tab S10 Lite.
+- [ ] Evaluate `hw-models/gpu/cross-gpu-emu/` for cross-chip targets (e.g. Adreno 730 or Pixel Tensor Mali-G715 running on an Adreno 830 host).

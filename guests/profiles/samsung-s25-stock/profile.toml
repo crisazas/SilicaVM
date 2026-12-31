@@ -1,0 +1,28 @@
+# Emulated Guest Profile: Samsung Galaxy S25 Stock (SM-S931B / pa1q)
+
+schema_version = 1
+id = "samsung-s25-stock"
+platform = "qcom-sm8750"
+oem = "samsung"
+model = "SM-S931B"
+codename = "pa1q"
+marketing_name = "Samsung Galaxy S25 (Stock Untouched)"
+android_version = 16
+stock_untouched = true
+status = "mvp-primary"
+
+[display]
+width = 1080
+height = 2340
+dpi = 416
+refresh_hz = 120
+
+[security]
+# Supported modes: "emu-keybox" (local gitignored keybox) or "host-bridge" (locked-bootloader same-model host)
+strongbox_mode = "emu-keybox"
+synthetic_identity = true
+
+[firmware]
+lock_file = "firmware.lock"
+local_dir = "firmware/samsung-s25-stock"
+patch_dir = "patches"

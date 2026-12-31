@@ -1,0 +1,80 @@
+# android-emulator
+
+Hardware-virtualized, stealth-focused **full-system Android emulation running directly on Android devices** (starting with Qualcomm Type-1 **Gunyah** EL2 virtualization on **Samsung Galaxy S25 / Snapdragon 8 Elite**).
+
+The core design goal is to run **unmodified stock Android kernels and ROMs** with **zero `virtio` / `qemu` / `crosvm` traces** in the guest, exploiting **same-silicon execution** (native EL1/EL0 CPU + native GPU command-stream forwarding on matching Adreno/Mali hardware) instead of emulating a GPU ISA from scratch.
+
+---
+
+## Key Principles
+
+1. **Decoupled `Host × VMM/HW-Models × Guest` architecture**: Adding a new host phone (e.g. Galaxy S25 Ultra, Galaxy Tab S10 Lite) or a new emulated guest profile (e.g. S25 stock, S25 Ultra stock, Pixel) never duplicates VMM code, SoC modules, or patches.
+2. **Same-Silicon Acceleration**:
+   - **CPU**: Native hardware EL1/EL0 execution via `/dev/gunyah` (Qualcomm) or `/dev/kvm` (unlocked Exynos/ARM64) — eliminating TCG JIT overhead and CPU timing anomalies.
+   - **GPU**: Shadow MMIO + native command-stream forwarding (`PM4/IB` to host `/dev/kgsl-3d0` on Adreno 830; `JM` job chains to `/dev/mali0` on Mali-G68 MP5) so untouched vendor GLES/Vulkan drivers execute native shaders directly on physical ALUs with bit-exact rendering.
+3. **Zero-Trace Guest Environment**: All guest-visible devices are modeled as native SoC MMIO/I2C/SPI/SMC hardware in Rust (`crosvm` `BusDevice`s), keeping `/sys`, `/dev`, and the Flattened Device Tree (FDT) clean of virtualization artifacts.
+4. **100% Reproducible & Clean Git Hygiene**:
+   - All toolchains and upstream commits are pinned in [VERSIONS.env](VERSIONS.env) and built inside [docker/](docker/).
+   - Every OEM firmware image is verified locally by SHA-256 (`firmware.lock`) under gitignored `firmware/` and `out/`.
+   - **No proprietary firmware, ROMs, vendor blobs, or attestation keyboxes are stored in this repository.**
+
+---
+
+## Initial Target Pair (MVP)
+
+| Role | Target | Key Stack |
+| :--- | :--- | :--- |
+| **Host Device** | `samsung-s25-pa1q` (Galaxy S25 `SM-S931B`, Snapdragon 8 Elite `SM8750`, Adreno 830, locked bootloader + temp-root / KernelSU) | `/dev/gunyah`, `gh-hugepage-reserve`, `gunyah-host-share`, Qualcomm SDE KMS, `/dev/kgsl-3d0` |
+| **VMM Core** | `crosvm` (Rust, pinned in `VERSIONS.env`) | Custom Rust MMIO `BusDevice`s, GICv3 edge/level SPIs, stealth FDT builder |
+| **Guest Profile** | `samsung-s25-stock` (unmodified Samsung S25 stock kernel + ROM, `SM8750` / Adreno 830) | Zero guest patches, native `msm_kgsl` via Adreno KGSL proxy, pluggable StrongBox |
+
+---
+
+## Repository Layout
+
+```text
+android-emulator/
+├── ARCHITECTURE.md          # Full architectural specification & interfaces
+├── ROADMAP.md               # Phased milestones (Phase 0 -> Phase 5)
+├── VERSIONS.env             # Pinned upstream commits & Docker/DDK digests
+├── docker/                  # Reproducible containerized toolchains
+├── vmm/                     # crosvm backend integration, stealth FDT, upstream patches
+├── hw-models/               # Reusable Rust hardware models (SoC, GPU proxy, TrustZone/StrongBox)
+├── hosts/                   # Physical host SoC stacks + per-device host.toml manifests
+├── guests/                  # Emulated SoC topologies + per-device profile.toml & firmware.lock
+├── scripts/                 # Unified build, stage, run, manifest validation & stealth audit CLIs
+├── tests/                   # Unit tests and guest verification suites
+└── out/                     # (gitignored) local builds, disk images, firmware, keyboxes
+```
+
+---
+
+## Quick Verification
+
+Validate all host, platform, and guest manifests:
+
+```bash
+./scripts/validate-manifests.py
+```
+
+Preview a build plan for a host/guest pair:
+
+```bash
+./scripts/build.sh --host samsung-s25-pa1q --guest samsung-s25-stock --dry-run
+```
+
+---
+
+## Documentation
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Decoupled design, manifest schema, GPU proxy design, StrongBox options, and patch discipline.
+- [ROADMAP.md](ROADMAP.md) — Incremental milestones from manifest scaffolding to stock boot, Adreno 830 KGSL proxy, stealth audit, and multi-device expansion.
+- [CREDITS.md](CREDITS.md) — Upstream projects, dependencies, and community attribution.
+
+---
+
+## License
+
+- Repository userspace code (`vmm/`, `hw-models/`, `scripts/`, `docker/`, manifests) is licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [LICENSE](LICENSE).
+- Separate Linux kernel-space module patches (under `hosts/socs/*/patches/`) retain **`GPL-2.0-only`**.
+- Upstream dependencies retain their respective licenses (e.g. `BSD-3-Clause` for `crosvm`) — see [NOTICE](NOTICE) and [CREDITS.md](CREDITS.md).

@@ -1,0 +1,47 @@
+android-emulator
+Copyright (C) 2026 The android-emulator Contributors
+
+LICENSE SCOPE
+-------------
+
+1. Repository Userspace Code (Default License)
+   Unless explicitly stated otherwise in an individual file's
+   `SPDX-License-Identifier` header, all original code, Rust hardware models
+   (`hw-models/`), VMM integration (`vmm/`), build tooling (`docker/`,
+   `scripts/`), and manifests (`hosts/`, `guests/`) in this repository are
+   licensed under the GNU General Public License, version 3 only
+   (`GPL-3.0-only`). See `LICENSE` for the full license text.
+
+2. Linux Kernel Modules & Kernel Patches (Separate Kernel-Space Components)
+   Any out-of-tree Linux kernel modules or patches targeting the host Linux
+   kernel (e.g. under `hosts/socs/*/patches/` for `gh-hugepage-reserve`,
+   `gunyah_host_mod`, `udmabuf`, or Exynos KVM kernels) are strictly separate
+   kernel-space components and are licensed under `GPL-2.0-only`, matching
+   the Linux kernel and upstream kernel module repositories. Userspace VMM
+   binaries interact with the host kernel exclusively through standard kernel
+   UAPI syscalls and `ioctl` boundaries (`/dev/gunyah`, `/dev/kvm`,
+   `/dev/kgsl-3d0`, `/dev/mali0`, DRM/KMS).
+
+3. Upstream Third-Party Components
+   Upstream open-source dependencies compiled reproducibly from pinned
+   commits in `VERSIONS.env` retain their original copyrights and licenses
+   (including `Droid-VM/crosvm` under `BSD-3-Clause`, `minijail` under
+   `BSD-3-Clause`, and Rust crates under `MIT` / `Apache-2.0` / `BSD`).
+   Original copyright and license notices of upstream files are preserved in
+   all distributions. See `CREDITS.md` for full upstream attribution.
+
+4. Clean-Room Host Session Launcher
+   This repository is an independent hardware-virtualization project and is
+   NOT a fork of OneOS or OneLineage. No scripts or code derived from
+   OneLineage (`switcher/assets/`) are included or reused here; all host
+   session lifecycle scripts are clean-room implementations.
+
+5. Proprietary Firmware & Trademarks
+   No proprietary OEM firmware, ROM images, vendor libraries, or hardware
+   attestation keyboxes are stored in or distributed by this repository.
+
+   Samsung, Galaxy, Exynos, and One UI are trademarks of Samsung Electronics
+   Co., Ltd. Qualcomm, Snapdragon, Adreno, and Gunyah are trademarks of
+   Qualcomm Incorporated. Android, Pixel, and Google Play are trademarks of
+   Google LLC. ARM and Mali are trademarks of Arm Limited. This project is
+   not affiliated with, endorsed by, or sponsored by any of these entities.

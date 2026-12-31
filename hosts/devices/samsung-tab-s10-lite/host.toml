@@ -1,0 +1,31 @@
+# Physical Host Device: Samsung Galaxy Tab S10 Lite (SM-X400 / SM-X406B)
+
+schema_version = 1
+id = "samsung-tab-s10-lite"
+extends = "s5e8835"
+oem = "samsung"
+model = "SM-X400"
+codename = "gts10lite"
+marketing_name = "Samsung Galaxy Tab S10 Lite"
+status = "planned"
+
+[display]
+width = 2112
+height = 1320
+refresh_hz = 90
+drm_crtc_id = 0
+ltpo_vrr = false
+
+[memory]
+total_ram_mb = 6144
+host_reserve_mb = 1536
+coalesce_mb = 512
+default_guest_ram_mb = 3584
+max_guest_ram_mb = 4096
+
+[hardware]
+has_uwb = false
+locked_bootloader_strongbox_capable = false
+
+[staging]
+device_dir = "/data/local/tmp/android-emulator"

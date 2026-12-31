@@ -1,0 +1,34 @@
+# Physical Host Device: Samsung Galaxy S25 Ultra (SM-S938B / pa3q)
+
+schema_version = 1
+id = "samsung-s25-ultra-pa3q"
+extends = "sm8750"
+oem = "samsung"
+model = "SM-S938B"
+codename = "pa3q"
+marketing_name = "Samsung Galaxy S25 Ultra"
+status = "planned"
+
+[display]
+width = 1440
+height = 3120
+refresh_hz = 120
+drm_crtc_id = 203
+ltpo_vrr = true
+
+[memory]
+total_ram_mb = 12288
+host_reserve_mb = 1792
+coalesce_mb = 1024
+default_guest_ram_mb = 6144
+max_guest_ram_mb = 7680
+
+[hardware]
+has_uwb = true
+proximity_sensor = "samsung-tmd4914"
+barometer = "bosch-bmp5"
+haptics = "cirrus-cs40l26a"
+locked_bootloader_strongbox_capable = true
+
+[staging]
+device_dir = "/data/local/tmp/android-emulator"

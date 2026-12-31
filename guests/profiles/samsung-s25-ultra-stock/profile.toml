@@ -1,0 +1,27 @@
+# Emulated Guest Profile: Samsung Galaxy S25 Ultra Stock (SM-S938B / pa3q)
+
+schema_version = 1
+id = "samsung-s25-ultra-stock"
+platform = "qcom-sm8750"
+oem = "samsung"
+model = "SM-S938B"
+codename = "pa3q"
+marketing_name = "Samsung Galaxy S25 Ultra (Stock Untouched)"
+android_version = 16
+stock_untouched = true
+status = "planned"
+
+[display]
+width = 1440
+height = 3120
+dpi = 505
+refresh_hz = 120
+
+[security]
+strongbox_mode = "emu-keybox"
+synthetic_identity = true
+
+[firmware]
+lock_file = "firmware.lock"
+local_dir = "firmware/samsung-s25-ultra-stock"
+patch_dir = "patches"

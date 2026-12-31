@@ -1,0 +1,34 @@
+# Physical Host Device: Samsung Galaxy S25 (SM-S931B / pa1q)
+
+schema_version = 1
+id = "samsung-s25-pa1q"
+extends = "sm8750"
+oem = "samsung"
+model = "SM-S931B"
+codename = "pa1q"
+marketing_name = "Samsung Galaxy S25"
+status = "mvp-primary"
+
+[display]
+width = 1080
+height = 2340
+refresh_hz = 120
+drm_crtc_id = 203
+ltpo_vrr = true
+
+[memory]
+total_ram_mb = 12288
+host_reserve_mb = 1792
+coalesce_mb = 1024
+default_guest_ram_mb = 6144
+max_guest_ram_mb = 7168
+
+[hardware]
+has_uwb = false
+proximity_sensor = "samsung-tmd4914"
+barometer = "bosch-bmp5"
+haptics = "cirrus-cs40l26a"
+locked_bootloader_strongbox_capable = true
+
+[staging]
+device_dir = "/data/local/tmp/android-emulator"

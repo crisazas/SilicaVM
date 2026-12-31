@@ -1,0 +1,42 @@
+# Host SoC Definition: Samsung Exynos 1380 (s5e8835)
+
+schema_version = 1
+id = "s5e8835"
+vendor = "samsung"
+marketing_name = "Exynos 1380"
+arch = "aarch64"
+
+[hypervisor]
+backend = "kvm"
+device_node = "/dev/kvm"
+vm_mode = "kvm-nvhe"
+requires_unlocked_bootloader = true
+requires_root = true
+root_notes = "Stock EL2 is occupied by Samsung RKP (uh.bin). Requires unlocked bootloader and custom RKP-free kernel exposing /dev/kvm."
+timer_freq_hz = 26000000
+
+[cpu]
+total_cores = 8
+layout = "4L+4B"
+clusters = [
+  { name = "little", cpus = [0, 1, 2, 3], max_freq_khz = 2000000 },
+  { name = "big", cpus = [4, 5, 6, 7], max_freq_khz = 2400000 },
+]
+
+[gpu]
+family = "mali-valhall-jm"
+model = "mali-g68-mp5"
+device_node = "/dev/mali0"
+proxy_backend = "mali-jm-proxy"
+
+[kernel]
+kmi = "exynos-s5e8835-custom-kvm"
+required_modules = []
+
+[bridges]
+display = "exynos-drm-kms"
+audio = "alsa-tinyalsa"
+sensors = "android-sensors-bridge"
+wifi = "af-packet-nl80211"
+bluetooth = "aidl-hci-direct"
+video_vpu = "exynos-mfc-v4l2"
