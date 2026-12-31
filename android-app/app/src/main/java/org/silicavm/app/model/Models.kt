@@ -31,7 +31,11 @@ data class HostStatus(
     val bootloaderState: String = "unknown",
     val rootActive: Boolean = false,
     val gunyahReady: Boolean = false,
+    val kvmReady: Boolean = false,
     val kgslReady: Boolean = false,
+    val maliReady: Boolean = false,
+    val drmReady: Boolean = false,
+    val touchDev: String = "",
     val crosvmStaged: Boolean = false,
     val ctlStaged: Boolean = false,
     val crosvmVersion: String = "not-staged",
@@ -42,6 +46,21 @@ data class HostStatus(
     val modules: HostModules = HostModules(),
     val memory: HostMemory = HostMemory(),
     val batteryTempDeciC: Int = 0,
+)
+
+data class StealthAuditReport(
+    val overall: String = "unknown",
+    val dtbClean: String = "unknown",
+    val dtbForbiddenHits: Int = 0,
+    val avbSuccess: Boolean = false,
+    val selinuxEnforcing: Boolean = false,
+    val verifiedBootGreen: Boolean = false,
+    val nativeUfs: Boolean = false,
+    val nativeTouch: Boolean = false,
+    val nativeGpuKgsl: Boolean = false,
+    val gpuExecErrors: Int = 0,
+    val ubwcDrmCommits: Int = 0,
+    val dsiDmaTimeouts: Int = 0,
 )
 
 /** Shared read-only base OEM image managed by `silicavm-ctl images`. */

@@ -11,6 +11,7 @@ import org.silicavm.app.model.HostMemory
 import org.silicavm.app.model.HostModules
 import org.silicavm.app.model.HostStatus
 import org.silicavm.app.model.ReturnMode
+import org.silicavm.app.model.StealthAuditReport
 import org.silicavm.app.model.ThermalProfile
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -82,7 +83,11 @@ class RuntimeBridge(
                 bootloaderState = root.optString("bootloader_state", "unknown"),
                 rootActive = root.optBoolean("root_active", false),
                 gunyahReady = root.optBoolean("gunyah_ready", false),
+                kvmReady = root.optBoolean("kvm_ready", false),
                 kgslReady = root.optBoolean("kgsl_ready", false),
+                maliReady = root.optBoolean("mali_ready", false),
+                drmReady = root.optBoolean("drm_ready", false),
+                touchDev = root.optString("touch_dev", ""),
                 crosvmStaged = root.optBoolean("crosvm_staged", false),
                 ctlStaged = root.optBoolean("ctl_staged", false),
                 crosvmVersion = root.optString("crosvm_version", "not-staged"),
@@ -248,6 +253,32 @@ class RuntimeBridge(
         execSu("$stageDir/runtime.sh instances delete --id ${shellQuote(instanceId)}")
 
     suspend fun runSmokeTest(): CommandResult = execSu("$stageDir/runtime.sh smoke-test")
+
+    suspend fun fetchStealthAudit(): Pair<StealthAuditReport?, String?> {
+        val res = execSu("$stageDir/runtime.sh stealth-audit --json")
+        if (res.stdout.isBlank()) {
+            return null to (res.stderr.ifBlank { "No stealth audit telemetry available yet." })
+        }
+        return try {
+            val o = JSONObject(res.stdout)
+            StealthAuditReport(
+                overall = o.optString("overall", "unknown"),
+                dtbClean = o.optString("dtb_clean", "unknown"),
+                dtbForbiddenHits = o.optInt("dtb_forbidden_hits", 0),
+                avbSuccess = o.optBoolean("avb_success", false),
+                selinuxEnforcing = o.optBoolean("selinux_enforcing", false),
+                verifiedBootGreen = o.optBoolean("verified_boot_green", false),
+                nativeUfs = o.optBoolean("native_ufs", false),
+                nativeTouch = o.optBoolean("native_touch", false),
+                nativeGpuKgsl = o.optBoolean("native_gpu_kgsl", false),
+                gpuExecErrors = o.optInt("gpu_exec_errors", 0),
+                ubwcDrmCommits = o.optInt("ubwc_drm_commits", 0),
+                dsiDmaTimeouts = o.optInt("dsi_dma_timeouts", 0),
+            ) to null
+        } catch (e: Exception) {
+            null to (e.message ?: "Stealth audit JSON parse error")
+        }
+    }
 
     suspend fun loadGkiModules(): CommandResult = execSu("$stageDir/runtime.sh load-mods")
 

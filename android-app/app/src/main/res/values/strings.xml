@@ -126,7 +126,17 @@
     <string name="host_row_root">Root (su / KernelSU)</string>
     <string name="host_row_gunyah">/dev/gunyah</string>
     <string name="host_row_kgsl">/dev/kgsl-3d0</string>
+    <string name="host_row_drm">/dev/dri/card0 (UBWC v5.0)</string>
+    <string name="host_row_touch">Touchscreen bridge</string>
     <string name="host_row_crosvm">crosvm VMM</string>
+    <string name="host_card_stealth">Stealth &amp; Integrity Audit</string>
+    <string name="action_stealth_audit">Run stealth audit</string>
+    <string name="stealth_row_overall">Overall status</string>
+    <string name="stealth_row_dtb">Emitted DTB (forbidden hits)</string>
+    <string name="stealth_row_avb">AVB 2.0 / Verified Boot / SELinux</string>
+    <string name="stealth_row_native_io">Native UFS / maXTouch / Adreno 830</string>
+    <string name="stealth_row_display_gpu">UBWC commits / GPU err / DSI timeouts</string>
+    <string name="stealth_not_run">Run a container launch to generate live DTB and telemetry audit results.</string>
     <string name="host_row_ctl">silicavm-ctl (on-device installer)</string>
     <string name="host_row_ksu_hugepage">KSU module (gh-hugepage-reserve)</string>
     <string name="host_row_battery_temp">Battery temperature</string>

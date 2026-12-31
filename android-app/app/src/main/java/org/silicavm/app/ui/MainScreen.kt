@@ -87,6 +87,7 @@ import org.silicavm.app.model.ContainerInstance
 import org.silicavm.app.model.HostStatus
 import org.silicavm.app.model.ReleaseUpdateInfo
 import org.silicavm.app.model.ReturnMode
+import org.silicavm.app.model.StealthAuditReport
 import org.silicavm.app.model.ThermalProfile
 import org.silicavm.app.model.UpdateUiState
 import org.silicavm.app.runtime.RuntimeBridge
@@ -155,6 +156,7 @@ fun MainScreen() {
     var selectedTab by remember { mutableIntStateOf(0) }
     var hostStatus by remember { mutableStateOf(HostStatus()) }
     var hostError by remember { mutableStateOf<String?>(null) }
+    var stealthAudit by remember { mutableStateOf<StealthAuditReport?>(null) }
     var baseImages by remember { mutableStateOf<List<BaseImageInfo>>(emptyList()) }
     var instances by remember { mutableStateOf<List<ContainerInstance>>(emptyList()) }
     var selectedInstanceId by remember { mutableStateOf("") }
@@ -209,6 +211,10 @@ fun MainScreen() {
             val (status, err) = bridge.fetchHostStatus()
             hostStatus = status
             hostError = err
+            if (status.rootActive) {
+                val (audit, _) = bridge.fetchStealthAudit()
+                stealthAudit = audit
+            }
             baseImages = bridge.fetchBaseImages()
             instances = bridge.fetchInstances()
             if (instances.none { it.id == selectedInstanceId } && instances.isNotEmpty()) {
@@ -447,6 +453,21 @@ fun MainScreen() {
                 2 -> HostTab(
                     hostStatus = hostStatus,
                     hostError = hostError,
+                    stealthAudit = stealthAudit,
+                    onRunStealthAudit = {
+                        scope.launch {
+                            isBusy = true
+                            val (audit, err) = bridge.fetchStealthAudit()
+                            stealthAudit = audit
+                            lastConsoleOutput = if (audit != null) {
+                                "Stealth audit: overall=${audit.overall}, dtb=${audit.dtbClean} (${audit.dtbForbiddenHits} hits), " +
+                                    "UBWC commits=${audit.ubwcDrmCommits}, GPU EXEC ERR=${audit.gpuExecErrors}, DSI timeouts=${audit.dsiDmaTimeouts}"
+                            } else {
+                                err ?: "Stealth audit unavailable"
+                            }
+                            isBusy = false
+                        }
+                    },
                     onLoadModules = {
                         scope.launch {
                             isBusy = true
@@ -1368,6 +1389,8 @@ private fun ImagesTab(
 private fun HostTab(
     hostStatus: HostStatus,
     hostError: String?,
+    stealthAudit: StealthAuditReport?,
+    onRunStealthAudit: () -> Unit,
     onLoadModules: () -> Unit,
     onInstallKsuHugepage: () -> Unit,
 ) {
@@ -1436,11 +1459,64 @@ private fun HostTab(
                     stringResource(R.string.host_row_kgsl),
                     stringResource(if (hostStatus.kgslReady) R.string.state_ready else R.string.state_missing),
                 )
+                KeyValueRow(
+                    stringResource(R.string.host_row_drm),
+                    stringResource(if (hostStatus.drmReady) R.string.state_ready else R.string.state_missing),
+                )
+                KeyValueRow(
+                    stringResource(R.string.host_row_touch),
+                    hostStatus.touchDev.ifBlank { stringResource(R.string.state_missing) },
+                )
                 KeyValueRow(stringResource(R.string.host_row_crosvm), hostStatus.crosvmVersion)
                 KeyValueRow(
                     stringResource(R.string.host_row_ctl),
                     stringResource(if (hostStatus.ctlStaged) R.string.state_ready else R.string.state_missing),
                 )
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.host_card_stealth)) {
+                if (stealthAudit != null) {
+                    KeyValueRow(
+                        stringResource(R.string.stealth_row_overall),
+                        stealthAudit.overall.uppercase(),
+                    )
+                    KeyValueRow(
+                        stringResource(R.string.stealth_row_dtb),
+                        "${stealthAudit.dtbClean.uppercase()} (${stealthAudit.dtbForbiddenHits})",
+                    )
+                    KeyValueRow(
+                        stringResource(R.string.stealth_row_avb),
+                        "${if (stealthAudit.avbSuccess) "OK" else "-"} / " +
+                            "${if (stealthAudit.verifiedBootGreen) "GREEN" else "-"} / " +
+                            "${if (stealthAudit.selinuxEnforcing) "ENFORCING" else "-"}",
+                    )
+                    KeyValueRow(
+                        stringResource(R.string.stealth_row_native_io),
+                        "${if (stealthAudit.nativeUfs) "OK" else "-"} / " +
+                            "${if (stealthAudit.nativeTouch) "OK" else "-"} / " +
+                            "${if (stealthAudit.nativeGpuKgsl) "OK" else "-"}",
+                    )
+                    KeyValueRow(
+                        stringResource(R.string.stealth_row_display_gpu),
+                        "${stealthAudit.ubwcDrmCommits} / ${stealthAudit.gpuExecErrors} / ${stealthAudit.dsiDmaTimeouts}",
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.stealth_not_run),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = onRunStealthAudit,
+                    enabled = hostStatus.rootActive,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Text(stringResource(R.string.action_stealth_audit))
+                }
             }
         }
 
