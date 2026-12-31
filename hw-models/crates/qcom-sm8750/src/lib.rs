@@ -8,6 +8,7 @@
 pub mod cmd_db;
 pub mod geni_i2c;
 pub mod host_buttons;
+pub mod host_sensors;
 pub mod host_touch;
 pub mod ipcc_glink;
 pub mod keymint_ta;
@@ -31,10 +32,11 @@ pub use geni_i2c::{
     SM8750_QUPV3_1_SIZE,
 };
 pub use host_buttons::{spawn_host_button_bridge, HostButton};
+pub use host_sensors::{HostSensorBridge, HostSensorSample};
 pub use host_touch::{discover_host_touchscreen, spawn_host_touch_bridge, wake_host_touchscreen};
 pub use ipcc_glink::{
-    GlinkQrtrSensorHub, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, SM8750_IPCC_BASE,
-    SM8750_IPCC_SIZE,
+    GlinkQrtrSensorHub, SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK,
+    SM8750_IPCC_BASE, SM8750_IPCC_SIZE,
 };
 pub use keymint_ta::Sm8750KeyMintTa;
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};

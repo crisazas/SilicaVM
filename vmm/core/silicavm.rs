@@ -64,6 +64,8 @@ use qcom_sm8750::AtmelMxtTouch;
 use qcom_sm8750::GeniDmaOp;
 use qcom_sm8750::GlinkQrtrSensorHub;
 use qcom_sm8750::HostButton;
+use qcom_sm8750::HostSensorBridge;
+use qcom_sm8750::HostSensorSample;
 use qcom_sm8750::Sm8750GeniI2c;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750Ipcc;
@@ -734,7 +736,8 @@ fn ensure_host_backlight_on() {
 
 /// Apply a guest DCS `0x51` brightness level (`0..=4095`) directly onto the physical host
 /// `/sys/class/backlight/panel0-backlight/brightness` node (`0` blanks the OLED when guest sleeps;
-/// `1..=4095` scales smoothly across the comfortable non-HBM manual range `80..=6000`).
+/// `1..=4095` uses a perceptual gamma curve `8..=5508` so minimum brightness is genuinely dim
+/// ~2-5 nits while maximum reaches ~1080 nits HBM).
 fn apply_host_backlight_level(
     guest_level: u32,
     last_level: &mut Option<u32>,
@@ -752,11 +755,12 @@ fn apply_host_backlight_level(
         return;
     }
     *last_nonzero = clamped;
-    let host_target = 80 + ((u64::from(clamped) * 5920) / 4095) as u32;
+    let t = (f64::from(clamped) / 4095.0).clamp(0.0, 1.0);
+    let host_target = (8.0 + t.powf(1.85) * 5500.0).round() as u32;
     if was_off {
         let _ = wake_host_touchscreen();
         // Samsung SDE needs a changed value to emit `ss_brightness_dcs` after blanking.
-        let _ = std::fs::write(BL_PATH, format!("{}\n", host_target.saturating_sub(1)));
+        let _ = std::fs::write(BL_PATH, format!("{}\n", host_target.saturating_sub(1).max(1)));
     }
     let _ = std::fs::write(BL_PATH, format!("{host_target}\n"));
 }
@@ -1013,7 +1017,7 @@ impl MdssDisplayAdapter {
         irq_banks: Arc<std::sync::Mutex<qcom_sm8750::MdssIrqBankState>>,
         irq_evt: Option<Arc<IrqEdgeEvent>>,
     ) {
-        let mut host_ubwc_fbs: [Option<DumbFramebuffer>; 2] = [None, None];
+        let mut host_ubwc_fbs: Vec<DumbFramebuffer> = Vec::new();
         let mut ubwc_spec: Option<(u16, u16, u32, usize)> = None;
         let mut ubwc_back_idx: usize = 0;
         let mut ubwc_disabled = false;
@@ -1049,13 +1053,12 @@ impl MdssDisplayAdapter {
                 let meta_size = (frame.iova - frame.meta_iova) as usize;
                 let spec = (frame.width, frame.height, frame.stride, meta_size);
                 if ubwc_spec != Some(spec) {
-                    if let Some(old) = host_ubwc_fbs[0].take() {
-                        drm.destroy_fb(old);
-                    }
-                    if let Some(old) = host_ubwc_fbs[1].take() {
+                    for old in host_ubwc_fbs.drain(..) {
                         drm.destroy_fb(old);
                     }
                     active_mode_ubwc = None;
+                    // Allocate triple-buffered hardware UBWC v5.0 host FBs so rapid 120 Hz async
+                    // page flips never overwrite a front buffer still being scanned out by SDE.
                     match drm.create_ubwc_fb(
                         u32::from(frame.width),
                         u32::from(frame.height),
@@ -1063,25 +1066,31 @@ impl MdssDisplayAdapter {
                         meta_size,
                     ) {
                         Ok(ufb0) => {
-                            let ufb1 = drm
-                                .create_ubwc_fb(
+                            let w0 = ufb0.width;
+                            let h0 = ufb0.height;
+                            let p0 = ufb0.pitch;
+                            let sz0 = ufb0.size;
+                            host_ubwc_fbs.push(ufb0);
+                            for _ in 0..2 {
+                                if let Ok(extra) = drm.create_ubwc_fb(
                                     u32::from(frame.width),
                                     u32::from(frame.height),
                                     frame.stride,
                                     meta_size,
-                                )
-                                .ok();
+                                ) {
+                                    host_ubwc_fbs.push(extra);
+                                }
+                            }
+                            let ids: Vec<u32> = host_ubwc_fbs.iter().map(|b| b.fb_id).collect();
                             base::info!(
-                                "[silicavm-mdss] allocated hardware UBWC v5.0 host FB(s) (fb0={}, fb1={:?}, {}x{} pitch={} meta={} total={})",
-                                ufb0.fb_id,
-                                ufb1.as_ref().map(|b| b.fb_id),
-                                ufb0.width,
-                                ufb0.height,
-                                ufb0.pitch,
+                                "[silicavm-mdss] allocated hardware UBWC v5.0 host FB ring (fbs={:?}, {}x{} pitch={} meta={} total={})",
+                                ids,
+                                w0,
+                                h0,
+                                p0,
                                 meta_size,
-                                ufb0.size
+                                sz0
                             );
-                            host_ubwc_fbs = [Some(ufb0), ufb1];
                             ubwc_spec = Some(spec);
                             ubwc_back_idx = 0;
                         }
@@ -1094,13 +1103,11 @@ impl MdssDisplayAdapter {
                     }
                 }
 
-                let has_double_buf = host_ubwc_fbs[1].is_some();
-                let target_idx = if host_ubwc_fbs[ubwc_back_idx].is_some() {
-                    ubwc_back_idx
-                } else {
-                    0
-                };
-                if let Some(ref mut ufb) = host_ubwc_fbs[target_idx] {
+                let fb_count = host_ubwc_fbs.len();
+                let has_multi_buf = fb_count >= 2;
+                let target_idx = if fb_count > 0 { ubwc_back_idx % fb_count } else { 0 };
+                let mut ubwc_failed = false;
+                if let Some(ufb) = host_ubwc_fbs.get_mut(target_idx) {
                     let dst = ufb.pixels_mut();
                     let total = dst.len();
                     let spans = SmmuSharedState::translate_range_spans(
@@ -1116,10 +1123,17 @@ impl MdssDisplayAdapter {
                             GuestAddress(pa),
                         );
                     }
+                    // Drain ARM64 write-combining stores into DRAM before handing the UBWC buffer
+                    // to the host DPU so zero un-flushed 64B tiles appear as blue micro-glitches.
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                    }
                     let copy_us = t0.elapsed().as_micros();
                     let t_flip = Instant::now();
 
-                    let flip_res = if active_mode_ubwc == Some(true) && page_flip_ok && has_double_buf
+                    let flip_res = if active_mode_ubwc == Some(true) && page_flip_ok && has_multi_buf
                     {
                         match drm.page_flip(&panel, ufb) {
                             Ok(()) => Ok(()),
@@ -1144,8 +1158,8 @@ impl MdssDisplayAdapter {
                             if was_inactive {
                                 ensure_host_backlight_on();
                             }
-                            if has_double_buf {
-                                ubwc_back_idx ^= 1;
+                            if has_multi_buf {
+                                ubwc_back_idx = (ubwc_back_idx + 1) % fb_count;
                             }
                             let flip_us = t_flip.elapsed().as_micros();
                             if trace_budget > 0 || presented_count % 120 == 0 {
@@ -1168,16 +1182,16 @@ impl MdssDisplayAdapter {
                             base::warn!(
                                 "[silicavm-mdss] host DRM UBWC-HW present failed ({e}); disabling UBWC path"
                             );
-                            ubwc_disabled = true;
-                            if let Some(old) = host_ubwc_fbs[0].take() {
-                                drm.destroy_fb(old);
-                            }
-                            if let Some(old) = host_ubwc_fbs[1].take() {
-                                drm.destroy_fb(old);
-                            }
-                            active_mode_ubwc = None;
+                            ubwc_failed = true;
                         }
                     }
+                }
+                if ubwc_failed {
+                    ubwc_disabled = true;
+                    for old in host_ubwc_fbs.drain(..) {
+                        drm.destroy_fb(old);
+                    }
+                    active_mode_ubwc = None;
                 }
             }
 
@@ -1391,6 +1405,8 @@ struct IpccGlinkAdapter {
     hub: GlinkQrtrSensorHub,
     mem: GuestMemory,
     irq_evt: IrqLevelEvent,
+    host_sensors: Option<HostSensorBridge>,
+    sensor_sample_log_budget: u32,
     log_budget: u32,
 }
 
@@ -1401,7 +1417,52 @@ impl IpccGlinkAdapter {
             hub: GlinkQrtrSensorHub::new(),
             mem,
             irq_evt,
+            host_sensors: None,
+            sensor_sample_log_budget: 16,
             log_budget: 24,
+        }
+    }
+
+    fn set_host_sensors(&mut self, bridge: HostSensorBridge) {
+        self.host_sensors = Some(bridge);
+    }
+
+    /// Inject a live physical sample from host `AF_QIPCRTR` SSC into active guest
+    /// `sensors.qsh.so` subscriptions and ring the IPCC GLINK doorbell asynchronously.
+    fn inject_host_sensor_sample(&mut self, data_type: &str, sample: HostSensorSample) {
+        let queued = match &sample {
+            HostSensorSample::Std { values, status } => {
+                self.hub.push_host_sensor_sample(data_type, values, *status, None)
+            }
+            HostSensorSample::Proximity { near, raw_adc } => {
+                self.hub
+                    .push_host_sensor_sample(data_type, &[], 3, Some((*near, *raw_adc)))
+            }
+        };
+        if !queued {
+            return;
+        }
+        let mem = &self.mem;
+        let wrote = self.hub.flush_rx_only(
+            SM8750_ADSP_GLINK_DESC_PA,
+            SM8750_ADSP_GLINK_RX_FIFO_PA,
+            SMEM_ADSP_GLINK_FIFO_SIZE,
+            &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
+            &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
+        );
+        if wrote {
+            self.ipcc.queue_recv(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
+            if self.ipcc.has_pending_irq() {
+                let _ = self.irq_evt.trigger();
+            }
+            if self.sensor_sample_log_budget > 0 {
+                self.sensor_sample_log_budget -= 1;
+                base::info!(
+                    "[silicavm-sensors] live sample -> guest '{}' ({:?})",
+                    data_type,
+                    sample
+                );
+            }
         }
     }
 
@@ -1455,6 +1516,11 @@ impl BusDevice for IpccGlinkAdapter {
                 );
                 if wrote {
                     self.ipcc.queue_recv(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
+                }
+                if let Some(ref bridge) = self.host_sensors {
+                    for cmd in self.hub.take_sensor_cmds() {
+                        bridge.send_command(cmd);
+                    }
                 }
                 if self.hub.total_qmi_reqs > prev_qmi || self.hub.total_gpr_reqs > prev_gpr {
                     for trace in self.hub.take_qmi_traces() {
@@ -2667,6 +2733,27 @@ pub fn register_platform_devices(
             )));
             if let Ok(mut slot) = shared_ipcc.lock() {
                 *slot = Some(Arc::clone(&ipcc_adapter));
+            }
+            {
+                let ipcc_for_sensors = Arc::clone(&ipcc_adapter);
+                match HostSensorBridge::spawn(
+                    move |data_type, sample| {
+                        ipcc_for_sensors
+                            .lock()
+                            .inject_host_sensor_sample(data_type, sample);
+                    },
+                    |msg| base::info!("[silicavm-sensors] {msg}"),
+                ) {
+                    Ok(bridge) => {
+                        ipcc_adapter.lock().set_host_sensors(bridge);
+                        base::info!(
+                            "SilicaVM: armed HAL-free host AF_QIPCRTR SSC sensor hub bridge (lazy connect on first guest subscribe)"
+                        );
+                    }
+                    Err(e) => base::warn!(
+                        "SilicaVM: host SSC sensor bridge unavailable ({e}); guest sensors remain virtual"
+                    ),
+                }
             }
             mmio_bus
                 .insert(

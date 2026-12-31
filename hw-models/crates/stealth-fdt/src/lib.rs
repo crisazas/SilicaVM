@@ -1076,10 +1076,13 @@ impl FdtBlob {
         // Native SM8750 `/soc/gpio_keys` mapped to TLMM GPIOs 100/101/102 (active-low) so
         // physical host Power, Volume Up, and Volume Down buttons inject into Android
         // `InputReader` cleanly with zero `virtio-input` traces.
+        // Note: use label `"sun-keypad"` (not `"gpio-keys"`) so Android loads `Generic.kl`
+        // (mapping 114/115/116) instead of Qualcomm's `/system/usr/keylayout/gpio-keys.kl`,
+        // which omits `key 116 POWER` because real QCOM boards put Power on `pm8941_pwrkey`.
         if soc.child("gpio_keys").is_none() {
             let mut gkeys = FdtNode::new("gpio_keys");
             gkeys.set_prop_str("compatible", "gpio-keys");
-            gkeys.set_prop_str("label", "gpio-keys");
+            gkeys.set_prop_str("label", "sun-keypad");
             gkeys.set_prop_str("status", "okay");
             for (node_name, label, gpio_pin, key_code) in [
                 ("key_power", "Power", 100u32, 116u32),

@@ -210,7 +210,7 @@ const QRTR_PROTO_VER_1: u32 = 1;
 const QRTR_TYPE_DATA: u32 = 1;
 const QRTR_TYPE_HELLO: u32 = 2;
 const QRTR_TYPE_NEW_SERVER: u32 = 4;
-const QRTR_TYPE_RESUME_TX: u32 = 10;
+const QRTR_TYPE_RESUME_TX: u32 = 7;
 const QRTR_PORT_CTRL: u32 = 0xffff_fffe;
 const QRTR_NODE_ADSP: u32 = 2;
 const QRTR_PORT_SNS_CLIENT: u32 = 10;
@@ -234,10 +234,36 @@ const QMI_CTL_RESP: u8 = 0x02;
 const QMI_CTL_IND: u8 = 0x04;
 
 // SNS SUID & std message IDs
+const SNS_CLIENT_MSGID_DISABLE: u32 = 10;
 const SNS_SUID_MSGID_REQ: u32 = 512;
+const SNS_RESAMPLER_MSGID_CONFIG: u32 = 512;
+const SNS_STD_SENSOR_MSGID_CONFIG: u32 = 513;
+const SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG: u32 = 514;
 const SNS_SUID_MSGID_EVENT: u32 = 768;
+const SNS_PROXIMITY_MSGID_EVENT: u32 = 769;
+const SNS_STD_SENSOR_MSGID_EVENT: u32 = 1025;
 const SNS_STD_MSGID_ATTR_REQ: u32 = 1;
 const SNS_STD_MSGID_ATTR_EVENT: u32 = 128;
+
+const SUID_RESAMPLER: (u64, u64) = (0x0100_0000_0000_000b, 0x511c_a000_0000_000b);
+
+/// Dynamic guest sensor subscription command forwarded to `HostSensorBridge`.
+#[derive(Debug, Clone)]
+pub enum SensorSubCommand {
+    EnableStreaming { data_type: String, rate_hz: f32 },
+    EnableOnChange { data_type: String },
+    Disable { data_type: String },
+}
+
+#[derive(Debug, Clone)]
+struct GuestSensorSub {
+    src_node: u32,
+    src_port: u32,
+    client_id: u64,
+    guest_suid: (u64, u64),
+    data_type: &'static str,
+    rate_hz: f32,
+}
 
 // SNS attribute IDs (`sns_std_sensor_attr_id`)
 const ATTR_NAME: i32 = 0;
@@ -445,6 +471,20 @@ const VIRTUAL_SENSORS: &[VirtualSensorSpec] = &[
         rate_hz: 1.0,
         physical: false,
     },
+    VirtualSensorSpec {
+        data_type: "pressure",
+        suid_low: 0x0100_0000_0000_000d,
+        suid_high: 0x511c_a000_0000_000d,
+        name: "LPS22DF Barometer",
+        vendor: "STMicroelectronics",
+        proto_api: "sns_pressure.proto",
+        stream_type: 0,
+        min_range: 260.0,
+        max_range: 1260.0,
+        resolution: 0.00024,
+        rate_hz: 25.0,
+        physical: true,
+    },
 ];
 
 /// Qualcomm SM8750 IPCC v1 MMIO doorbell controller (`qcom,ipcc@406000`).
@@ -573,6 +613,9 @@ pub struct GlinkQrtrSensorHub {
     next_mem_map_handle: u32,
     moisture_detection_en: u32,
     host_batt: HostBatteryCache,
+    boot_instant: Instant,
+    active_subs: HashMap<(u32, u32, u64, u64), GuestSensorSub>,
+    pending_sensor_cmds: Vec<SensorSubCommand>,
     qrtr_hello_sent: bool,
     qmi_traces: Vec<String>,
     pub total_qmi_reqs: u64,
@@ -614,6 +657,9 @@ impl GlinkQrtrSensorHub {
             next_mem_map_handle: 0x1000_0001,
             moisture_detection_en: 0,
             host_batt: HostBatteryCache::default(),
+            boot_instant: Instant::now(),
+            active_subs: HashMap::new(),
+            pending_sensor_cmds: Vec::new(),
             qrtr_hello_sent: false,
             qmi_traces: Vec::new(),
             total_qmi_reqs: 0,
@@ -624,6 +670,123 @@ impl GlinkQrtrSensorHub {
 
     pub fn take_qmi_traces(&mut self) -> Vec<String> {
         std::mem::take(&mut self.qmi_traces)
+    }
+
+    pub fn take_sensor_cmds(&mut self) -> Vec<SensorSubCommand> {
+        std::mem::take(&mut self.pending_sensor_cmds)
+    }
+
+    fn qtimer_ticks_now(&self) -> u64 {
+        // SM8750 QTimer runs at 19.2 MHz (19_200_000 ticks/sec = ns * 192 / 10_000).
+        let ns = self.boot_instant.elapsed().as_nanos();
+        ((ns.saturating_mul(192)) / 10_000).max(1_000_000) as u64
+    }
+
+    /// Enqueue a real calibrated physical sample from the host SM8750 Hexagon SSC into
+    /// all matching active guest `sensors.qsh.so` subscriptions. Returns `true` if any
+    /// QRTR indication was queued for GLINK delivery.
+    pub fn push_host_sensor_sample(
+        &mut self,
+        data_type: &str,
+        values: &[f32],
+        status: u32,
+        proximity: Option<(bool, u32)>,
+    ) -> bool {
+        if !self.remote_ipcrtr_acked || self.pending_qrtr_tx.len() >= 48 {
+            return false;
+        }
+        let targets: Vec<(u32, u32, u64, (u64, u64))> = self
+            .active_subs
+            .values()
+            .filter(|sub| sub.data_type == data_type)
+            .map(|sub| (sub.src_node, sub.src_port, sub.client_id, sub.guest_suid))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let ts = self.qtimer_ticks_now();
+        let (ev_msg_id, ev_payload) = if let Some((near, raw_adc)) = proximity {
+            let mut p = Vec::with_capacity(16);
+            // `sns_proximity_event`: field 1 = proximity_event_type (0=FAR, 1=NEAR),
+            // field 2 = raw_adc, field 3 = status (3=HIGH)
+            pb_write_varint_field(&mut p, 1, u64::from(near));
+            pb_write_varint_field(&mut p, 2, u64::from(raw_adc));
+            pb_write_varint_field(&mut p, 3, 3);
+            (SNS_PROXIMITY_MSGID_EVENT, p)
+        } else {
+            let mut p = Vec::with_capacity(values.len() * 5 + 4);
+            for &v in values {
+                pb_write_float(&mut p, 1, v);
+            }
+            pb_write_varint_field(&mut p, 2, u64::from(status));
+            (SNS_STD_SENSOR_MSGID_EVENT, p)
+        };
+
+        for (dst_node, dst_port, client_id, (suid_lo, suid_hi)) in targets {
+            let ev_pb = encode_sns_client_event_envelope_ts(
+                suid_lo,
+                suid_hi,
+                ev_msg_id,
+                ts,
+                &ev_payload,
+            );
+            let ind_txn = self.next_ind_txn;
+            self.next_ind_txn = self.next_ind_txn.wrapping_add(1).max(1);
+            let ind = encode_sns_client_ind(ind_txn, client_id, &ev_pb);
+            self.pending_qrtr_tx.push_back(encode_qrtr_v1(
+                QRTR_TYPE_DATA,
+                QRTR_NODE_ADSP,
+                QRTR_PORT_SNS_CLIENT,
+                0,
+                dst_node,
+                dst_port,
+                &ind,
+            ));
+        }
+        true
+    }
+
+    /// Flush queued RX frames (e.g., async host sensor indications) into the guest GLINK
+    /// RX FIFO without draining TX. Returns `true` if bytes were written and IPCC should ring.
+    pub fn flush_rx_only<R, W>(
+        &mut self,
+        desc_pa: u64,
+        rx_fifo_pa: u64,
+        fifo_size: usize,
+        read_mem: &R,
+        write_mem: &W,
+    ) -> bool
+    where
+        R: Fn(u64, &mut [u8]) -> bool,
+        W: Fn(u64, &[u8]) -> bool,
+    {
+        if self.pending_qrtr_tx.is_empty() || !self.remote_ipcrtr_acked {
+            return false;
+        }
+        let mut out_frames: Vec<Vec<u8>> = Vec::new();
+        self.flush_pending_qrtr(&mut out_frames);
+        if out_frames.is_empty() {
+            return false;
+        }
+        let mut desc = [0u8; 16];
+        if !read_mem(desc_pa, &mut desc) {
+            return false;
+        }
+        let rx_tail = u32::from_le_bytes(desc[8..12].try_into().unwrap()) as usize;
+        let mut rx_head = u32::from_le_bytes(desc[12..16].try_into().unwrap()) as usize;
+        let mut wrote_any = false;
+        for frame in out_frames {
+            if fifo_free(rx_head, rx_tail, fifo_size) < frame.len() {
+                break;
+            }
+            fifo_write(rx_fifo_pa, fifo_size, rx_head, &frame, write_mem);
+            rx_head = (rx_head + frame.len()) % fifo_size;
+            wrote_any = true;
+        }
+        if wrote_any {
+            let _ = write_mem(desc_pa + 12, &(rx_head as u32).to_le_bytes());
+        }
+        wrote_any
     }
 
     pub fn guest_intents_available(&self) -> usize {
@@ -1537,6 +1700,85 @@ impl GlinkQrtrSensorHub {
                         &ind,
                     ));
                 }
+            } else if sns_msg_id == SNS_STD_SENSOR_MSGID_CONFIG
+                || sns_msg_id == SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG
+                || (sns_msg_id == SNS_RESAMPLER_MSGID_CONFIG
+                    && (suid_lo, suid_hi) == SUID_RESAMPLER)
+            {
+                let (target_dt, req_rate, is_onchange) =
+                    if (suid_lo, suid_hi) == SUID_RESAMPLER && sns_msg_id == SNS_RESAMPLER_MSGID_CONFIG {
+                        let (inner_suid, rate) = parse_resampler_config(inner_payload);
+                        let dt = inner_suid.and_then(|(lo, hi)| {
+                            VIRTUAL_SENSORS
+                                .iter()
+                                .find(|s| s.suid_low == lo && s.suid_high == hi)
+                                .map(|s| s.data_type)
+                        });
+                        (dt, rate.unwrap_or(50.0), false)
+                    } else {
+                        let dt = VIRTUAL_SENSORS
+                            .iter()
+                            .find(|s| s.suid_low == suid_lo && s.suid_high == suid_hi)
+                            .map(|s| s.data_type);
+                        if sns_msg_id == SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG {
+                            (dt, 0.0, true)
+                        } else {
+                            let rate = parse_std_sensor_config_rate(inner_payload).unwrap_or(50.0);
+                            (dt, rate, false)
+                        }
+                    };
+                if let Some(dt) = target_dt {
+                    self.active_subs.insert(
+                        (src_node, src_port, suid_lo, suid_hi),
+                        GuestSensorSub {
+                            src_node,
+                            src_port,
+                            client_id,
+                            guest_suid: (suid_lo, suid_hi),
+                            data_type: dt,
+                            rate_hz: req_rate,
+                        },
+                    );
+                    if is_onchange {
+                        self.pending_sensor_cmds.push(SensorSubCommand::EnableOnChange {
+                            data_type: dt.to_string(),
+                        });
+                    } else {
+                        let max_rate = self
+                            .active_subs
+                            .values()
+                            .filter(|s| s.data_type == dt)
+                            .map(|s| s.rate_hz)
+                            .fold(req_rate, f32::max);
+                        self.pending_sensor_cmds.push(SensorSubCommand::EnableStreaming {
+                            data_type: dt.to_string(),
+                            rate_hz: max_rate,
+                        });
+                    }
+                    if self.qmi_traces.len() < 120 {
+                        self.qmi_traces.push(format!(
+                            "port={} SUB '{}' msg={} rate={:.1}Hz onchange={} active_subs={}",
+                            src_port,
+                            dt,
+                            sns_msg_id,
+                            req_rate,
+                            is_onchange,
+                            self.active_subs.len()
+                        ));
+                    }
+                }
+            } else if sns_msg_id == SNS_CLIENT_MSGID_DISABLE {
+                if let Some(removed) = self.active_subs.remove(&(src_node, src_port, suid_lo, suid_hi)) {
+                    let still_used = self
+                        .active_subs
+                        .values()
+                        .any(|s| s.data_type == removed.data_type);
+                    if !still_used {
+                        self.pending_sensor_cmds.push(SensorSubCommand::Disable {
+                            data_type: removed.data_type.to_string(),
+                        });
+                    }
+                }
             } else if self.qmi_traces.len() < 48 {
                 self.qmi_traces.push(format!(
                     "port={} SNS_REQ msg_id={} suid={:#x}/{:#x} pb_len={} intents={}",
@@ -2065,12 +2307,95 @@ fn encode_attr_event_msg(spec: &VirtualSensorSpec) -> Vec<u8> {
     encode_sns_client_event_envelope(spec.suid_low, spec.suid_high, SNS_STD_MSGID_ATTR_EVENT, &attrs)
 }
 
+fn parse_std_sensor_config_rate(data: &[u8]) -> Option<f32> {
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let tag = pb_read_varint(data, &mut pos)?;
+        let fnum = (tag >> 3) as u32;
+        let wtype = (tag & 7) as u32;
+        if fnum == 1 && wtype == 5 && pos + 4 <= data.len() {
+            let r = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            return r.is_finite().then_some(r);
+        }
+        match wtype {
+            0 => {
+                pb_read_varint(data, &mut pos)?;
+            }
+            1 => pos = pos.saturating_add(8),
+            2 => {
+                let l = pb_read_varint(data, &mut pos)? as usize;
+                pos = pos.saturating_add(l);
+            }
+            5 => pos = pos.saturating_add(4),
+            _ => break,
+        }
+    }
+    None
+}
+
+fn parse_resampler_config(data: &[u8]) -> (Option<(u64, u64)>, Option<f32>) {
+    let mut pos = 0usize;
+    let mut suid = None;
+    let mut rate = None;
+    while pos < data.len() {
+        let Some(tag) = pb_read_varint(data, &mut pos) else {
+            break;
+        };
+        let fnum = (tag >> 3) as u32;
+        let wtype = (tag & 7) as u32;
+        match (fnum, wtype) {
+            (1, 2) => {
+                let Some(l) = pb_read_varint(data, &mut pos) else {
+                    break;
+                };
+                let l = l as usize;
+                if pos + l <= data.len() {
+                    suid = parse_pb_suid(&data[pos..pos + l]);
+                }
+                pos = pos.saturating_add(l);
+            }
+            (2, 5) if pos + 4 <= data.len() => {
+                let r = f32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+                if r.is_finite() {
+                    rate = Some(r);
+                }
+                pos += 4;
+            }
+            (_, 0) => {
+                if pb_read_varint(data, &mut pos).is_none() {
+                    break;
+                }
+            }
+            (_, 1) => pos = pos.saturating_add(8),
+            (_, 2) => {
+                let Some(l) = pb_read_varint(data, &mut pos) else {
+                    break;
+                };
+                pos = pos.saturating_add(l as usize);
+            }
+            (_, 5) => pos = pos.saturating_add(4),
+            _ => break,
+        }
+    }
+    (suid, rate)
+}
+
 fn encode_sns_client_event_envelope(suid_lo: u64, suid_hi: u64, msg_id: u32, payload: &[u8]) -> Vec<u8> {
+    encode_sns_client_event_envelope_ts(suid_lo, suid_hi, msg_id, 1_000_000, payload)
+}
+
+fn encode_sns_client_event_envelope_ts(
+    suid_lo: u64,
+    suid_hi: u64,
+    msg_id: u32,
+    timestamp_ticks: u64,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut ev = Vec::new();
     // `sns_client_event.msg_id` is protobuf `fixed32` (field 1, wire type 5, tag 0x0d)
     pb_write_fixed32(&mut ev, 1, msg_id);
     // `sns_client_event.timestamp` is protobuf `fixed64` (field 2, wire type 1, tag 0x11)
-    pb_write_fixed64(&mut ev, 2, 1_000_000); // synthetic QTimer tick
+    pb_write_fixed64(&mut ev, 2, timestamp_ticks);
     pb_write_len_delim(&mut ev, 3, payload);
 
     let mut msg = Vec::new();
