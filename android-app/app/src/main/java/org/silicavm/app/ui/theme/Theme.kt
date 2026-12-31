@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-package org.androidemulator.app.ui.theme
+package org.silicavm.app.ui.theme
 
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -90,7 +90,7 @@ private val ExpressiveTypography = Typography(
 )
 
 @Composable
-fun AndroidEmulatorTheme(
+fun SilicaVmTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit,
 ) {

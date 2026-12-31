@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-package org.androidemulator.app.runtime
+package org.silicavm.app.runtime
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.androidemulator.app.BuildConfig
-import org.androidemulator.app.model.GuestProfile
-import org.androidemulator.app.model.HostMemory
-import org.androidemulator.app.model.HostModules
-import org.androidemulator.app.model.HostStatus
-import org.androidemulator.app.model.ReturnMode
-import org.androidemulator.app.model.ThermalProfile
+import org.silicavm.app.BuildConfig
+import org.silicavm.app.model.GuestProfile
+import org.silicavm.app.model.HostMemory
+import org.silicavm.app.model.HostModules
+import org.silicavm.app.model.HostStatus
+import org.silicavm.app.model.ReturnMode
+import org.silicavm.app.model.ThermalProfile
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader

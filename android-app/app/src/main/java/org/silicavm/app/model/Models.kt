@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-package org.androidemulator.app.model
+package org.silicavm.app.model
 
 data class HostModules(
     val ghHugepageReserve: Boolean = false,

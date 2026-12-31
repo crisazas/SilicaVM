@@ -1,6 +1,6 @@
 # Credits & Upstream Attribution
 
-`android-emulator` builds upon open-source virtualization tooling and community research from the Android and ARM64 virtualization ecosystems. All upstream sources are fetched and compiled reproducibly from pinned commits recorded in [VERSIONS.env](VERSIONS.env).
+`SilicaVM` builds upon open-source virtualization tooling and community research from the Android and ARM64 virtualization ecosystems. All upstream sources are fetched and compiled reproducibly from pinned commits recorded in [VERSIONS.env](VERSIONS.env).
 
 > [!IMPORTANT]
 > **No proprietary OEM firmware, ROM images, vendor binaries, or attestation keyboxes are committed or distributed in this repository.**
@@ -15,6 +15,6 @@
 
 ## Inspiration & Community References
 
-- **[OneOS](https://github.com/fahadalijaved/OneOS)** (Fahad Ali Javed) and **[OneLineage](https://github.com/WeWaffles/OneLineage)** (WeWaffles) — Community pioneers for side-by-side OS switching on Samsung Galaxy hardware. *(Note: `android-emulator` is an independent EL1 VMM project and does not reuse OneLineage-derived session scripts; see [NOTICE](NOTICE)).*
+- **[OneOS](https://github.com/fahadalijaved/OneOS)** (Fahad Ali Javed) and **[OneLineage](https://github.com/WeWaffles/OneLineage)** (WeWaffles) — Community pioneers for side-by-side OS switching on Samsung Galaxy hardware. *(Note: `SilicaVM` is an independent EL1 VMM project and does not reuse OneLineage-derived session scripts; see [NOTICE](NOTICE)).*
 - **Diabl0w** — Locked-bootloader temporary KernelSU root research on modern Samsung devices.
 - **antiyro** — Technical demonstration of zero-trace full-system Samsung emulation, native driver compatibility, and DroidGuasso GPU rendering parity.

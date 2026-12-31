@@ -1,6 +1,6 @@
-# android-emulator
+# SilicaVM
 
-Hardware-virtualized, stealth-focused **full-system Android emulation running directly on Android devices** (starting with Qualcomm Type-1 **Gunyah** EL2 virtualization on **Samsung Galaxy S25 / Snapdragon 8 Elite**).
+Hardware-virtualized, stealth-focused **full-system Android virtualization running directly on Android devices** (starting with Qualcomm Type-1 **Gunyah** EL2 virtualization on **Samsung Galaxy S25 / Snapdragon 8 Elite**).
 
 The core design goal is to run **unmodified stock Android kernels and ROMs** with **zero `virtio` / `qemu` / `crosvm` traces** in the guest, exploiting **same-silicon execution** (native EL1/EL0 CPU + native GPU command-stream forwarding on matching Adreno/Mali hardware) instead of emulating a GPU ISA from scratch.
 
@@ -35,7 +35,7 @@ The core design goal is to run **unmodified stock Android kernels and ROMs** wit
 ## Repository Layout
 
 ```text
-android-emulator/
+SilicaVM/
 ├── ARCHITECTURE.md          # Full architectural specification & interfaces
 ├── ROADMAP.md               # Phased milestones (Phase 0 -> Phase 5)
 ├── VERSIONS.env             # Pinned upstream commits & Docker/DDK digests

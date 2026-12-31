@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Core hardware-model interfaces for `android-emulator`.
+//! Core hardware-model interfaces for `SilicaVM`.
 //!
 //! Every emulated SoC block, GPU command-stream proxy, and security provider
 //! implements these narrow traits so they stay completely independent of the

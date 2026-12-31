@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
-package org.androidemulator.app.updater
+package org.silicavm.app.updater
 
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.androidemulator.app.BuildConfig
-import org.androidemulator.app.model.ReleaseUpdateInfo
+import org.silicavm.app.BuildConfig
+import org.silicavm.app.model.ReleaseUpdateInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -112,14 +112,14 @@ class GitHubUpdater {
                 ?: return@withContext Result.failure(IllegalStateException("No APK asset attached"))
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val outFile = File(updatesDir, info.apkAssetName ?: "android-emulator-update.apk")
+            val outFile = File(updatesDir, info.apkAssetName ?: "silicavm-update.apk")
             if (outFile.exists()) outFile.delete()
 
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "android-emulator-app/${BuildConfig.VERSION_NAME}")
+                setRequestProperty("User-Agent", "silicavm-app/${BuildConfig.VERSION_NAME}")
             }
             conn.connect()
             if (conn.responseCode !in 200..299) {
@@ -190,7 +190,7 @@ class GitHubUpdater {
             connectTimeout = 12_000
             readTimeout = 15_000
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "android-emulator-app/${BuildConfig.VERSION_NAME}")
+            setRequestProperty("User-Agent", "silicavm-app/${BuildConfig.VERSION_NAME}")
         }
         return try {
             val code = conn.responseCode

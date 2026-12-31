@@ -18,7 +18,7 @@
 set -eu
 export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:${PATH}"
 
-STAGE_DIR="${STAGE_DIR:-/data/local/tmp/android-emulator}"
+STAGE_DIR="${STAGE_DIR:-/data/local/tmp/silicavm}"
 MODS_DIR="${STAGE_DIR}/mods"
 KSU_STAGE_DIR="${STAGE_DIR}/ksu/gh-hugepage-reserve"
 KSU_MOD_DIR="/data/adb/modules/gh-hugepage-reserve"

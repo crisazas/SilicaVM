@@ -15,5 +15,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "android-emulator-app"
+rootProject.name = "SilicaVM"
 include(":app")

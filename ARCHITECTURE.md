@@ -1,6 +1,6 @@
 # Architecture Specification
 
-This document defines the modular architecture of `android-emulator` so that adding a new **physical host device**, a new **hypervisor backend**, or a new **emulated guest device** remains strictly orthogonal and 100% reproducible.
+This document defines the modular architecture of **SilicaVM** so that adding a new **physical host device**, a new **hypervisor backend**, or a new **virtualized guest device** remains strictly orthogonal and 100% reproducible.
 
 ---
 

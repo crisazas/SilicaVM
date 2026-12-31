@@ -1,6 +1,6 @@
-# On-Device Android Launcher (`android-app/`)
+# SilicaVM On-Device App (`android-app/`)
 
-Planned on-device control plane built with **Kotlin + Jetpack Compose + Material 3 Expressive** to manage, configure, audit, and launch hardware-virtualized Android guests directly from the host phone without a PC.
+On-device control plane for **SilicaVM** built with **Kotlin + Jetpack Compose + Material 3 Expressive** to manage, audit, update, and launch hardware-virtualized Android guests directly from the host phone without a PC.
 
 ## Planned Capabilities
 

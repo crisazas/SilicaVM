@@ -28,4 +28,4 @@ has_uwb = false
 locked_bootloader_strongbox_capable = false
 
 [staging]
-device_dir = "/data/local/tmp/android-emulator"
+device_dir = "/data/local/tmp/silicavm"

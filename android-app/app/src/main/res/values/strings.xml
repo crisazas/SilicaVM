@@ -2,8 +2,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 <!-- Base English localization. Add values-<lang>/strings.xml to support additional languages. -->
 <resources>
-    <string name="app_name">Android Emulator</string>
-    <string name="app_subtitle">Native EL1 Gunyah VMM</string>
+    <string name="app_name">SilicaVM</string>
+    <string name="app_subtitle">Native EL1 Same-Silicon VMM</string>
 
     <!-- Bottom Navigation -->
     <string name="nav_guests">Guests</string>
@@ -44,8 +44,8 @@
     <string name="update_error">Update check failed: %1$s</string>
 
     <!-- Guests Tab -->
-    <string name="guests_header_title">Emulated Devices</string>
-    <string name="guests_header_subtitle">Hardware-virtualized Android profiles over Gunyah EL1</string>
+    <string name="guests_header_title">Virtual Devices</string>
+    <string name="guests_header_subtitle">Native EL1 hardware-virtualized Android guests</string>
     <string name="guest_badge_same_silicon">Same-Silicon GPU</string>
     <string name="guest_badge_cross_gpu">Cross-GPU</string>
     <string name="guest_badge_stock">Untouched Stock</string>

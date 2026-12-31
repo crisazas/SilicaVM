@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-package org.androidemulator.app.ui
+package org.silicavm.app.ui
 
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
@@ -68,18 +68,18 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
-import org.androidemulator.app.BuildConfig
-import org.androidemulator.app.R
-import org.androidemulator.app.model.GuestProfile
-import org.androidemulator.app.model.HostStatus
-import org.androidemulator.app.model.ReleaseUpdateInfo
-import org.androidemulator.app.model.ReturnMode
-import org.androidemulator.app.model.ThermalProfile
-import org.androidemulator.app.model.UpdateUiState
-import org.androidemulator.app.runtime.RuntimeBridge
-import org.androidemulator.app.updater.GitHubUpdater
+import org.silicavm.app.BuildConfig
+import org.silicavm.app.R
+import org.silicavm.app.model.GuestProfile
+import org.silicavm.app.model.HostStatus
+import org.silicavm.app.model.ReleaseUpdateInfo
+import org.silicavm.app.model.ReturnMode
+import org.silicavm.app.model.ThermalProfile
+import org.silicavm.app.model.UpdateUiState
+import org.silicavm.app.runtime.RuntimeBridge
+import org.silicavm.app.updater.GitHubUpdater
 
-private const val PREFS_NAME = "android_emulator_prefs"
+private const val PREFS_NAME = "silicavm_prefs"
 private const val KEY_GITHUB_REPO = "github_repo"
 private const val KEY_AUTO_CHECK = "auto_check_updates"
 

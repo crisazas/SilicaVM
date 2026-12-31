@@ -64,7 +64,7 @@ echo "==> Building Android app (${TASK}) with ${GRADLE_BIN} (JAVA_HOME=${JAVA_HO
 (cd "${APP_DIR}" && "${GRADLE_BIN}" "${TASK}")
 
 mkdir -p "${ROOT_DIR}/out/app"
-OUT_APK="${ROOT_DIR}/out/app/android-emulator-${BUILD_TYPE}.apk"
+OUT_APK="${ROOT_DIR}/out/app/silicavm-${BUILD_TYPE}.apk"
 cp -f "${APK_PATH}" "${OUT_APK}"
 (cd "${ROOT_DIR}/out/app" && sha256sum "$(basename "${OUT_APK}")" > SHA256SUMS)
 echo "==> Built APK: ${OUT_APK}"

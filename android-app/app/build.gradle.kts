@@ -6,22 +6,22 @@ plugins {
 
 val appVersionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0-alpha.1"
 val appVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 1
-val appGithubRepo = (project.findProperty("appGithubRepo") as String?)?.takeIf { it.isNotBlank() } ?: "crisazas/android-emulator"
+val appGithubRepo = (project.findProperty("appGithubRepo") as String?)?.takeIf { it.isNotBlank() } ?: "crisazas/SilicaVM"
 val appCompileSdk = (project.findProperty("appCompileSdk") as String?)?.toIntOrNull() ?: 37
 
 android {
-    namespace = "org.androidemulator.app"
+    namespace = "org.silicavm.app"
     compileSdk = appCompileSdk
 
     defaultConfig {
-        applicationId = "org.androidemulator.app"
+        applicationId = "org.silicavm.app"
         minSdk = 30
         targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersionName
 
         buildConfigField("String", "GITHUB_REPO", "\"$appGithubRepo\"")
-        buildConfigField("String", "STAGE_DIR", "\"/data/local/tmp/android-emulator\"")
+        buildConfigField("String", "STAGE_DIR", "\"/data/local/tmp/silicavm\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a")

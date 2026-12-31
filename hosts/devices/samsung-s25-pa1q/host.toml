@@ -33,4 +33,4 @@ haptics = "cirrus-cs40l26a"
 locked_bootloader_strongbox_capable = true
 
 [staging]
-device_dir = "/data/local/tmp/android-emulator"
+device_dir = "/data/local/tmp/silicavm"

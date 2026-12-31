@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Zero-dependency Flattened Device Tree (FDT v17) parser, stealth sanitizer,
-//! and auditor for `android-emulator`.
+//! and auditor for `SilicaVM`.
 //!
 //! Ensures guest DTBs contain zero virtualization markers (`virtio`, `qemu`,
 //! `crosvm`, `droidvm`, `goldfish`, `ranchu`, `cuttlefish`) while injecting
@@ -96,7 +96,7 @@ impl Default for StealthConfig {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            serial_number: "AEMU00000001".to_string(),
+            serial_number: "SVMD00000001".to_string(),
             verified_boot_state: "green".to_string(),
             vbmeta_device_state: "locked".to_string(),
             extra_bootargs: vec![

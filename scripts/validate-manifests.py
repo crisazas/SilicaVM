@@ -163,7 +163,7 @@ def resolve_pair(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate android-emulator manifests.")
+    parser = argparse.ArgumentParser(description="Validate SilicaVM manifests.")
     parser.add_argument("--host", help="Host device ID to resolve")
     parser.add_argument("--guest", help="Guest profile ID to resolve")
     parser.add_argument("--json", action="store_true", help="Emit resolved pair as JSON")
