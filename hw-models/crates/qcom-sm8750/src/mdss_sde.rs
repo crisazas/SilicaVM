@@ -40,21 +40,34 @@ const VBIF_BASE: u64 = 0x0b0000;
 const VBIF_AXI_HALT_CTRL0: u64 = 0x0208;
 const VBIF_AXI_HALT_CTRL1: u64 = 0x020c;
 
-// SSPP0 (VIG0 @ 0x5000) and SSPP4 (DMA0 @ 0x25000) source registers
-const SSPP_VIG0_BASE: u64 = 0x05000;
-const SSPP_DMA0_BASE: u64 = 0x25000;
+// All 8 SM8750 SSPP bases (4 VIG + 4 DMA). Note `qcom,sde-off = <0x1000>` shifts
+// `msm_drm.ko` accesses by +0x1000 relative to raw catalog offsets, so check both.
+const SSPP_BASES_SDE: [u64; 8] = [
+    0x06000, 0x08000, 0x0a000, 0x0c000,
+    0x26000, 0x28000, 0x2a000, 0x2c000,
+];
+const SSPP_BASES: [u64; 8] = [
+    0x05000, 0x07000, 0x09000, 0x0b000,
+    0x25000, 0x27000, 0x29000, 0x2b000,
+];
 const SSPP_SRC_SIZE: u64 = 0x00;
 const SSPP_SRC0_ADDR: u64 = 0x14;
+const SSPP_SRC2_ADDR: u64 = 0x1c;
 const SSPP_SRC_YSTRIDE0: u64 = 0x24;
 const SSPP_SRC_FORMAT: u64 = 0x30;
+const SSPP_SRC_OP_MODE: u64 = 0x38;
 
-// CTL0 @ 0x16000
+// CTL0 @ 0x16000 (+0x1000 sde-off -> 0x17000), CTL1 @ 0x17000 (+0x1000 -> 0x18000)
 const CTL0_BASE: u64 = 0x16000;
+const CTL1_BASE: u64 = 0x17000;
+const CTL1_SDE_BASE: u64 = 0x18000;
 const CTL_FLUSH: u64 = 0x18;
 const CTL_START: u64 = 0x1c;
+const CTL_SW_RESET: u64 = 0x30;
 
-// INTF1 (DSI0 @ 0x36000)
+// INTF1 (DSI0 @ 0x36000, +0x1000 sde-off -> 0x37000)
 const INTF1_BASE: u64 = 0x36000;
+const INTF1_SDE_BASE: u64 = 0x37000;
 const INTF_LINE_COUNT: u64 = 0x0b0;
 const INTF_FRAME_COUNT: u64 = 0x0b4;
 
@@ -62,6 +75,9 @@ const INTF_FRAME_COUNT: u64 = 0x0b4;
 const DSI0_CTRL_BASE: u64 = 0x94000;
 const DSI_HW_VERSION: u64 = 0x000;
 const DSI_STATUS: u64 = 0x00c;
+const DSI_CMD_MODE_DMA_SW_TRIGGER: u64 = 0x090;
+const DSI_INT_CTRL: u64 = 0x110;
+const MDSS_INTR_DSI0_BIT: u32 = 1 << 4;
 
 // DSI0 PHY/PLL @ 0x95000..0x95900 (0x0ae9_5000..0x0ae9_5900)
 const DSI0_PHY_BASE: u64 = 0x95000;
@@ -72,10 +88,12 @@ const DSI0_PHY_END: u64 = 0x95900;
 pub struct CommittedFrame {
     pub seq: u64,
     pub iova: u32,
+    pub meta_iova: u32,
     pub width: u16,
     pub height: u16,
     pub stride: u32,
     pub format: u32,
+    pub ubwc_enabled: bool,
 }
 
 pub struct Sm8750MdssSde {
@@ -83,6 +101,8 @@ pub struct Sm8750MdssSde {
     size: u64,
     regs: HashMap<u64, u32>,
     frame_counter: u32,
+    dsi_int_ctrl: u32,
+    irq_pending: bool,
     last_frame: Arc<Mutex<CommittedFrame>>,
 }
 
@@ -93,38 +113,56 @@ impl Sm8750MdssSde {
             size,
             regs: HashMap::new(),
             frame_counter: 1,
+            dsi_int_ctrl: 0,
+            irq_pending: false,
             last_frame: Arc::new(Mutex::new(CommittedFrame::default())),
         }
+    }
+
+    pub fn take_irq_pending(&mut self) -> bool {
+        let was = self.irq_pending;
+        self.irq_pending = false;
+        was
     }
 
     pub fn committed_frame_handle(&self) -> Arc<Mutex<CommittedFrame>> {
         Arc::clone(&self.last_frame)
     }
 
+    pub fn latest_committed_frame(&self) -> CommittedFrame {
+        self.last_frame
+            .lock()
+            .map(|f| f.clone())
+            .unwrap_or_default()
+    }
+
     fn snapshot_active_plane(&mut self) {
-        let vig_addr = self.regs.get(&(SSPP_VIG0_BASE + SSPP_SRC0_ADDR)).copied().unwrap_or(0);
-        let dma_addr = self.regs.get(&(SSPP_DMA0_BASE + SSPP_SRC0_ADDR)).copied().unwrap_or(0);
-        let (pbase, iova) = if dma_addr != 0 {
-            (SSPP_DMA0_BASE, dma_addr)
-        } else {
-            (SSPP_VIG0_BASE, vig_addr)
-        };
-        if iova == 0 {
-            return;
+        let mut found: Option<(u64, u32)> = None;
+        for &pbase in SSPP_BASES_SDE.iter().chain(SSPP_BASES.iter()) {
+            let addr = self.regs.get(&(pbase + SSPP_SRC0_ADDR)).copied().unwrap_or(0);
+            if addr != 0 {
+                found = Some((pbase, addr));
+                break;
+            }
         }
+        let (pbase, iova) = found.unwrap_or((SSPP_BASES_SDE[0], 0));
         let src_size = self.regs.get(&(pbase + SSPP_SRC_SIZE)).copied().unwrap_or(0);
         let width = (src_size & 0xffff) as u16;
         let height = ((src_size >> 16) & 0xffff) as u16;
         let stride = self.regs.get(&(pbase + SSPP_SRC_YSTRIDE0)).copied().unwrap_or(0) & 0xffff;
         let format = self.regs.get(&(pbase + SSPP_SRC_FORMAT)).copied().unwrap_or(0);
+        let meta_iova = self.regs.get(&(pbase + SSPP_SRC2_ADDR)).copied().unwrap_or(0);
+        let op_mode = self.regs.get(&(pbase + SSPP_SRC_OP_MODE)).copied().unwrap_or(0);
         self.frame_counter = self.frame_counter.wrapping_add(1);
         if let Ok(mut f) = self.last_frame.lock() {
             f.seq = f.seq.wrapping_add(1);
             f.iova = iova;
+            f.meta_iova = meta_iova;
             f.width = width;
             f.height = height;
             f.stride = stride;
             f.format = format;
+            f.ubwc_enabled = (op_mode & 1) != 0;
         }
     }
 }
@@ -149,11 +187,12 @@ impl MmioDevice for Sm8750MdssSde {
             REG_MDSS_HW_INTR_STATUS => self.regs.get(&reg).copied().unwrap_or(0),
             r if r == DSI0_CTRL_BASE + DSI_HW_VERSION => SM8750_DSI_CTRL_HW_VERSION,
             r if r == DSI0_CTRL_BASE + DSI_STATUS => 0, // controller idle / FIFO empty
-            r if r == INTF1_BASE + INTF_FRAME_COUNT => {
+            r if r == DSI0_CTRL_BASE + DSI_INT_CTRL => self.dsi_int_ctrl,
+            r if r == INTF1_BASE + INTF_FRAME_COUNT || r == INTF1_SDE_BASE + INTF_FRAME_COUNT => {
                 self.frame_counter = self.frame_counter.wrapping_add(1);
                 self.frame_counter
             }
-            r if r == INTF1_BASE + INTF_LINE_COUNT => 1,
+            r if r == INTF1_BASE + INTF_LINE_COUNT || r == INTF1_SDE_BASE + INTF_LINE_COUNT => 1,
             // DSI 3nm PHY/PLL status registers: report PLL locked + PHY ready
             r if (DSI0_PHY_BASE..DSI0_PHY_END).contains(&r) => {
                 let sub = r - DSI0_PHY_BASE;
@@ -174,13 +213,53 @@ impl MmioDevice for Sm8750MdssSde {
         let v = value as u32;
         self.regs.insert(reg, v);
 
-        // VBIF AXI halt request -> immediately reflect halted in HALT_CTRL1
-        if reg == VBIF_BASE + VBIF_AXI_HALT_CTRL0 {
-            self.regs.insert(VBIF_BASE + VBIF_AXI_HALT_CTRL1, v);
+        // DSI0 command-mode DMA trigger: complete immediately and raise CMD_MODE_DMA_DONE IRQ
+        if reg == DSI0_CTRL_BASE + DSI_CMD_MODE_DMA_SW_TRIGGER && v != 0 {
+            self.dsi_int_ctrl |= 0x0000_0001; // CMD_MODE_DMA_DONE_STAT
+            let cur = self.regs.get(&REG_MDSS_HW_INTR_STATUS).copied().unwrap_or(0);
+            self.regs.insert(REG_MDSS_HW_INTR_STATUS, cur | MDSS_INTR_DSI0_BIT);
+            self.irq_pending = true;
+            self.regs.insert(reg, 0);
         }
 
-        // Capture atomic frame commit on CTL0 FLUSH/START
-        if (reg == CTL0_BASE + CTL_START || reg == CTL0_BASE + CTL_FLUSH) && v != 0 {
+        // DSI0 interrupt control: even bits are W1C status, odd bits are R/W mask
+        if reg == DSI0_CTRL_BASE + DSI_INT_CTRL {
+            let old_stat = self.dsi_int_ctrl & 0x5555_5555;
+            let cleared = old_stat & !(v & 0x5555_5555);
+            let mask = v & 0xaaaa_aaaa;
+            self.dsi_int_ctrl = cleared | mask;
+            if cleared == 0 {
+                let cur = self.regs.get(&REG_MDSS_HW_INTR_STATUS).copied().unwrap_or(0);
+                self.regs
+                    .insert(REG_MDSS_HW_INTR_STATUS, cur & !MDSS_INTR_DSI0_BIT);
+            }
+        }
+
+        // VBIF AXI halt request -> immediately reflect all clients halted in HALT_CTRL1
+        if reg == VBIF_BASE + VBIF_AXI_HALT_CTRL0 {
+            self.regs.insert(
+                VBIF_BASE + VBIF_AXI_HALT_CTRL1,
+                if v != 0 { 0xffff_ffff } else { 0 },
+            );
+        }
+
+        // Self-clear CTL_SW_RESET so `sde_hw_ctl_wait_reset_status` succeeds immediately
+        if reg == CTL0_BASE + CTL_SW_RESET
+            || reg == CTL1_BASE + CTL_SW_RESET
+            || reg == CTL1_SDE_BASE + CTL_SW_RESET
+        {
+            self.regs.insert(reg, 0);
+        }
+
+        // Capture atomic frame commit on CTL0/CTL1 FLUSH/START (raw or +0x1000 sde-off)
+        if (reg == CTL0_BASE + CTL_START
+            || reg == CTL0_BASE + CTL_FLUSH
+            || reg == CTL1_BASE + CTL_START
+            || reg == CTL1_BASE + CTL_FLUSH
+            || reg == CTL1_SDE_BASE + CTL_START
+            || reg == CTL1_SDE_BASE + CTL_FLUSH)
+            && v != 0
+        {
             self.snapshot_active_plane();
             // Self-clear CTL_START/CTL_FLUSH so polling completes immediately
             self.regs.insert(reg, 0);
@@ -201,13 +280,13 @@ mod tests {
             SM8750_DSI_CTRL_HW_VERSION as u64
         );
 
-        mdss.write(SSPP_DMA0_BASE + SSPP_SRC0_ADDR, AccessWidth::U32, 0x9100_0000);
+        mdss.write(SSPP_BASES[4] + SSPP_SRC0_ADDR, AccessWidth::U32, 0x9100_0000);
         mdss.write(
-            SSPP_DMA0_BASE + SSPP_SRC_SIZE,
+            SSPP_BASES[4] + SSPP_SRC_SIZE,
             AccessWidth::U32,
             (2340u64 << 16) | 1080u64,
         );
-        mdss.write(SSPP_DMA0_BASE + SSPP_SRC_YSTRIDE0, AccessWidth::U32, 1080 * 4);
+        mdss.write(SSPP_BASES[4] + SSPP_SRC_YSTRIDE0, AccessWidth::U32, 1080 * 4);
         mdss.write(CTL0_BASE + CTL_START, AccessWidth::U32, 1);
 
         let f = mdss.committed_frame_handle().lock().unwrap().clone();

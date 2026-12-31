@@ -158,6 +158,27 @@ struct DrmModeFbCmd {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DrmModeFbCmd2 {
+    fb_id: u32,
+    width: u32,
+    height: u32,
+    pixel_format: u32,
+    flags: u32,
+    handles: [u32; 4],
+    pitches: [u32; 4],
+    offsets: [u32; 4],
+    modifier: [u64; 4],
+}
+
+pub const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
+pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+/// Qualcomm UBWC compressed format modifier (`DRM_FORMAT_MOD_QCOM_COMPRESSED`).
+pub const DRM_FORMAT_MOD_QCOM_COMPRESSED: u64 = 0x0500_0000_0000_0001;
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct DrmModeCrtc {
     set_connectors_ptr: u64,
@@ -171,6 +192,8 @@ struct DrmModeCrtc {
     mode: DrmModeModeInfo,
 }
 
+const DRM_IOCTL_SET_MASTER: u64 = ((DRM_IOCTL_BASE as u64) << 8) | 0x1E;
+const DRM_IOCTL_DROP_MASTER: u64 = ((DRM_IOCTL_BASE as u64) << 8) | 0x1F;
 const DRM_IOCTL_MODE_GETRESOURCES: u64 = drm_iowr(0xA0, core::mem::size_of::<DrmModeCardRes>());
 const DRM_IOCTL_MODE_SETCRTC: u64 = drm_iowr(0xA2, core::mem::size_of::<DrmModeCrtc>());
 const DRM_IOCTL_MODE_GETENCODER: u64 = drm_iowr(0xA6, core::mem::size_of::<DrmModeGetEncoder>());
@@ -180,6 +203,7 @@ const DRM_IOCTL_MODE_RMFB: u64 = drm_iowr(0xAF, core::mem::size_of::<u32>());
 const DRM_IOCTL_MODE_CREATE_DUMB: u64 = drm_iowr(0xB2, core::mem::size_of::<DrmModeCreateDumb>());
 const DRM_IOCTL_MODE_MAP_DUMB: u64 = drm_iowr(0xB3, core::mem::size_of::<DrmModeMapDumb>());
 const DRM_IOCTL_MODE_DESTROY_DUMB: u64 = drm_iowr(0xB4, core::mem::size_of::<DrmModeDestroyDumb>());
+const DRM_IOCTL_MODE_ADDFB2: u64 = drm_iowr(0xB8, core::mem::size_of::<DrmModeFbCmd2>());
 
 #[derive(Debug, Clone)]
 pub struct DisplayConnectorSummary {
@@ -242,8 +266,25 @@ impl HostDrmDisplay {
 
     pub fn open_path(path: &str) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        // Acquire DRM master if no other compositor holds it (required for SETCRTC).
+        let _ = unsafe { libc::ioctl(file.as_raw_fd(), DRM_IOCTL_SET_MASTER as libc::c_ulong as _) };
+        Self::ensure_backlight_on();
         let connectors = Self::enumerate_connected(file.as_raw_fd())?;
         Ok(Self { file, connectors })
+    }
+
+    /// Ensure the host AMOLED panel backlight is lit when One UI / composer is stopped.
+    pub fn ensure_backlight_on() {
+        let cur_path = "/sys/class/backlight/panel0-backlight/brightness";
+        let max_path = "/sys/class/backlight/panel0-backlight/max_brightness";
+        if let (Ok(cur_s), Ok(max_s)) = (std::fs::read_to_string(cur_path), std::fs::read_to_string(max_path)) {
+            let cur: u32 = cur_s.trim().parse().unwrap_or(0);
+            let max: u32 = max_s.trim().parse().unwrap_or(0);
+            if cur == 0 && max > 0 {
+                let target = ((u64::from(max) * 45) / 100).max(1) as u32;
+                let _ = std::fs::write(cur_path, target.to_string());
+            }
+        }
     }
 
     fn enumerate_connected(fd: i32) -> io::Result<Vec<DisplayConnectorSummary>> {
@@ -383,6 +424,101 @@ impl HostDrmDisplay {
         })
     }
 
+    /// Create a native Qualcomm UBWC-compressed framebuffer (`DRM_FORMAT_MOD_QCOM_COMPRESSED`)
+    /// sized to hold `[UBWC metadata (meta_size) || tiled pixel payload]` for zero-overhead
+    /// hardware decompression on the host SM8750 DPU v12.0.
+    pub fn create_ubwc_fb(
+        &self,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        meta_size: usize,
+    ) -> io::Result<DumbFramebuffer> {
+        let fd = self.file.as_raw_fd();
+        let eff_pitch = pitch.max(width * 4);
+        let aligned_h = (height + 15) & !15;
+        let total_bytes = meta_size + (eff_pitch as usize) * (aligned_h as usize);
+        let dumb_w = eff_pitch / 4;
+        let dumb_h = total_bytes.div_ceil(eff_pitch as usize) as u32;
+
+        let mut create = DrmModeCreateDumb {
+            height: dumb_h,
+            width: dumb_w,
+            bpp: 32,
+            ..Default::default()
+        };
+        drm_ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &mut create)?;
+
+        let mut fb_id = 0u32;
+        let mut last_err = io::Error::other("ADDFB2 failed");
+        for fmt in [DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888, DRM_FORMAT_ARGB8888] {
+            let mut fb2 = DrmModeFbCmd2 {
+                fb_id: 0,
+                width,
+                height,
+                pixel_format: fmt,
+                flags: DRM_MODE_FB_MODIFIERS,
+                handles: [create.handle, 0, 0, 0],
+                pitches: [eff_pitch, 0, 0, 0],
+                offsets: [0, 0, 0, 0],
+                modifier: [DRM_FORMAT_MOD_QCOM_COMPRESSED, 0, 0, 0],
+            };
+            match drm_ioctl(fd, DRM_IOCTL_MODE_ADDFB2, &mut fb2) {
+                Ok(()) => {
+                    fb_id = fb2.fb_id;
+                    break;
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        if fb_id == 0 {
+            let mut d = DrmModeDestroyDumb { handle: create.handle };
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+            return Err(last_err);
+        }
+
+        let mut map = DrmModeMapDumb {
+            handle: create.handle,
+            pad: 0,
+            offset: 0,
+        };
+        if let Err(e) = drm_ioctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &mut map) {
+            let mut id = fb_id;
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut id);
+            let mut d = DrmModeDestroyDumb { handle: create.handle };
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+            return Err(e);
+        }
+        let cpu_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                create.size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                map.offset as libc::off_t,
+            )
+        };
+        if cpu_ptr == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            let mut id = fb_id;
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut id);
+            let mut d = DrmModeDestroyDumb { handle: create.handle };
+            let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+            return Err(err);
+        }
+
+        Ok(DumbFramebuffer {
+            fb_id,
+            handle: create.handle,
+            width,
+            height,
+            pitch: eff_pitch,
+            size: create.size as usize,
+            cpu_ptr: cpu_ptr as *mut u8,
+        })
+    }
+
     /// Scan out `fb` directly onto the active Qualcomm SDE CRTC (requires DRM master, i.e. One UI stopped).
     pub fn present(&self, panel: &DisplayConnectorSummary, fb: &DumbFramebuffer) -> io::Result<()> {
         let mut conn = panel.connector_id;
@@ -408,5 +544,11 @@ impl HostDrmDisplay {
         let _ = drm_ioctl(fd, DRM_IOCTL_MODE_RMFB, &mut fb_id);
         let mut d = DrmModeDestroyDumb { handle };
         let _ = drm_ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &mut d);
+    }
+}
+
+impl Drop for HostDrmDisplay {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::ioctl(self.file.as_raw_fd(), DRM_IOCTL_DROP_MASTER as libc::c_ulong as _) };
     }
 }

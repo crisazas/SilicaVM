@@ -45,51 +45,33 @@ pub fn build_sm8750_smem_image(serial_num: u32) -> Vec<u8> {
     mem[0xc4..0xc8].copy_from_slice(&0x4000u32.to_le_bytes()); // free_offset
     mem[0xc8..0xcc].copy_from_slice(&0x10000u32.to_le_bytes()); // available
 
-    // 2. Build `struct socinfo` (v19) payload for SMEM item 137 (`SMEM_HW_SW_BUILD_ID`)
-    //    Layout from Linux `drivers/soc/qcom/socinfo.c` (v0.19):
-    //      0x00: fmt (u32) = 0x0000_0013 (v0.19)
+    // 2. Build `struct socinfo` (v0.21) payload for SMEM item 137 (`SMEM_HW_SW_BUILD_ID`).
+    //    Offsets match Qualcomm's SM8750 downstream `socinfo.ko` (verified against
+    //    real SM8750 `/sys/devices/soc0/*` and `socinfo.ko` getters):
+    //      0x00: fmt (u32) = 0x0000_0015 (v0.21)
     //      0x04: id (u32)  = 618 (SM8750)
     //      0x08: ver (u32) = 0x0002_0000 (v2.0)
     //      0x0c: build_id[32] = "SM8750-SUN-V2\0"
-    //      0x2c: raw_id (u32)
+    //      0x2c: raw_id (u32) = 0x0026_a0e1
     //      0x30: raw_ver (u32) = 2
     //      0x34: hw_plat (u32) = 8 (MTP)
     //      0x38: plat_ver (u32) = 0x0001_0000
-    //      0x3c: accessory_chip (u32) = 0
-    //      0x40: hw_plat_subtype (u32) = 0
-    //      0x44: pmic_model (u32) = 0
-    //      0x48: pmic_die_rev (u32) = 0
-    //      0x4c: pmic_model_1 (u32) = 0
-    //      0x50: pmic_die_rev_1 (u32) = 0
-    //      0x54: pmic_model_2 (u32) = 0
-    //      0x58: pmic_die_rev_2 (u32) = 0
-    //      0x5c: pmic_model_array[4] (16 B)
-    //      0x6c: foundry_id (u32) = 1 (TSMC)
-    //      0x70: serial_num (u32)
-    //      0x74: num_pmics (u32) = 0
-    //      0x78: pmic_array_offset (u32) = 0
-    //      0x7c: chip_family (u32) = 0
-    //      0x80: raw_device_family (u32) = 0
-    //      0x84: raw_device_num (u32) = 0
-    //      0x88: nproduct_id (u32) = 0
-    //      0x8c: chip_id[32] = "SM8750\0"
-    //      0xac: num_clusters (u32) = 2
-    //      0xb0: ncluster_array_offset (u32) = 0
-    //      0xb4: num_defective_parts (u32) = 0
-    //      0xb8: ndefective_parts_array_offset (u32) = 0
-    //      0xbc: nmodem_supported (u32) = 1
-    //      0xc0: feature_code (u32) = 0
-    //      0xc4: pcode (u32) = 0
-    //      0xc8: oem_variant (u32) = 0
-    //      0xcc: num_func_clusters (u32) = 2
-    //      0xd0: boot_cluster (u32) = 0
-    //      0xd4: boot_core (u32) = 0
-    let mut socinfo = vec![0u8; 0x100];
-    // Use socinfo format v0.16 (`0x0000_0010`): includes `id` (618), `ver`, `build_id`,
-    // `raw_id`, `hw_plat`, `foundry_id`, `serial_num`, AND `chip_id` ("SM8750") so
-    // `init.qti.qcv.sh` populates `ro.vendor.qti.soc_name=sun` AND `ro.soc.model=SM8750`,
-    // while keeping `num_defective_parts = 0` (no variable-length partinfo arrays).
-    socinfo[0x00..0x04].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // fmt = v0.16
+    //      0x5c: foundry_id (u32) = 1 (TSMC)
+    //      0x60: serial_num (u32)
+    //      0x6c: chip_family (u32) = 0x96 (SM8750)
+    //      0x7c: chip_id[32] = "SM8750\0"
+    //      0x9c: num_clusters (u32) = 2
+    //      0xa0: ncluster_array_offset (u32) = 0xe4
+    //      0xa4: num_subset_parts (u32) = 0x14 (20 parts; all 0 = fully enabled)
+    //      0xa8: nsubset_parts_array_offset (u32) = 0xec
+    //      0xac: nmodem_supported (u32) = 1
+    //      0xb0: feature_code (u32) = 3 ("AC")
+    //      0xb4: pcode (u32) = 3 ("SUN-3-AC")
+    //      0xd8: raw_package_type (u32) = 3
+    //      0xe4..0xec: cluster_array[2] = [0, 0]
+    //      0xec..0x13c: subset_parts_array[20] = [0; 20] -> `/sys/devices/soc0/subset_parts` = "0"
+    let mut socinfo = vec![0u8; 0x180];
+    socinfo[0x00..0x04].copy_from_slice(&0x0000_0015u32.to_le_bytes()); // fmt = v0.21
     socinfo[0x04..0x08].copy_from_slice(&SM8750_SOC_ID.to_le_bytes());
     socinfo[0x08..0x0c].copy_from_slice(&SM8750_SOC_VERSION.to_le_bytes());
     let build_id = b"SM8750-SUN-V2";
@@ -98,10 +80,19 @@ pub fn build_sm8750_smem_image(serial_num: u32) -> Vec<u8> {
     socinfo[0x30..0x34].copy_from_slice(&2u32.to_le_bytes());
     socinfo[0x34..0x38].copy_from_slice(&SM8750_HW_PLATFORM_MTP.to_le_bytes());
     socinfo[0x38..0x3c].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-    socinfo[0x6c..0x70].copy_from_slice(&1u32.to_le_bytes()); // foundry = TSMC
-    socinfo[0x70..0x74].copy_from_slice(&serial_num.to_le_bytes());
+    socinfo[0x5c..0x60].copy_from_slice(&1u32.to_le_bytes()); // foundry = TSMC
+    socinfo[0x60..0x64].copy_from_slice(&serial_num.to_le_bytes());
+    socinfo[0x6c..0x70].copy_from_slice(&0x96u32.to_le_bytes()); // chip_family = 0x96
     let chip_id = b"SM8750";
-    socinfo[0x8c..0x8c + chip_id.len()].copy_from_slice(chip_id);
+    socinfo[0x7c..0x7c + chip_id.len()].copy_from_slice(chip_id);
+    socinfo[0x9c..0xa0].copy_from_slice(&2u32.to_le_bytes()); // num_clusters
+    socinfo[0xa0..0xa4].copy_from_slice(&0xe4u32.to_le_bytes()); // ncluster_array_offset
+    socinfo[0xa4..0xa8].copy_from_slice(&0x14u32.to_le_bytes()); // num_subset_parts = 20
+    socinfo[0xa8..0xac].copy_from_slice(&0xecu32.to_le_bytes()); // nsubset_parts_array_offset
+    socinfo[0xac..0xb0].copy_from_slice(&1u32.to_le_bytes()); // nmodem_supported
+    socinfo[0xb0..0xb4].copy_from_slice(&3u32.to_le_bytes()); // feature_code = AC
+    socinfo[0xb4..0xb8].copy_from_slice(&3u32.to_le_bytes()); // pcode = 3
+    socinfo[0xd8..0xdc].copy_from_slice(&3u32.to_le_bytes()); // raw_package_type = 3
 
     // Also place item 137 in legacy global TOC (`smem_header.toc[137]` at `0xd0 + 137*16`)
     let legacy_data_off: u32 = 0x3000;
@@ -190,9 +181,11 @@ mod tests {
         // Verify private entry canary and SMEM_HW_SW_BUILD_ID = 137
         assert_eq!(u16::from_le_bytes([img[0x10020], img[0x10021]]), 0xa5a5);
         assert_eq!(u16::from_le_bytes([img[0x10022], img[0x10023]]), 137);
-        // Verify soc_id = 618 and chip_id = "SM8750"
+        // Verify soc_id = 618, chip_id = "SM8750" at 0x7c, and num_subset_parts = 0x14 at 0xa4
         let soc_id = u32::from_le_bytes(img[0x10034..0x10038].try_into().unwrap());
         assert_eq!(soc_id, 618);
-        assert_eq!(&img[0x10030 + 0x8c..0x10030 + 0x92], b"SM8750");
+        assert_eq!(&img[0x10030 + 0x7c..0x10030 + 0x82], b"SM8750");
+        let n_parts = u32::from_le_bytes(img[0x10030 + 0xa4..0x10030 + 0xa8].try_into().unwrap());
+        assert_eq!(n_parts, 0x14);
     }
 }

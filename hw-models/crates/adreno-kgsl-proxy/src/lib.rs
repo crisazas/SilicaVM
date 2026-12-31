@@ -22,8 +22,10 @@ pub mod touch_input;
 pub mod uapi;
 
 pub use display_kms::{DisplayConnectorSummary, DumbFramebuffer, HostDrmDisplay, DRM_CARD_PATH};
-pub use host_kgsl::{HostGpuObject, HostGpuProperties, HostKgslDevice};
-pub use mmio::Adreno830MmioProxy;
+pub use host_kgsl::{HostGpuObject, HostGpuProperties, HostKgslContextMirror, HostKgslDevice};
+pub use mmio::{
+    Adreno830MmioProxy, GmuContextQueue, GmuRetireEvent, HfiPacketTrace, REG_GMU_HOST2GMU_INTR_SET,
+};
 pub use pm4::{Pm4RewriteReport, Pm4StreamRewriter, ShadowGpuVaTable};
 pub use touch_input::{HostTouchBridge, HostTouchInfo, TouchContact};
 pub use uapi::{ADRENO_830V2_CHIP_ID, KGSL_DEVICE_PATH};

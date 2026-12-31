@@ -47,6 +47,7 @@ const ARM_SMMU_CB_TTBR0_LO: u64 = 0x020;
 const ARM_SMMU_CB_TTBR0_HI: u64 = 0x024;
 const ARM_SMMU_CB_TTBR1_LO: u64 = 0x028;
 const ARM_SMMU_CB_TTBR1_HI: u64 = 0x02c;
+const ARM_SMMU_CB_TCR: u64 = 0x030;
 const ARM_SMMU_CB_FSR: u64 = 0x058;
 const ARM_SMMU_CB_TLBSTATUS: u64 = 0x7f4;
 const ARM_SMMU_CB_ATS1PR_LO: u64 = 0x800;
@@ -56,6 +57,7 @@ const ARM_SMMU_CB_ATSR: u64 = 0x8f0;
 #[derive(Debug, Clone, Default)]
 pub struct SmmuContextState {
     pub sctlr: u32,
+    pub tcr: u32,
     pub ttbr0: u64,
     pub ttbr1: u64,
 }
@@ -63,6 +65,160 @@ pub struct SmmuContextState {
 #[derive(Debug, Default)]
 pub struct SmmuSharedState {
     pub contexts: [SmmuContextState; SMMU_NUM_CONTEXT_BANKS as usize],
+}
+
+impl SmmuSharedState {
+    /// Walk an ARM64 4 KiB LPAE Stage-1 page table rooted at `ttbr` (with `tsz` = T0SZ or T1SZ)
+    /// to translate `iova` into a guest physical address.
+    pub fn walk_table<F>(ttbr: u64, tsz: u32, iova: u64, read_u64: &F) -> Option<u64>
+    where
+        F: Fn(u64) -> Option<u64>,
+    {
+        let root_pa = ttbr & 0x0000_ffff_ffff_f000;
+        if root_pa == 0 {
+            return None;
+        }
+        // Start at Level 0 for >= 40-bit VA (TxSZ <= 24), else Level 1 (39-bit / 3-level tables)
+        let start_level: u32 = if tsz > 0 && tsz <= 24 { 0 } else { 1 };
+        let mut table_pa = root_pa;
+
+        for level in start_level..=3 {
+            let shift = 39 - level * 9; // L0:39, L1:30, L2:21, L3:12
+            let idx = (iova >> shift) & 0x1ff;
+            let desc = read_u64(table_pa + idx * 8)?;
+            let desc_type = desc & 0x3;
+            if desc_type == 0 {
+                return None; // Invalid entry
+            }
+            if level < 3 {
+                if desc_type == 1 {
+                    // Block descriptor (1 GiB at L1, 2 MiB at L2)
+                    let block_mask = (1u64 << shift) - 1;
+                    let base = (desc & 0x0000_ffff_ffff_f000) & !block_mask;
+                    return Some(base | (iova & block_mask));
+                } else if desc_type == 3 {
+                    // Next-level table descriptor
+                    table_pa = desc & 0x0000_ffff_ffff_f000;
+                } else {
+                    return None;
+                }
+            } else {
+                // Level 3: 4 KiB page descriptor (`desc_type == 3`)
+                if desc_type != 3 {
+                    return None;
+                }
+                let page_pa = desc & 0x0000_ffff_ffff_f000;
+                return Some(page_pa | (iova & 0xfff));
+            }
+        }
+        None
+    }
+
+    /// Enumerate all valid 4 KiB / 2 MiB / 1 GiB leaf mappings in an ARM64 LPAE Stage-1
+    /// page table rooted at `ttbr` (with `tsz` = T0SZ), returning `(va, pa, size, writable)`.
+    pub fn enumerate_table<F>(ttbr: u64, tsz: u32, read_u64: &F) -> Vec<(u64, u64, u64, bool)>
+    where
+        F: Fn(u64) -> Option<u64>,
+    {
+        fn walk_level<F: Fn(u64) -> Option<u64>>(
+            table_pa: u64,
+            level: u32,
+            va_prefix: u64,
+            read_u64: &F,
+            out: &mut Vec<(u64, u64, u64, bool)>,
+        ) {
+            let shift = 39 - level * 9;
+            let page_size = 1u64 << shift;
+            for idx in 0..512u64 {
+                let Some(desc) = read_u64(table_pa + idx * 8) else {
+                    continue;
+                };
+                let ty = desc & 0x3;
+                if ty == 0 {
+                    continue;
+                }
+                let va = va_prefix | (idx << shift);
+                if level < 3 {
+                    if ty == 1 {
+                        let base = (desc & 0x0000_ffff_ffff_f000) & !(page_size - 1);
+                        let writable = (desc & (1u64 << 7)) == 0;
+                        out.push((va, base, page_size, writable));
+                    } else if ty == 3 {
+                        let next_pa = desc & 0x0000_ffff_ffff_f000;
+                        if next_pa != 0 {
+                            walk_level(next_pa, level + 1, va, read_u64, out);
+                        }
+                    }
+                } else if ty == 3 {
+                    let page_pa = desc & 0x0000_ffff_ffff_f000;
+                    let writable = (desc & (1u64 << 7)) == 0;
+                    out.push((va, page_pa, 4096, writable));
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        let root_pa = ttbr & 0x0000_ffff_ffff_f000;
+        if root_pa == 0 {
+            return out;
+        }
+        let start_level: u32 = if tsz > 0 && tsz <= 24 { 0 } else { 1 };
+        walk_level(root_pa, start_level, 0, read_u64, &mut out);
+        out
+    }
+
+    /// Walk an ARM64 4 KiB LPAE Stage-1 page table rooted at `ttbr0` (with `tcr` T0SZ)
+    /// to translate `iova` into a guest physical address.
+    pub fn walk_ttbr0<F>(ttbr0: u64, tcr: u32, iova: u64, read_u64: &F) -> Option<u64>
+    where
+        F: Fn(u64) -> Option<u64>,
+    {
+        Self::walk_table(ttbr0, tcr & 0x3f, iova, read_u64)
+    }
+
+    /// Walk either `ttbr1` (for high canonical or Qualcomm 49-bit global GPU VAs
+    /// where `iova >> 48 != 0`, e.g., `0x1ff8_0000_00078`) or `ttbr0` (for low user/GMU VAs).
+    pub fn walk_ctx<F>(ctx: &SmmuContextState, iova: u64, read_u64: &F) -> Option<u64>
+    where
+        F: Fn(u64) -> Option<u64>,
+    {
+        if (iova >> 48) != 0 && ctx.ttbr1 != 0 {
+            let t1sz = (ctx.tcr >> 16) & 0x3f;
+            // Default to 4-level (48-bit, T1SZ=16) if T1SZ wasn't explicitly set in TCR
+            let eff_t1sz = if t1sz == 0 { 16 } else { t1sz };
+            if let Some(pa) = Self::walk_table(ctx.ttbr1, eff_t1sz, iova, read_u64) {
+                return Some(pa);
+            }
+        }
+        if ctx.ttbr0 != 0 {
+            Self::walk_table(ctx.ttbr0, ctx.tcr & 0x3f, iova, read_u64)
+        } else {
+            None
+        }
+    }
+
+    /// Translate an IOVA across all active context banks (checking `preferred_cb` first).
+    pub fn translate_iova<F>(&self, preferred_cb: Option<usize>, iova: u64, read_u64: F) -> Option<(usize, u64)>
+    where
+        F: Fn(u64) -> Option<u64>,
+    {
+        if let Some(cb) = preferred_cb {
+            if let Some(ctx) = self.contexts.get(cb) {
+                if let Some(pa) = Self::walk_ctx(ctx, iova, &read_u64) {
+                    return Some((cb, pa));
+                }
+            }
+        }
+        for (cb, ctx) in self.contexts.iter().enumerate() {
+            if Some(cb) == preferred_cb {
+                continue;
+            }
+            if let Some(pa) = Self::walk_ctx(ctx, iova, &read_u64) {
+                return Some((cb, pa));
+            }
+        }
+        None
+    }
 }
 
 pub struct Sm8750SmmuV500 {
@@ -192,6 +348,7 @@ impl Sm8750SmmuV500 {
                 if matches!(
                     sub,
                     ARM_SMMU_CB_SCTLR
+                        | ARM_SMMU_CB_TCR
                         | ARM_SMMU_CB_TTBR0_LO
                         | ARM_SMMU_CB_TTBR0_HI
                         | ARM_SMMU_CB_TTBR1_LO
@@ -201,6 +358,7 @@ impl Sm8750SmmuV500 {
                         let ctx = &mut st.contexts[cb_idx];
                         match sub {
                             ARM_SMMU_CB_SCTLR => ctx.sctlr = val,
+                            ARM_SMMU_CB_TCR => ctx.tcr = val,
                             ARM_SMMU_CB_TTBR0_LO => {
                                 ctx.ttbr0 = (ctx.ttbr0 & 0xffff_ffff_0000_0000) | (val as u64);
                             }

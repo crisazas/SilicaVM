@@ -434,6 +434,9 @@ impl FdtBlob {
         const PHANDLE_SUN_TLMM: u32 = 0x5017;
         const PHANDLE_PINCTRL_DSI_ACTIVE: u32 = 0x5018;
         const PHANDLE_PINCTRL_DSI_SUSPEND: u32 = 0x5019;
+        const PHANDLE_GPU_CX_GDSC: u32 = 0x501a;
+        const PHANDLE_GPU_GX_GDSC: u32 = 0x501b;
+        const PHANDLE_GPU_ZAP_MEM: u32 = 0x501c;
 
         if self
             .root
@@ -485,6 +488,14 @@ impl FdtBlob {
                 cmddb.set_prop_u64_cells("reg", &[0x8e30_0000, 0x0002_0000]);
                 cmddb.properties.insert("no-map".to_string(), Vec::new());
                 resv.children.push(cmddb);
+            }
+            // Adreno 830 ZAP shader microcode region (`kgsl_zap_shader_load`)
+            if resv.child("gpu_microcode_region@8e340000").is_none() {
+                let mut zap_mem = FdtNode::new("gpu_microcode_region@8e340000");
+                zap_mem.set_prop_u64_cells("reg", &[0x8e34_0000, 0x0001_0000]);
+                zap_mem.properties.insert("no-map".to_string(), Vec::new());
+                zap_mem.set_prop_u32_cells("phandle", &[PHANDLE_GPU_ZAP_MEM]);
+                resv.children.push(zap_mem);
             }
             // Reusable shared-dma-pool CMA regions backing `/dev/dma_heap/qcom,{qseecom,qseecom-ta,display}`
             for (name, size_bytes, ph) in [
@@ -563,6 +574,23 @@ impl FdtBlob {
                     .insert("regulator-always-on".to_string(), Vec::new());
                 reg.properties
                     .insert("regulator-boot-on".to_string(), Vec::new());
+                reg.set_prop_u32_cells("phandle", &[ph]);
+                soc.children.push(reg);
+            }
+        }
+        // Dedicated toggleable regulators for Adreno 830 CX/GX GDSCs (must NOT be
+        // `regulator-always-on`, otherwise `regulator_disable()` skips
+        // `REGULATOR_EVENT_DISABLE` and `kgsl_pwrctrl_enable_cx_gdsc()` times out).
+        for (node_name, reg_name, uv, ph) in [
+            ("gpu-cx-gdsc", "gpu_cc_cx_gdsc", 800_000u32, PHANDLE_GPU_CX_GDSC),
+            ("gpu-gx-gdsc", "gpu_cc_gx_gdsc", 800_000u32, PHANDLE_GPU_GX_GDSC),
+        ] {
+            if soc.child(node_name).is_none() {
+                let mut reg = FdtNode::new(node_name);
+                reg.set_prop_str("compatible", "regulator-fixed");
+                reg.set_prop_str("regulator-name", reg_name);
+                reg.set_prop_u32_cells("regulator-min-microvolt", &[uv]);
+                reg.set_prop_u32_cells("regulator-max-microvolt", &[uv]);
                 reg.set_prop_u32_cells("phandle", &[ph]);
                 soc.children.push(reg);
             }
@@ -701,8 +729,9 @@ impl FdtBlob {
                 b"kgsl_3d0_reg_memory\0rscc\0cx_dbgc\0cx_misc\0".to_vec(),
             );
             if let Some(spi) = kgsl_spi {
-                // Edge-rising (1) matches Gunyah's native doorbell IRQ type
-                gpu.set_prop_u32_cells("interrupts", &[0, spi, 1]);
+                // Level-high (4) matches `msm_kgsl.ko` `kgsl_request_irq(..., IRQF_TRIGGER_HIGH)`
+                // and Gunyah `GH_IRQFD_LEVEL` doorbell registration.
+                gpu.set_prop_u32_cells("interrupts", &[0, spi, 4]);
                 gpu.set_prop_str("interrupt-names", "kgsl_3d0_irq");
             }
             gpu.properties.insert(
@@ -743,6 +772,10 @@ impl FdtBlob {
             }
             bins.children.push(bin0);
             gpu.children.push(bins);
+            // Adreno 830 ZAP shader node required by `gen8_hwsched_boot_gpu` -> `kgsl_zap_shader_load`
+            let mut zap = FdtNode::new("zap-shader");
+            zap.set_prop_u32_cells("memory-region", &[PHANDLE_GPU_ZAP_MEM]);
+            gpu.children.push(zap);
             soc.children.push(gpu);
         }
 
@@ -814,8 +847,9 @@ impl FdtBlob {
             gmu.properties
                 .insert("reg-names".to_string(), b"gmu\0gmu_ao_blk_dec0\0".to_vec());
             if let (Some(hfi_spi), Some(g_spi)) = (gmu_hfi_spi, gmu_spi) {
-                // Edge-rising (1) matches Gunyah's native doorbell IRQ type
-                gmu.set_prop_u32_cells("interrupts", &[0, hfi_spi, 1, 0, g_spi, 1]);
+                // Level-high (4) matches `msm_kgsl.ko` `kgsl_request_irq(..., IRQF_TRIGGER_HIGH)`
+                // and Gunyah `GH_IRQFD_LEVEL` doorbell registration.
+                gmu.set_prop_u32_cells("interrupts", &[0, hfi_spi, 4, 0, g_spi, 4]);
                 gmu.properties
                     .insert("interrupt-names".to_string(), b"hfi\0gmu\0".to_vec());
             }
@@ -824,8 +858,9 @@ impl FdtBlob {
                 b"gmu_clk\0cxo_clk\0axi_clk\0memnoc_clk\0ahb_clk\0hub_clk\0".to_vec(),
             );
             gmu.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 6]);
-            gmu.set_prop_u32_cells("vddcx-supply", &[PHANDLE_UFS_REG_0P9]);
-            gmu.set_prop_u32_cells("vdd-supply", &[PHANDLE_UFS_REG_0P9]);
+            // Omit `vddcx-supply` / `vdd-supply` so `kgsl_pwrctrl_init` leaves `cx_gdsc == NULL`
+            // (a GPIO-less `regulator-fixed` has `ops->disable == NULL` and never fires
+            // `REGULATOR_EVENT_DISABLE`, which would otherwise stall `cx_gdsc_gate`).
             gmu.set_prop_u32_cells("iommus", &[PHANDLE_KGSL_SMMU, 5, 0]);
             gmu.set_prop_u32_cells("qcom,gmu-freq-table", &[0x1dcd_6500, 0x40, 0x26be_3680, 0x80]);
             gmu.set_prop_u32_cells("qcom,gmu-perf-ddr-bw", &[0x5caf6a]);
@@ -837,7 +872,8 @@ impl FdtBlob {
         if soc.child("qcom,kgsl-iommu@3da0000").is_none() {
             let mut smmu = FdtNode::new("qcom,kgsl-iommu@3da0000");
             smmu.set_prop_str("compatible", "qcom,kgsl-smmu-v2");
-            smmu.set_prop_u64_cells("reg", &[0x03da_0000, 0x40000]);
+            // `kgsl_iommu_bind` parses `reg` via `of_property_read_u32_array(np, "reg", reg, 2)`
+            smmu.set_prop_u32_cells("reg", &[0x03da_0000, 0x40000]);
             smmu.set_prop_str("status", "okay");
             for (sid, cb_name) in [(0u32, "gfx3d_user"), (1u32, "gfx3d_lpac"), (2u32, "gfx3d_secure")]
             {
@@ -927,8 +963,8 @@ impl FdtBlob {
             let mut s0 = FdtNode::new("qcom,phy-supply-entry@0");
             s0.set_prop_u32_cells("reg", &[0]);
             s0.set_prop_str("qcom,supply-name", "vdda-0p9");
-            s0.set_prop_u32_cells("qcom,supply-min-voltage", &[900_000]);
-            s0.set_prop_u32_cells("qcom,supply-max-voltage", &[900_000]);
+            s0.set_prop_u32_cells("qcom,supply-min-voltage", &[912_000]);
+            s0.set_prop_u32_cells("qcom,supply-max-voltage", &[912_000]);
             s0.set_prop_u32_cells("qcom,supply-enable-load", &[98_000]);
             s0.set_prop_u32_cells("qcom,supply-disable-load", &[96]);
             supplies.children.push(s0);
@@ -1094,51 +1130,81 @@ impl FdtBlob {
             );
             mdp.set_prop_u32_cells("mmcx-supply", &[PHANDLE_UFS_REG_0P9]);
             mdp.set_prop_u32_cells("connectors", &[PHANDLE_DSI_DISPLAY0, PHANDLE_SDE_SMMU_UNSEC]);
-            // Minimal authentic SM8750 DPU v12 hardware catalog (2 SSPPs, 1 LM, 1 PP, 1 CTL, INTF0=dp + INTF1=dsi, 1 VBIF)
+            // Authentic SM8750 DPU v12 hardware catalog (8 SSPPs: 4 VIG + 4 DMA, 2 LMs, 2 PPs, 2 CTLs, INTF0=dp + INTF1=dsi, 1 VBIF)
             mdp.set_prop_u32_cells("qcom,sde-off", &[0x1000]);
             mdp.set_prop_u32_cells("qcom,sde-len", &[0x488]);
-            mdp.set_prop_u32_cells("qcom,sde-ctl-off", &[0x16000]);
+            mdp.set_prop_u32_cells("qcom,sde-ctl-off", &[0x16000, 0x17000]);
             mdp.set_prop_u32_cells("qcom,sde-ctl-size", &[0x1000]);
-            mdp.set_prop_str("qcom,sde-ctl-display-pref", "primary");
-            mdp.set_prop_u32_cells("qcom,sde-mixer-off", &[0x45000]);
+            mdp.properties.insert(
+                "qcom,sde-ctl-display-pref".to_string(),
+                b"primary\0none\0".to_vec(),
+            );
+            mdp.set_prop_u32_cells("qcom,sde-mixer-off", &[0x45000, 0x46000]);
             mdp.set_prop_u32_cells("qcom,sde-mixer-size", &[0x400]);
             mdp.set_prop_u32_cells("qcom,sde-mixer-blendstages", &[11]);
             mdp.set_prop_u32_cells("qcom,sde-mixer-linewidth", &[0xa00]);
-            mdp.set_prop_str("qcom,sde-mixer-display-pref", "primary");
-            mdp.set_prop_str("qcom,sde-mixer-dcwb-pref", "none");
-            mdp.set_prop_u32_cells("qcom,sde-mixer-pair-mask", &[0]);
+            mdp.properties.insert(
+                "qcom,sde-mixer-display-pref".to_string(),
+                b"primary\0primary\0".to_vec(),
+            );
+            mdp.properties.insert(
+                "qcom,sde-mixer-dcwb-pref".to_string(),
+                b"none\0none\0".to_vec(),
+            );
+            mdp.set_prop_u32_cells("qcom,sde-mixer-pair-mask", &[2, 1]);
             mdp.set_prop_u32_cells(
                 "qcom,sde-mixer-blend-op-off",
                 &[0x40, 0x70, 0xa0, 0xd0, 0x100, 0x130, 0x160, 0x190, 0x1c0, 0x1f0, 0x220],
             );
-            mdp.set_prop_u32_cells("qcom,sde-pp-off", &[0x6a000]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-off", &[0x6a000, 0x6b000]);
             mdp.set_prop_u32_cells("qcom,sde-pp-size", &[0x2c]);
-            mdp.set_prop_u32_cells("qcom,sde-pp-slave", &[0]);
-            mdp.set_prop_u32_cells("qcom,sde-pp-cwb", &[0]);
-            mdp.set_prop_u32_cells("qcom,sde-pp-merge-3d-id", &[0]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-slave", &[0, 0]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-cwb", &[0, 0]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-merge-3d-id", &[0, 0]);
             mdp.set_prop_u32_cells("qcom,sde-merge-3d-off", &[0x4f000]);
             mdp.set_prop_u32_cells("qcom,sde-merge-3d-size", &[0x1c]);
             mdp.set_prop_u32_cells("qcom,sde-dspp-top-off", &[0x1300]);
             mdp.set_prop_u32_cells("qcom,sde-dspp-top-size", &[0x8c]);
-            mdp.set_prop_u32_cells("qcom,sde-dspp-off", &[0x55000]);
+            mdp.set_prop_u32_cells("qcom,sde-dspp-off", &[0x55000, 0x57000]);
             mdp.set_prop_u32_cells("qcom,sde-dspp-size", &[0x1800]);
-            mdp.set_prop_u32_cells("qcom,sde-sspp-off", &[0x5000, 0x25000]);
-            mdp.properties
-                .insert("qcom,sde-sspp-type".to_string(), b"vig\0dma\0".to_vec());
+            mdp.set_prop_u32_cells(
+                "qcom,sde-sspp-off",
+                &[0x5000, 0x7000, 0x9000, 0xb000, 0x25000, 0x27000, 0x29000, 0x2b000],
+            );
+            mdp.properties.insert(
+                "qcom,sde-sspp-type".to_string(),
+                b"vig\0vig\0vig\0vig\0dma\0dma\0dma\0dma\0".to_vec(),
+            );
             mdp.set_prop_u32_cells("qcom,sde-sspp-src-size", &[0x344]);
             mdp.set_prop_u32_cells("qcom,sde-sspp-linewidth", &[0x1400]);
-            mdp.set_prop_u32_cells("qcom,sde-sspp-xin-id", &[0, 1]);
-            mdp.set_prop_u32_cells("qcom,sde-sspp-excl-rect", &[1, 1]);
-            mdp.set_prop_u32_cells("qcom,sde-sspp-smart-dma-priority", &[1, 2]);
-            mdp.set_prop_u32_cells("qcom,sde-sspp-clk-ctrl", &[0x4330, 0, 0x24330, 0]);
-            mdp.set_prop_u32_cells("qcom,sde-sspp-clk-status", &[0x4334, 0, 0x24334, 0]);
-            mdp.set_prop_u32_cells("qcom,sde-max-per-pipe-bw-kbps", &[0x44aa20, 0x44aa20]);
-            mdp.set_prop_u32_cells("qcom,sde-max-per-pipe-bw-high-kbps", &[0x56f9a0, 0x56f9a0]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-xin-id", &[0, 4, 8, 12, 1, 5, 9, 13]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-excl-rect", &[1; 8]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-smart-dma-priority", &[5, 6, 7, 8, 1, 2, 3, 4]);
+            mdp.set_prop_u32_cells(
+                "qcom,sde-sspp-clk-ctrl",
+                &[0x4330, 0, 0x6330, 0, 0x8330, 0, 0xa330, 0, 0x24330, 0, 0x26330, 0, 0x28330, 0, 0x2a330, 0],
+            );
+            mdp.set_prop_u32_cells(
+                "qcom,sde-sspp-clk-status",
+                &[0x4334, 0, 0x6334, 0, 0x8334, 0, 0xa334, 0, 0x24334, 0, 0x26334, 0, 0x28334, 0, 0x2a334, 0],
+            );
+            mdp.set_prop_str("qcom,sde-smart-dma-rev", "smart_dma_v2p5");
+            mdp.set_prop_str("qcom,sde-qseed-sw-lib-rev", "qseedv3lite");
+            mdp.set_prop_u32_cells("qcom,sde-qseed-scalar-version", &[0x3004]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-qseed-off", &[0xa00]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-csc-off", &[0x1a00]);
+            mdp.set_prop_u32_cells("qcom,sde-pipe-order-version", &[1]);
+            mdp.properties.insert("qcom,sde-has-src-split".to_string(), Vec::new());
+            mdp.properties.insert("qcom,sde-has-dim-layer".to_string(), Vec::new());
+            mdp.properties.insert("qcom,sde-has-cdp".to_string(), Vec::new());
+            mdp.set_prop_u32_cells("qcom,sde-max-per-pipe-bw-kbps", &[0x44aa20; 8]);
+            mdp.set_prop_u32_cells("qcom,sde-max-per-pipe-bw-high-kbps", &[0x56f9a0; 8]);
             mdp.set_prop_u32_cells("qcom,sde-max-bw-low-kbps", &[0x120_6420]);
             mdp.set_prop_u32_cells("qcom,sde-max-bw-high-kbps", &[0x1b2_e020]);
             mdp.set_prop_u32_cells("qcom,sde-min-core-ib-kbps", &[0x26_25a0]);
             mdp.set_prop_u32_cells("qcom,sde-dram-channels", &[4]);
             mdp.set_prop_u32_cells("qcom,sde-ubwc-version", &[0x5000_0001]);
+            mdp.set_prop_u32_cells("qcom,sde-ubwc-bw-calc-version", &[1]);
             mdp.set_prop_u32_cells("qcom,sde-ubwc-swizzle", &[6]);
             mdp.set_prop_u32_cells("qcom,sde-ubwc-static", &[1]);
             mdp.set_prop_u32_cells("qcom,sde-highest-bank-bit", &[8, 3, 7, 2]);
@@ -1163,17 +1229,21 @@ impl FdtBlob {
             mdp.set_prop_u32_cells("phandle", &[PHANDLE_MDSS_MDP]);
             mdp.set_prop_str("status", "okay");
 
-            // Required by `sde_sspp_parse_dt` to initialize SSPP names and `clk_ctrl` IDs
+            // Required by `sde_sspp_parse_dt` to initialize SSPP names and `clk_ctrl` IDs (max 2 blocks)
             let mut vig_blocks = FdtNode::new("qcom,sde-sspp-vig-blocks");
-            let mut vcm0 = FdtNode::new("vcm@0");
-            vcm0.set_prop_u32_cells("cell-index", &[0]);
-            vig_blocks.children.push(vcm0);
+            for idx in 0..2u32 {
+                let mut vcm = FdtNode::new(format!("vcm@{idx}"));
+                vcm.set_prop_u32_cells("cell-index", &[idx]);
+                vig_blocks.children.push(vcm);
+            }
             mdp.children.push(vig_blocks);
 
             let mut dma_blocks = FdtNode::new("qcom,sde-sspp-dma-blocks");
-            let mut dgm0 = FdtNode::new("dgm@0");
-            dgm0.set_prop_u32_cells("cell-index", &[0]);
-            dma_blocks.children.push(dgm0);
+            for idx in 0..2u32 {
+                let mut dgm = FdtNode::new(format!("dgm@{idx}"));
+                dgm.set_prop_u32_cells("cell-index", &[idx]);
+                dma_blocks.children.push(dgm);
+            }
             mdp.children.push(dma_blocks);
 
             // Simulated 1080x2340@120Hz video-mode DSI panel (exact pixel match to S25 & Xperia 1 VII)
@@ -1182,6 +1252,8 @@ impl FdtBlob {
             panel.set_prop_u32_cells("qcom,panel-supply-entries", &[PHANDLE_DSI_SIM_PWR_SUPPLY]);
             panel.set_prop_str("qcom,mdss-dsi-panel-name", "Sony Xperia FHD+ 120Hz OLED");
             panel.set_prop_str("qcom,mdss-dsi-panel-type", "dsi_video_mode");
+            panel.set_prop_u32_cells("qcom,mdss-pan-physical-width-dimension", &[69]);
+            panel.set_prop_u32_cells("qcom,mdss-pan-physical-height-dimension", &[149]);
             panel.set_prop_u32_cells("qcom,dsi-ctrl-num", &[0]);
             panel.set_prop_u32_cells("qcom,dsi-phy-num", &[0]);
             panel.set_prop_u32_cells("qcom,mdss-dsi-virtual-channel-id", &[0]);

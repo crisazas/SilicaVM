@@ -28,6 +28,10 @@ use std::sync::Arc;
 
 use adreno_kgsl_proxy::mmio::SM8750_KGSL_MMIO_BASE;
 use adreno_kgsl_proxy::Adreno830MmioProxy;
+use adreno_kgsl_proxy::DisplayConnectorSummary;
+use adreno_kgsl_proxy::DumbFramebuffer;
+use adreno_kgsl_proxy::HostDrmDisplay;
+use adreno_kgsl_proxy::HostKgslContextMirror;
 use adreno_kgsl_proxy::HostKgslDevice;
 use core_bus::AccessWidth;
 use core_bus::MmioDevice;
@@ -39,6 +43,7 @@ use devices::DeviceId;
 use devices::IrqChip;
 use devices::IrqEdgeEvent;
 use devices::IrqEventSource;
+use devices::IrqLevelEvent;
 use devices::Suspendable;
 use qcom_sm8750::build_sm8750_cmd_db_image;
 use qcom_sm8750::build_sm8750_smem_image;
@@ -48,6 +53,7 @@ use qcom_sm8750::Sm8750Llcc;
 use qcom_sm8750::Sm8750MdssSde;
 use qcom_sm8750::Sm8750RpmhStub;
 use qcom_sm8750::Sm8750SmmuV500;
+use qcom_sm8750::SmmuSharedState;
 use qcom_sm8750::Sm8750TcsrMutex;
 use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
@@ -98,6 +104,7 @@ const SM8750_SUN_TLMM_BASE: u64 = 0x0f00_0000;
 const SM8750_SUN_TLMM_SIZE: u64 = 0x0020_2000;
 
 /// Offset of `UTRLDBR` (UTP Transfer Request List Door Bell Register) in UFSHCI.
+const UFSHCI_REG_IS: u64 = 0x20;
 const UFSHCI_REG_UTRLDBR: u64 = 0x58;
 const UFSHCI_REG_UICCMD: u64 = 0x90;
 const UFSHCI_REG_UTMRLDBR: u64 = 0x78;
@@ -392,17 +399,20 @@ impl GeniUartAdapter {
     }
 
     fn drain_tx(&mut self) {
-        if self.smc_log_budget > 0 {
-            for (args, res) in self.inner.take_smc_log() {
-                if self.smc_log_budget == 0 {
-                    break;
+        let smc_entries = self.inner.take_smc_log();
+        for (args, res) in smc_entries {
+            let is_pas = ((args[0] >> 8) & 0xff) == 0x02;
+            if is_pas || self.smc_log_budget > 0 {
+                if !is_pas {
+                    self.smc_log_budget -= 1;
                 }
-                self.smc_log_budget -= 1;
                 base::info!(
                     "[silicavm-smc] fid={:#010x} a1={:#x} a2={:#x} a3={:#x} -> x0={:#x} x1={:#x} x2={:#x}",
                     args[0], args[1], args[2], args[3], res.x0, res.x1, res.x2
                 );
             }
+        }
+        if self.smc_log_budget > 0 {
             for tr in self.inner.take_mink_traces() {
                 let hex_in: String = tr
                     .in0_preview
@@ -587,6 +597,10 @@ impl BusDevice for UfsDeviceAdapter {
                 );
             }
             self.maybe_raise_irq();
+        } else if info.offset == UFSHCI_REG_IS {
+            // Level-sensitive emulation over Gunyah edge-rising doorbell:
+            // re-trigger if another completion bit arrived while ISR cleared IS.
+            self.maybe_raise_irq();
         }
     }
 }
@@ -604,6 +618,705 @@ impl Suspendable for UfsDeviceAdapter {
         Ok(())
     }
 
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Helper to read a little-endian `u64` from guest RAM for ARM64 LPAE page table walks.
+fn read_guest_u64(mem: &GuestMemory, pa: u64) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    mem.read_exact_at_addr(&mut buf, GuestAddress(pa)).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+/// Live MDSS DPU v12.0 display scanout adapter: walks `apps-smmu` ARM64 LPAE page tables
+/// on every `CTL_START` / `CTL_FLUSH` commit, copies guest pixels into a double-buffered
+/// host `/dev/dri/card0` dumb framebuffer when `SILICAVM_DISPLAY_PRESENT=1`, and signals
+/// the MDSS GICv3 SPI interrupt.
+struct MdssDisplayAdapter {
+    inner: Sm8750MdssSde,
+    mem: GuestMemory,
+    smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
+    irq_evt: Option<IrqEdgeEvent>,
+    last_seq: u64,
+    trace_budget: u32,
+    host_display: Option<(HostDrmDisplay, DisplayConnectorSummary, DumbFramebuffer)>,
+    host_ubwc_fb: Option<DumbFramebuffer>,
+    ubwc_attempted: bool,
+}
+
+impl MdssDisplayAdapter {
+    fn new(
+        inner: Sm8750MdssSde,
+        mem: GuestMemory,
+        smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
+        irq_evt: Option<IrqEdgeEvent>,
+    ) -> Self {
+        let present_enabled = std::env::var("SILICAVM_DISPLAY_PRESENT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let host_display = if present_enabled {
+            match HostDrmDisplay::open() {
+                Ok(drm) => {
+                    if let Some(panel) = drm.primary_panel().cloned() {
+                        let w = u32::from(panel.preferred_mode.hdisplay).max(1080);
+                        let h = u32::from(panel.preferred_mode.vdisplay).max(2340);
+                        match drm.create_dumb_fb(w, h) {
+                            Ok(fb) => {
+                                base::info!(
+                                    "SilicaVM: attached live host /dev/dri/card0 scanout (conn={}, crtc={}, {}x{}@{}Hz, fb_id={})",
+                                    panel.connector_id,
+                                    panel.crtc_id,
+                                    w,
+                                    h,
+                                    panel.preferred_mode.vrefresh,
+                                    fb.fb_id
+                                );
+                                Some((drm, panel, fb))
+                            }
+                            Err(e) => {
+                                base::warn!("SilicaVM: host DRM dumb FB creation failed: {e}");
+                                None
+                            }
+                        }
+                    } else {
+                        base::warn!("SilicaVM: host /dev/dri/card0 has no connected panel");
+                        None
+                    }
+                }
+                Err(e) => {
+                    base::warn!("SilicaVM: could not open host /dev/dri/card0: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self {
+            inner,
+            mem,
+            smmu,
+            irq_evt,
+            last_seq: 0,
+            trace_budget: 16,
+            host_display,
+            host_ubwc_fb: None,
+            ubwc_attempted: false,
+        }
+    }
+
+    fn scanout_committed_frame(&mut self) {
+        let frame = self.inner.latest_committed_frame();
+        if frame.seq == 0 || frame.seq == self.last_seq {
+            return;
+        }
+        self.last_seq = frame.seq;
+
+        let iova_base = u64::from(frame.iova);
+        let translated = self.smmu.lock().ok().and_then(|st| {
+            st.translate_iova(None, iova_base, |pa| read_guest_u64(&self.mem, pa))
+        });
+
+        if self.trace_budget > 0 {
+            self.trace_budget -= 1;
+            base::info!(
+                "[silicavm-mdss] commit #{} iova={:#x} meta={:#x} {}x{} stride={} fmt={:#x} ubwc={} pa={:?}",
+                frame.seq,
+                frame.iova,
+                frame.meta_iova,
+                frame.width,
+                frame.height,
+                frame.stride,
+                frame.format,
+                frame.ubwc_enabled,
+                translated
+            );
+        }
+
+        if let (Some((cb_idx, _first_pa)), Some((ref drm, ref panel, ref mut fb))) =
+            (translated, self.host_display.as_mut())
+        {
+            let ctx_opt = self.smmu.lock().ok().map(|st| st.contexts[cb_idx].clone());
+            if let Some(ctx) = ctx_opt {
+                // Prefer zero-overhead hardware UBWC v5.0 scanout on identical SM8750 DPU v12.0
+                if frame.ubwc_enabled && frame.meta_iova != 0 && frame.iova > frame.meta_iova {
+                    let meta_size = (frame.iova - frame.meta_iova) as usize;
+                    if !self.ubwc_attempted {
+                        self.ubwc_attempted = true;
+                        match drm.create_ubwc_fb(
+                            u32::from(frame.width),
+                            u32::from(frame.height),
+                            frame.stride,
+                            meta_size,
+                        ) {
+                            Ok(ufb) => {
+                                base::info!(
+                                    "[silicavm-mdss] allocated hardware UBWC v5.0 host FB (fb={} {}x{} pitch={} meta={} total={})",
+                                    ufb.fb_id,
+                                    ufb.width,
+                                    ufb.height,
+                                    ufb.pitch,
+                                    meta_size,
+                                    ufb.size
+                                );
+                                self.host_ubwc_fb = Some(ufb);
+                            }
+                            Err(e) => {
+                                base::warn!(
+                                    "[silicavm-mdss] create_ubwc_fb unavailable ({e}); falling back to linear XRGB8888"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let mut presented_ubwc = false;
+                if frame.ubwc_enabled && frame.meta_iova != 0 && frame.iova > frame.meta_iova {
+                    if let Some(ref mut ufb) = self.host_ubwc_fb {
+                        let dst = ufb.pixels_mut();
+                        let total = dst.len();
+                        let meta_base = u64::from(frame.meta_iova);
+                        let mut off = 0usize;
+                        while off < total {
+                            let cur_iova = meta_base + off as u64;
+                            let page_rem = 4096 - ((cur_iova as usize) & 0xfff);
+                            let chunk = page_rem.min(total - off);
+                            if let Some(pa) = SmmuSharedState::walk_ttbr0(
+                                ctx.ttbr0,
+                                ctx.tcr,
+                                cur_iova,
+                                &|p| read_guest_u64(&self.mem, p),
+                            ) {
+                                let _ = self.mem.read_exact_at_addr(
+                                    &mut dst[off..off + chunk],
+                                    GuestAddress(pa),
+                                );
+                            }
+                            off += chunk;
+                        }
+                        let meta_nz = dst.iter().take(4096).filter(|&&b| b != 0).count();
+                        let meta_size = (frame.iova - frame.meta_iova) as usize;
+                        let sample_nz = dst
+                            .get(meta_size..)
+                            .map(|s| s.iter().step_by(64).filter(|&&b| b != 0).count())
+                            .unwrap_or(0);
+                        match drm.present(panel, ufb) {
+                            Ok(()) => {
+                                presented_ubwc = true;
+                                if self.trace_budget > 0 {
+                                    base::info!(
+                                        "[silicavm-mdss] host DRM UBWC-HW present OK (commit #{}, frame_nz={}, meta_nz={}/4096)",
+                                        frame.seq,
+                                        sample_nz,
+                                        meta_nz,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                base::warn!(
+                                    "[silicavm-mdss] host DRM UBWC-HW present failed ({e}); disabling UBWC path"
+                                );
+                                self.host_ubwc_fb = None;
+                            }
+                        }
+                    }
+                }
+
+                if !presented_ubwc {
+                    let src_stride = (frame.stride as usize).max((frame.width as usize) * 4);
+                    let dst_stride = fb.pitch as usize;
+                    let copy_w = ((frame.width as usize) * 4).min(src_stride).min(dst_stride);
+                    let copy_h = (frame.height as usize).min(fb.height as usize);
+                    if copy_w > 0 && copy_h > 0 {
+                        let pixels = fb.pixels_mut();
+                        for row in 0..copy_h {
+                            let row_iova = iova_base + (row * src_stride) as u64;
+                            let dst_off = row * dst_stride;
+                            let mut col = 0usize;
+                            while col < copy_w {
+                                let cur_iova = row_iova + col as u64;
+                                let page_rem = 4096 - ((cur_iova as usize) & 0xfff);
+                                let chunk = page_rem.min(copy_w - col);
+                                if let Some(pa) = SmmuSharedState::walk_ttbr0(
+                                    ctx.ttbr0,
+                                    ctx.tcr,
+                                    cur_iova,
+                                    &|p| read_guest_u64(&self.mem, p),
+                                ) {
+                                    let _ = self.mem.read_exact_at_addr(
+                                        &mut pixels[dst_off + col..dst_off + col + chunk],
+                                        GuestAddress(pa),
+                                    );
+                                }
+                                col += chunk;
+                            }
+                        }
+                        let sample_nz = pixels.iter().step_by(64).filter(|&&b| b != 0).count();
+                        match drm.present(panel, fb) {
+                            Ok(()) => {
+                                if self.trace_budget > 0 {
+                                    base::info!(
+                                        "[silicavm-mdss] host DRM LINEAR present OK (commit #{}, frame_nz={})",
+                                        frame.seq,
+                                        sample_nz,
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                if self.trace_budget > 0 {
+                                    base::warn!("[silicavm-mdss] host DRM present failed: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ref evt) = self.irq_evt {
+            let _ = evt.trigger();
+        }
+    }
+}
+
+impl BusDevice for MdssDisplayAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.inner.debug_label().to_owned()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let val = self.inner.read(info.offset, width_from_len(data.len()));
+        write_le_value(val, data);
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let val = read_le_value(data);
+        self.inner
+            .write(info.offset, width_from_len(data.len()), val);
+        if self.inner.take_irq_pending() {
+            if let Some(ref evt) = self.irq_evt {
+                let _ = evt.trigger();
+            }
+        }
+        self.scanout_committed_frame();
+    }
+}
+
+impl Suspendable for MdssDisplayAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Live Adreno 830 + Gen8 GMU HFI adapter: walks `kgsl-smmu` ARM64 LPAE page tables
+/// on `HOST2GMU_INTR_SET`, drains `CMDQ`, writes `HFI_F2H_MSG_ACK` into `MSGQ`, and
+/// signals `gmu_hfi_evt` / `kgsl_evt` GICv3 SPIs.
+struct AdrenoGpuAdapter {
+    inner: Adreno830MmioProxy,
+    mem: GuestMemory,
+    smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
+    kgsl_evt: Option<IrqLevelEvent>,
+    gmu_hfi_evt: Option<IrqLevelEvent>,
+    host_mirror: Option<HostKgslContextMirror>,
+    pre_exec_snap: Vec<u8>,
+    trace_budget: u32,
+    gpu_exec_log_budget: u32,
+    gpu_err_log_budget: u32,
+}
+
+impl AdrenoGpuAdapter {
+    fn new(
+        inner: Adreno830MmioProxy,
+        mem: GuestMemory,
+        smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
+        kgsl_evt: Option<IrqLevelEvent>,
+        gmu_hfi_evt: Option<IrqLevelEvent>,
+    ) -> Self {
+        Self {
+            inner,
+            mem,
+            smmu,
+            kgsl_evt,
+            gmu_hfi_evt,
+            host_mirror: None,
+            pre_exec_snap: Vec::new(),
+            trace_budget: 16,
+            gpu_exec_log_budget: 8,
+            gpu_err_log_budget: 16,
+        }
+    }
+
+    /// Execute a guest `H2F_MSG_ISSUE_CMD` IB list natively on the physical host Adreno 830
+    /// by syncing mapped guest GPU pages into the shared 1:1 VA mirror (`HostKgslContextMirror`),
+    /// snapshotting writable pages before GPU execution, submitting the unmodified PM4 IBs on
+    /// an isolated host draw context, and writing back ONLY pages actually modified by the GPU
+    /// (preventing VMM writeback from clobbering concurrent guest CPU command buffer writes).
+    fn execute_guest_ibs_on_host(
+        host_mirror: &mut Option<HostKgslContextMirror>,
+        pre_exec_snap: &mut Vec<u8>,
+        mem: &GuestMemory,
+        ctxt_id: u32,
+        ctx_flags: u32,
+        pt_ttbr0: u64,
+        ibs: &[(u64, u32)],
+    ) -> Result<(u32, usize, usize, usize, u64, u64, [u32; 4]), String> {
+        if pt_ttbr0 == 0 || ibs.is_empty() {
+            return Err("empty ttbr0 or ibs".to_string());
+        }
+        let ib0 = ibs[0].0;
+        // Detect 3-level (T0SZ=25, 39-bit) vs 4-level (T0SZ=16, 48-bit) guest GPU pagetable
+        let tsz = if SmmuSharedState::walk_table(pt_ttbr0, 25, ib0, &|p| read_guest_u64(mem, p))
+            .is_some()
+        {
+            25u32
+        } else if SmmuSharedState::walk_table(pt_ttbr0, 16, ib0, &|p| read_guest_u64(mem, p))
+            .is_some()
+        {
+            16u32
+        } else {
+            return Err(format!("ib0={ib0:#x} unmapped in ttbr0={pt_ttbr0:#x}"));
+        };
+
+        let pages = SmmuSharedState::enumerate_table(pt_ttbr0, tsz, &|p| read_guest_u64(mem, p));
+        if pages.is_empty() {
+            return Err(format!("0 pages in ttbr0={pt_ttbr0:#x} (tsz={tsz})"));
+        }
+
+        if host_mirror.is_none() {
+            let m = HostKgslContextMirror::new()
+                .map_err(|e| format!("HostKgslContextMirror::new failed: {e}"))?;
+            base::info!(
+                "[silicavm-gpu] created shared 1:1 Adreno830 host mirror (arena={:#x}..{:#x}, flags={:#x}, coherent={}, first ttbr0={:#x} tsz={} pages={})",
+                m.non_svm_base(),
+                m.non_svm_end(),
+                m.arena_flags(),
+                m.arena_coherent(),
+                pt_ttbr0,
+                tsz,
+                pages.len(),
+            );
+            *host_mirror = Some(m);
+        }
+        let mirror = host_mirror.as_mut().unwrap();
+
+        let min_va = pages.first().map(|p| p.0).unwrap_or(0);
+        let max_va = pages.last().map(|p| p.0 + p.2).unwrap_or(0);
+
+        // Ensure any mapped SVM pages (< non_svm_base) have 1:1 host mappings
+        let non_svm_base = mirror.non_svm_base();
+        let mut svm_run_start: Option<u64> = None;
+        let mut svm_run_end: u64 = 0;
+        for &(va, _pa, sz, _wr) in &pages {
+            if va < non_svm_base {
+                match svm_run_start {
+                    Some(_) if va == svm_run_end => {
+                        svm_run_end = va + sz;
+                    }
+                    Some(st) => {
+                        mirror.ensure_svm_range(st, (svm_run_end - st) as usize);
+                        svm_run_start = Some(va);
+                        svm_run_end = va + sz;
+                    }
+                    None => {
+                        svm_run_start = Some(va);
+                        svm_run_end = va + sz;
+                    }
+                }
+            }
+        }
+        if let Some(st) = svm_run_start {
+            mirror.ensure_svm_range(st, (svm_run_end - st) as usize);
+        }
+
+        // Sync guest RAM -> host GPU mirror and snapshot writable pages for exact diff-only writeback
+        let mut synced_in = 0usize;
+        let mut missed = 0usize;
+        let mut wr_entries: Vec<(u64, u64, usize, usize)> = Vec::new();
+        pre_exec_snap.clear();
+        for &(va, pa, sz, wr) in &pages {
+            let len = sz as usize;
+            if let Some(dst) = mirror.slice_mut(va, len) {
+                if mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok() {
+                    synced_in += 1;
+                    if wr {
+                        let snap_off = pre_exec_snap.len();
+                        pre_exec_snap.extend_from_slice(dst);
+                        wr_entries.push((va, pa, len, snap_off));
+                    }
+                }
+            } else {
+                missed += 1;
+            }
+        }
+
+        let mut ib_head = [0u32; 4];
+        if let Some(s) = mirror.slice(ib0, 16) {
+            for j in 0..4 {
+                ib_head[j] = u32::from_le_bytes(s[j * 4..(j + 1) * 4].try_into().unwrap());
+            }
+        }
+
+        let host_ibs: Vec<(u64, u64)> = ibs.iter().map(|&(a, sz)| (a, u64::from(sz))).collect();
+        let host_ts = mirror
+            .execute_ibs_for_ctx((pt_ttbr0, ctxt_id), ctx_flags, &host_ibs, min_va, max_va, 2500)
+            .map_err(|e| {
+                format!(
+                    "host GPU execute_ibs failed (ttbr0={pt_ttbr0:#x} ctxt={ctxt_id} flags={ctx_flags:#x} ib0={ib0:#x} miss={missed}): {e}"
+                )
+            })?;
+
+        // Diff-only writeback: copy ONLY pages actually modified by the physical Adreno 830
+        // back into guest RAM so concurrent guest CPU command buffer writes are never clobbered.
+        let mut synced_out = 0usize;
+        for &(va, pa, len, snap_off) in &wr_entries {
+            if let Some(src) = mirror.slice(va, len) {
+                if src != &pre_exec_snap[snap_off..snap_off + len]
+                    && mem.write_all_at_addr(src, GuestAddress(pa)).is_ok()
+                {
+                    synced_out += 1;
+                }
+            }
+        }
+
+        Ok((host_ts, synced_in, synced_out, missed, min_va, max_va, ib_head))
+    }
+
+    fn handle_hfi_doorbell(&mut self) -> bool {
+        if !self.inner.take_hfi_doorbell() {
+            return false;
+        }
+        let qtbl = u64::from(self.inner.hfi_qtbl_gmuaddr());
+        let Ok(st) = self.smmu.lock() else {
+            return false;
+        };
+        let Some((cb_idx, _)) =
+            st.translate_iova(None, qtbl, |pa| read_guest_u64(&self.mem, pa))
+        else {
+            if self.trace_budget > 0 {
+                self.trace_budget -= 1;
+                base::warn!(
+                    "[silicavm-gmu] HFI doorbell with unmapped qtbl gmuaddr={:#x}",
+                    qtbl
+                );
+            }
+            return false;
+        };
+        let ctx = st.contexts[cb_idx].clone();
+        drop(st);
+
+        let mem_r = self.mem.clone();
+        let mem_w = self.mem.clone();
+        let ctx_r = ctx.clone();
+        let ctx_w = ctx.clone();
+        let traces = self.inner.process_hfi_cmdq(
+            move |iova| {
+                let pa = SmmuSharedState::walk_ttbr0(ctx_r.ttbr0, ctx_r.tcr, iova, &|p| {
+                    read_guest_u64(&mem_r, p)
+                })?;
+                let mut b = [0u8; 4];
+                mem_r.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
+                Some(u32::from_le_bytes(b))
+            },
+            move |iova, val| {
+                let Some(pa) = SmmuSharedState::walk_ttbr0(ctx_w.ttbr0, ctx_w.tcr, iova, &|p| {
+                    read_guest_u64(&mem_w, p)
+                }) else {
+                    return false;
+                };
+                mem_w
+                    .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                    .is_ok()
+            },
+        );
+        let mem_qr = self.mem.clone();
+        let mem_qw = self.mem.clone();
+        let mem_gw = self.mem.clone();
+        let ctx_qr = ctx.clone();
+        let ctx_qw = ctx;
+        let smmu_gw = self.smmu.clone();
+        let has_host_kgsl = self.inner.has_host_kgsl();
+        let host_mirror = &mut self.host_mirror;
+        let pre_exec_snap = &mut self.pre_exec_snap;
+        let mem_exec = &self.mem;
+        let exec_log_budget = &mut self.gpu_exec_log_budget;
+        let err_log_budget = &mut self.gpu_err_log_budget;
+        let retires = self.inner.process_context_queues(
+            move |iova| {
+                let pa = SmmuSharedState::walk_ttbr0(ctx_qr.ttbr0, ctx_qr.tcr, iova, &|p| {
+                    read_guest_u64(&mem_qr, p)
+                })?;
+                let mut b = [0u8; 4];
+                mem_qr.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
+                Some(u32::from_le_bytes(b))
+            },
+            move |iova, val| {
+                let Some(pa) = SmmuSharedState::walk_ttbr0(ctx_qw.ttbr0, ctx_qw.tcr, iova, &|p| {
+                    read_guest_u64(&mem_qw, p)
+                }) else {
+                    return false;
+                };
+                mem_qw
+                    .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                    .is_ok()
+            },
+            move |gpuaddr, val| {
+                let Ok(st) = smmu_gw.lock() else {
+                    return false;
+                };
+                let Some((_, pa)) = st.translate_iova(None, gpuaddr, |p| read_guest_u64(&mem_gw, p))
+                else {
+                    return false;
+                };
+                mem_gw
+                    .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                    .is_ok()
+            },
+            |ctxt_id, ctx_flags, pt_ttbr0, guest_ts, ibs| {
+                if !has_host_kgsl {
+                    return;
+                }
+                let ib0 = ibs.first().copied().unwrap_or((0, 0));
+                match Self::execute_guest_ibs_on_host(
+                    host_mirror,
+                    pre_exec_snap,
+                    mem_exec,
+                    ctxt_id,
+                    ctx_flags,
+                    pt_ttbr0,
+                    ibs,
+                )
+                {
+                    Ok((host_ts, sin, sout, missed, min_va, max_va, head)) => {
+                        if *exec_log_budget > 0 {
+                            *exec_log_budget -= 1;
+                            base::info!(
+                                "[silicavm-gpu] EXEC OK ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} va={:#x}..{:#x} head=[{:#x},{:#x},{:#x},{:#x}]",
+                                pt_ttbr0,
+                                ctxt_id,
+                                ctx_flags,
+                                guest_ts,
+                                host_ts,
+                                ibs.len(),
+                                ib0.0,
+                                ib0.1,
+                                sin,
+                                sout,
+                                missed,
+                                min_va,
+                                max_va,
+                                head[0],
+                                head[1],
+                                head[2],
+                                head[3],
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if *err_log_budget > 0 {
+                            *err_log_budget -= 1;
+                            base::warn!(
+                                "[silicavm-gpu] EXEC ERR ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
+                                pt_ttbr0,
+                                ctxt_id,
+                                ctx_flags,
+                                guest_ts,
+                                ib0.0,
+                                ib0.1,
+                                e
+                            );
+                        }
+                    }
+                }
+            },
+        );
+        if !traces.is_empty() || !retires.is_empty() {
+            for t in &traces {
+                if self.trace_budget > 0 {
+                    self.trace_budget -= 1;
+                    base::info!(
+                        "[silicavm-gmu] HFI CMD id={} dw={} type={} seq={} hdr={:#010x} d1={:#x} d2={:#x} -> ACK (irq={})",
+                        t.msg_id,
+                        t.size_dwords,
+                        t.msg_type,
+                        t.seqnum,
+                        t.raw_hdr,
+                        t.d1,
+                        t.d2,
+                        self.inner.hfi_irq_pending()
+                    );
+                }
+            }
+            if self.inner.hfi_irq_pending() {
+                if let Some(ref evt) = self.gmu_hfi_evt {
+                    let _ = evt.trigger();
+                }
+            }
+            return true;
+        }
+        false
+    }
+}
+
+impl BusDevice for AdrenoGpuAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.inner.debug_label().to_owned()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let val = self.inner.read(info.offset, width_from_len(data.len()));
+        write_le_value(val, data);
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let val = read_le_value(data);
+        let prev_hfi_irq = self.inner.hfi_irq_pending();
+        self.inner
+            .write(info.offset, width_from_len(data.len()), val);
+        let had_doorbell = self.handle_hfi_doorbell();
+        if !had_doorbell
+            && self.inner.hfi_irq_pending()
+            && (!prev_hfi_irq || info.offset == 0x1f991 * 4)
+        {
+            if let Some(ref evt) = self.gmu_hfi_evt {
+                let _ = evt.trigger();
+            }
+        }
+        if self.inner.irq_pending() {
+            if let Some(ref evt) = self.kgsl_evt {
+                let _ = evt.trigger();
+            }
+        }
+    }
+}
+
+impl Suspendable for AdrenoGpuAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn wake(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
@@ -703,6 +1416,34 @@ fn allocate_edge_spi(
     irq_chip
         .register_edge_irq_event(spi, &evt, source)
         .map_err(|e| format!("silicavm: failed to register edge SPI {spi} for {label}: {e}"))?;
+    Ok((spi, evt))
+}
+
+const MIN_SILICAVM_LEVEL_SPI: u32 = 80;
+
+fn allocate_level_spi(
+    irq_chip: &mut dyn IrqChip,
+    system_allocator: &mut SystemAllocator,
+    label: &str,
+) -> Result<(u32, IrqLevelEvent), String> {
+    let mut spi = system_allocator
+        .allocate_irq()
+        .ok_or_else(|| format!("silicavm: failed to allocate GICv3 SPI for {label}"))?;
+    while spi < MIN_SILICAVM_LEVEL_SPI {
+        spi = system_allocator
+            .allocate_irq()
+            .ok_or_else(|| format!("silicavm: failed to allocate high GICv3 SPI for {label}"))?;
+    }
+    let evt = IrqLevelEvent::new()
+        .map_err(|e| format!("silicavm: failed to create IrqLevelEvent for {label}: {e}"))?;
+    let source = IrqEventSource {
+        device_id: CrosvmDeviceId::MbiFrame.into(),
+        queue_id: 0,
+        device_name: label.to_string(),
+    };
+    irq_chip
+        .register_level_irq_event(spi, &evt, source)
+        .map_err(|e| format!("silicavm: failed to register level SPI {spi} for {label}: {e}"))?;
     Ok((spi, evt))
 }
 
@@ -914,6 +1655,7 @@ pub fn register_platform_devices(
             ALLOCATED_SMMU_CTX_SPI.store(smmu_ctx_spi, Ordering::SeqCst);
             let kgsl_smmu =
                 Sm8750SmmuV500::new("kgsl-smmu", SM8750_KGSL_SMMU_BASE, SM8750_KGSL_SMMU_SIZE);
+            let kgsl_smmu_state = kgsl_smmu.shared_state();
             let smmu_range = kgsl_smmu.mmio_range();
             mmio_bus
                 .insert(
@@ -932,6 +1674,7 @@ pub fn register_platform_devices(
             ALLOCATED_APPS_SMMU_CTX_SPI.store(apps_smmu_ctx_spi, Ordering::SeqCst);
             let apps_smmu =
                 Sm8750SmmuV500::new("apps-smmu", SM8750_APPS_SMMU_BASE, SM8750_APPS_SMMU_SIZE);
+            let apps_smmu_state = apps_smmu.shared_state();
             let apps_smmu_range = apps_smmu.mmio_range();
             mmio_bus
                 .insert(
@@ -942,14 +1685,16 @@ pub fn register_platform_devices(
                 .map_err(|e| format!("failed to insert sm8750-apps-smmu: {e}"))?;
 
             // Register SM8750 MDSS DPU v12.0 + DSI v2.9 + 3nm PHY/PLL (`qcom,mdss_mdp@ae00000`)
-            let (mdss_spi, _mdss_evt) =
+            let (mdss_spi, mdss_evt) =
                 allocate_edge_spi(irq_chip, system_allocator, "sm8750-mdss-sde")?;
             ALLOCATED_MDSS_SPI.store(mdss_spi, Ordering::SeqCst);
             let mdss = Sm8750MdssSde::new(SM8750_MDSS_BASE, SM8750_MDSS_SIZE);
             let mdss_range = mdss.mmio_range();
+            let mdss_adapter =
+                MdssDisplayAdapter::new(mdss, mem.clone(), apps_smmu_state, Some(mdss_evt));
             mmio_bus
                 .insert(
-                    Arc::new(Mutex::new(MmioDeviceAdapter::new(mdss))),
+                    Arc::new(Mutex::new(mdss_adapter)),
                     mdss_range.base,
                     mdss_range.size,
                 )
@@ -977,14 +1722,18 @@ pub fn register_platform_devices(
                 Err(e) => base::warn!("SilicaVM: Gunyah SMC bridge disabled: {e}"),
             }
 
-            let (kgsl_spi, _kgsl_evt) =
-                allocate_edge_spi(irq_chip, system_allocator, "adreno-830-kgsl")?;
+            // `msm_kgsl.ko`'s `kgsl_request_irq` explicitly requests `IRQF_TRIGGER_HIGH` (4),
+            // so register KGSL/GMU-HFI SPIs as Gunyah level irqfds (`GH_IRQFD_LEVEL`) to match
+            // the guest GICv3 `GICD_ICFGR` trigger type and prevent an EOI IRQ storm.
+            // The unused GMU fault IRQ uses an unregistered high SPI (120) so `gh_dbl.ko` never
+            // maps a conflicting edge doorbell on `spi=42` (`hwirq-74`).
+            let (kgsl_spi, kgsl_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "adreno-830-kgsl")?;
             ALLOCATED_KGSL_SPI.store(kgsl_spi, Ordering::SeqCst);
-            let (gmu_hfi_spi, _gmu_hfi_evt) =
-                allocate_edge_spi(irq_chip, system_allocator, "adreno-830-gmu-hfi")?;
+            let (gmu_hfi_spi, gmu_hfi_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "adreno-830-gmu-hfi")?;
             ALLOCATED_GMU_HFI_SPI.store(gmu_hfi_spi, Ordering::SeqCst);
-            let (gmu_spi, _gmu_evt) =
-                allocate_edge_spi(irq_chip, system_allocator, "adreno-830-gmu")?;
+            let gmu_spi = 120u32;
             ALLOCATED_GMU_SPI.store(gmu_spi, Ordering::SeqCst);
 
             let mut gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
@@ -1008,9 +1757,16 @@ pub fn register_platform_devices(
                 }
             }
             let gpu_range = gpu.mmio_range();
+            let gpu_adapter = AdrenoGpuAdapter::new(
+                gpu,
+                mem.clone(),
+                kgsl_smmu_state,
+                Some(kgsl_evt),
+                Some(gmu_hfi_evt),
+            );
             mmio_bus
                 .insert(
-                    Arc::new(Mutex::new(MmioDeviceAdapter::new(gpu))),
+                    Arc::new(Mutex::new(gpu_adapter)),
                     gpu_range.base,
                     gpu_range.size,
                 )

@@ -26,7 +26,13 @@ pub const KGSL_CONTEXT_NO_FAULT_TOLERANCE: u32 = 0x0000_0200;
 // KGSL memory flags
 pub const KGSL_MEMFLAGS_USE_CPU_MAP: u64 = 0x1000_0000;
 pub const KGSL_MEMFLAGS_IOCOHERENT: u64 = 0x8000_0000;
+pub const KGSL_CACHEMODE_WRITECOMBINE: u64 = 0 << 26;
 pub const KGSL_CACHEMODE_WRITEBACK: u64 = 3 << 26;
+
+// KGSL GPU object cache sync operations
+pub const KGSL_CACHE_OP_INV: u32 = 0x01;
+pub const KGSL_CACHE_OP_CLEAN: u32 = 0x02;
+pub const KGSL_CACHE_OP_FLUSH: u32 = 0x03;
 
 // KGSL command flags
 pub const KGSL_CMDLIST_IB: u32 = 0x0000_0001;
@@ -163,5 +169,24 @@ pub const IOCTL_KGSL_GPUOBJ_FREE: u64 =
     ioc(IOC_WRITE, KGSL_IOC_TYPE, 0x46, core::mem::size_of::<KgslGpuobjFree>());
 pub const IOCTL_KGSL_GPUOBJ_INFO: u64 =
     ioc(IOC_RDWR, KGSL_IOC_TYPE, 0x47, core::mem::size_of::<KgslGpuobjInfo>());
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KgslGpuobjSyncObj {
+    pub offset: u64,
+    pub length: u64,
+    pub id: u32,
+    pub op: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KgslGpuobjSync {
+    pub objs: u64,
+    pub obj_len: u32,
+    pub count: u32,
+}
+
 pub const IOCTL_KGSL_GPU_COMMAND: u64 =
     ioc(IOC_RDWR, KGSL_IOC_TYPE, 0x4a, core::mem::size_of::<KgslGpuCommand>());
+pub const IOCTL_KGSL_GPUOBJ_SYNC: u64 =
+    ioc(IOC_WRITE, KGSL_IOC_TYPE, 0x4b, core::mem::size_of::<KgslGpuobjSync>());

@@ -9,6 +9,7 @@
 
 use crate::pm4::{pm4_type7_header, Pm4StreamRewriter, ShadowGpuVaTable, CP_MEM_WRITE, CP_NOP};
 use crate::uapi::*;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -24,10 +25,14 @@ pub struct HostGpuProperties {
     pub gpu_model: String,
 }
 
+use std::sync::atomic::{fence, Ordering};
+
 /// CPU+GPU mapped allocation backed by a physical host `/dev/kgsl-3d0` GPU object.
 pub struct HostGpuObject {
     pub id: u32,
     pub gpuaddr: u64,
+    pub flags: u64,
+    pub coherent: bool,
     pub size: usize,
     pub mmap_size: usize,
     cpu_ptr: *mut u8,
@@ -166,25 +171,60 @@ impl HostKgslDevice {
         if let Some(id) = self.default_ctx_id {
             return Ok(id);
         }
+        let id = self.create_draw_context()?;
+        self.default_ctx_id = Some(id);
+        Ok(id)
+    }
+
+    /// Create an independent native Adreno draw context on this `/dev/kgsl-3d0` handle.
+    pub fn create_draw_context(&self) -> io::Result<u32> {
+        self.create_draw_context_with_flags(KGSL_CONTEXT_TYPE_GL)
+    }
+
+    /// Create a native Adreno draw context matching the guest's flags (stripping only
+    /// `USER_GENERATED_TS`, `NO_FAULT_TOLERANCE`, and `SECURE`, falling back to minimal
+    /// GL/VK flags if the host kernel rejects any extended bit).
+    pub fn create_draw_context_with_flags(&self, guest_flags: u32) -> io::Result<u32> {
+        let filtered = (guest_flags & !(0x0000_0080 | 0x0000_0200 | 0x0002_0000))
+            | KGSL_CONTEXT_NO_GMEM_ALLOC
+            | KGSL_CONTEXT_SUBMIT_IB_LIST;
         let mut req = KgslDrawctxtCreate {
+            flags: filtered,
+            drawctxt_id: 0,
+        };
+        if do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_DRAWCTXT_CREATE, &mut req).is_ok() {
+            return Ok(req.drawctxt_id);
+        }
+        let ctx_type = guest_flags & (0xf << 20);
+        let eff_type = if ctx_type != 0 {
+            ctx_type
+        } else {
+            KGSL_CONTEXT_TYPE_GL
+        };
+        let mut fallback = KgslDrawctxtCreate {
             flags: KGSL_CONTEXT_NO_GMEM_ALLOC
                 | KGSL_CONTEXT_SUBMIT_IB_LIST
                 | KGSL_CONTEXT_PREAMBLE
-                | KGSL_CONTEXT_NO_FAULT_TOLERANCE
-                | KGSL_CONTEXT_TYPE_GL,
+                | eff_type,
             drawctxt_id: 0,
         };
-        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_DRAWCTXT_CREATE, &mut req)?;
-        self.default_ctx_id = Some(req.drawctxt_id);
-        Ok(req.drawctxt_id)
+        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_DRAWCTXT_CREATE, &mut fallback)?;
+        Ok(fallback.drawctxt_id)
+    }
+
+    /// Destroy a previously created draw context.
+    pub fn destroy_draw_context(&self, ctx_id: u32) {
+        let mut req = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
+        let _ = do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_DRAWCTXT_DESTROY, &mut req);
     }
 
     /// Allocate a page-aligned GPU object on the host Adreno SMMU and `mmap` it into CPU space.
+    /// Requests `KGSL_MEMFLAGS_IOCOHERENT` for hardware CPU/GPU cache coherency on SM8750.
     pub fn alloc_gpuobj(&self, size: usize) -> io::Result<HostGpuObject> {
         let aligned = size.max(4096).div_ceil(4096) * 4096;
         let mut alloc = KgslGpuobjAlloc {
             size: aligned as u64,
-            flags: KGSL_CACHEMODE_WRITEBACK,
+            flags: KGSL_CACHEMODE_WRITEBACK | KGSL_MEMFLAGS_IOCOHERENT,
             va_len: 0,
             mmapsize: 0,
             id: 0,
@@ -221,10 +261,88 @@ impl HostKgslDevice {
         Ok(HostGpuObject {
             id: alloc.id,
             gpuaddr: info.gpuaddr,
+            flags: info.flags,
+            coherent: (info.flags & KGSL_MEMFLAGS_IOCOHERENT) != 0,
             size: aligned,
             mmap_size,
             cpu_ptr: cpu_ptr as *mut u8,
         })
+    }
+
+    /// Allocate a host GPU object pinned at an exact SVM address (`< 0x40_0000_0000`)
+    /// via `KGSL_MEMFLAGS_USE_CPU_MAP` + `mmap(hint = target_va)`.
+    pub fn alloc_gpuobj_at(&self, target_va: u64, size: usize) -> io::Result<HostGpuObject> {
+        let aligned = size.max(4096).div_ceil(4096) * 4096;
+        let mut alloc = KgslGpuobjAlloc {
+            size: aligned as u64,
+            flags: KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_CACHEMODE_WRITEBACK | KGSL_MEMFLAGS_IOCOHERENT,
+            va_len: 0,
+            mmapsize: 0,
+            id: 0,
+            metadata_len: 0,
+            metadata: 0,
+        };
+        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_ALLOC, &mut alloc)?;
+
+        let mmap_size = (alloc.mmapsize as usize).max(aligned);
+        let mmap_off = (alloc.id as libc::off_t) << 12;
+        let cpu_ptr = unsafe {
+            libc::mmap(
+                target_va as *mut libc::c_void,
+                mmap_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                self.file.as_raw_fd(),
+                mmap_off,
+            )
+        };
+        if cpu_ptr == libc::MAP_FAILED {
+            let err = io::Error::last_os_error();
+            let _ = self.free_gpuobj_id(alloc.id);
+            return Err(err);
+        }
+
+        let mut info = KgslGpuobjInfo {
+            id: alloc.id,
+            ..Default::default()
+        };
+        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_INFO, &mut info)?;
+        if info.gpuaddr != target_va {
+            unsafe {
+                libc::munmap(cpu_ptr, mmap_size);
+            }
+            let _ = self.free_gpuobj_id(alloc.id);
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("SVM pin mismatch: wanted {target_va:#x}, got {:#x}", info.gpuaddr),
+            ));
+        }
+
+        Ok(HostGpuObject {
+            id: alloc.id,
+            gpuaddr: info.gpuaddr,
+            flags: info.flags,
+            coherent: (info.flags & KGSL_MEMFLAGS_IOCOHERENT) != 0,
+            size: aligned,
+            mmap_size,
+            cpu_ptr: cpu_ptr as *mut u8,
+        })
+    }
+
+    /// Explicitly flush/invalidate CPU caches for a non-I/O-coherent KGSL GPU object.
+    pub fn sync_gpuobj(&self, id: u32, offset: u64, length: u64, op: u32) -> io::Result<()> {
+        let obj = KgslGpuobjSyncObj {
+            offset,
+            length,
+            id,
+            op,
+        };
+        let mut req = KgslGpuobjSync {
+            objs: (&obj as *const KgslGpuobjSyncObj) as u64,
+            obj_len: core::mem::size_of::<KgslGpuobjSyncObj>() as u32,
+            count: 1,
+        };
+        do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_SYNC, &mut req)
     }
 
     pub fn free_gpuobj(&self, obj: HostGpuObject) -> io::Result<()> {
@@ -245,19 +363,35 @@ impl HostKgslDevice {
 
     /// Submit a single PM4 Indirect Buffer to the physical Adreno 830 GPU and return its timestamp.
     pub fn submit_ib(&mut self, gpuaddr: u64, size_bytes: u64) -> io::Result<u32> {
+        self.submit_ib_list(&[(gpuaddr, size_bytes)])
+    }
+
+    /// Submit a list of PM4 Indirect Buffers `(gpuaddr, size_bytes)` to the physical Adreno 830 GPU.
+    pub fn submit_ib_list(&mut self, ibs: &[(u64, u64)]) -> io::Result<u32> {
         let ctx_id = self.ensure_draw_context()?;
-        let mut ib = KgslCommandObject {
-            offset: 0,
-            gpuaddr,
-            size: size_bytes,
-            flags: KGSL_CMDLIST_IB,
-            id: 0,
-        };
+        self.submit_ib_list_ctx(ctx_id, ibs)
+    }
+
+    /// Submit a list of PM4 Indirect Buffers `(gpuaddr, size_bytes)` to a specific host draw context.
+    pub fn submit_ib_list_ctx(&self, ctx_id: u32, ibs: &[(u64, u64)]) -> io::Result<u32> {
+        if ibs.is_empty() {
+            return Ok(0);
+        }
+        let mut cmds: Vec<KgslCommandObject> = ibs
+            .iter()
+            .map(|&(gpuaddr, size)| KgslCommandObject {
+                offset: 0,
+                gpuaddr,
+                size,
+                flags: KGSL_CMDLIST_IB,
+                id: 0,
+            })
+            .collect();
         let mut cmd = KgslGpuCommand {
             flags: KGSL_CMDBATCH_SUBMIT_IB_LIST,
-            cmdlist: (&mut ib as *mut KgslCommandObject) as u64,
+            cmdlist: cmds.as_mut_ptr() as u64,
             cmdsize: core::mem::size_of::<KgslCommandObject>() as u32,
-            numcmds: 1,
+            numcmds: cmds.len() as u32,
             objlist: 0,
             objsize: 0,
             numobjs: 0,
@@ -271,11 +405,16 @@ impl HostKgslDevice {
         Ok(cmd.timestamp)
     }
 
-    /// Wait for the physical Adreno 830 GPU to retire `timestamp`.
+    /// Wait for the physical Adreno 830 GPU to retire `timestamp` on the default context.
     pub fn wait_timestamp(&self, timestamp: u32, timeout_ms: u32) -> io::Result<()> {
         let Some(ctx_id) = self.default_ctx_id else {
             return Ok(());
         };
+        self.wait_timestamp_ctx(ctx_id, timestamp, timeout_ms)
+    }
+
+    /// Wait for the physical Adreno 830 GPU to retire `timestamp` on a specific draw context.
+    pub fn wait_timestamp_ctx(&self, ctx_id: u32, timestamp: u32, timeout_ms: u32) -> io::Result<()> {
         let mut req = KgslDeviceWaittimestampCtxtid {
             context_id: ctx_id,
             timestamp,
@@ -349,5 +488,239 @@ impl Drop for HostKgslDevice {
             let mut req = KgslDrawctxtDestroy { drawctxt_id: ctx_id };
             let _ = do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_DRAWCTXT_DESTROY, &mut req);
         }
+    }
+}
+
+/// Shared 1:1 GPU virtual address mirror backed by the host process's physical
+/// `/dev/kgsl-3d0` `kgsl_process_private` address space and per-guest-context
+/// Adreno 830 draw contexts.
+///
+/// Exploits Qualcomm SM8750's identical VA layout on host and guest:
+///   - Non-SVM arena (`0x40_0000_0000 .. 0x40_1000_0000`, 256 MiB): mapped 1:1 by
+///     a single contiguous `IOCTL_KGSL_GPUOBJ_ALLOC`. Because Linux `msm_kgsl` shares
+///     one GPU VA space per host process, all guest contexts share this single arena
+///     synchronously while keeping isolated hardware `drawctxt_id` handles.
+///   - SVM allocations (`< 0x40_0000_0000`): mapped 1:1 on demand via gap-aware
+///     `KGSL_MEMFLAGS_USE_CPU_MAP` + `mmap(hint = guest_va)`.
+///
+/// Because every shader binary, bindless texture descriptor, UBWC render target, and
+/// PM4 IB sits at the exact same GPU VA on the host Adreno 830, guest command streams
+/// execute natively on the physical GPU with zero pointer rewriting.
+pub struct HostKgslContextMirror {
+    dev: HostKgslDevice,
+    non_svm_arena: HostGpuObject,
+    svm_regions: BTreeMap<u64, HostGpuObject>,
+    guest_ctxs: HashMap<(u64, u32), u32>,
+}
+
+impl HostKgslContextMirror {
+    pub const NON_SVM_ARENA_BYTES: usize = 256 * 1024 * 1024;
+
+    pub fn new() -> io::Result<Self> {
+        let mut dev = HostKgslDevice::open()?;
+        let non_svm_arena = dev.alloc_gpuobj(Self::NON_SVM_ARENA_BYTES)?;
+        let _ = dev.ensure_draw_context()?;
+        Ok(Self {
+            dev,
+            non_svm_arena,
+            svm_regions: BTreeMap::new(),
+            guest_ctxs: HashMap::new(),
+        })
+    }
+
+    pub fn non_svm_base(&self) -> u64 {
+        self.non_svm_arena.gpuaddr
+    }
+
+    pub fn non_svm_end(&self) -> u64 {
+        self.non_svm_arena.gpuaddr + self.non_svm_arena.size as u64
+    }
+
+    pub fn arena_flags(&self) -> u64 {
+        self.non_svm_arena.flags
+    }
+
+    pub fn arena_coherent(&self) -> bool {
+        self.non_svm_arena.coherent
+    }
+
+    fn sync_range_to_gpu(&self, min_va: u64, max_va: u64) {
+        fence(Ordering::SeqCst);
+        if !self.non_svm_arena.coherent {
+            let base = self.non_svm_arena.gpuaddr;
+            let end = base + self.non_svm_arena.size as u64;
+            let lo = min_va.max(base);
+            let hi = max_va.min(end);
+            if hi > lo {
+                let _ = self
+                    .dev
+                    .sync_gpuobj(self.non_svm_arena.id, lo - base, hi - lo, KGSL_CACHE_OP_FLUSH);
+            }
+        }
+        for obj in self.svm_regions.values() {
+            if !obj.coherent {
+                let _ = self
+                    .dev
+                    .sync_gpuobj(obj.id, 0, obj.size as u64, KGSL_CACHE_OP_FLUSH);
+            }
+        }
+    }
+
+    fn sync_range_from_gpu(&self, min_va: u64, max_va: u64) {
+        if !self.non_svm_arena.coherent {
+            let base = self.non_svm_arena.gpuaddr;
+            let end = base + self.non_svm_arena.size as u64;
+            let lo = min_va.max(base);
+            let hi = max_va.min(end);
+            if hi > lo {
+                let _ = self
+                    .dev
+                    .sync_gpuobj(self.non_svm_arena.id, lo - base, hi - lo, KGSL_CACHE_OP_INV);
+            }
+        }
+        for obj in self.svm_regions.values() {
+            if !obj.coherent {
+                let _ = self
+                    .dev
+                    .sync_gpuobj(obj.id, 0, obj.size as u64, KGSL_CACHE_OP_INV);
+            }
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    /// Ensure an SVM region `[va, va + len)` (`< non_svm_base`) is pinned at 1:1 GPU VA,
+    /// allocating only unmapped sub-ranges to avoid overlapping existing SVM pins.
+    pub fn ensure_svm_range(&mut self, va: u64, len: usize) -> bool {
+        let mut cur = va & !0xfff;
+        let end = (va + len as u64 + 0xfff) & !0xfff;
+        let mut all_ok = true;
+
+        while cur < end {
+            // Skip past any existing region covering `cur`
+            if let Some((&k, obj)) = self.svm_regions.range(..=cur).next_back() {
+                let reg_end = k + obj.size as u64;
+                if reg_end > cur {
+                    cur = reg_end;
+                    continue;
+                }
+            }
+            // Clamp next allocation end so it doesn't overlap the next existing region
+            let next_existing = self
+                .svm_regions
+                .range(cur..)
+                .next()
+                .map(|(&k, _)| k)
+                .unwrap_or(end);
+            let seg_end = end.min(next_existing);
+            if seg_end <= cur {
+                break;
+            }
+            if let Ok(obj) = self.dev.alloc_gpuobj_at(cur, (seg_end - cur) as usize) {
+                self.svm_regions.insert(cur, obj);
+            } else {
+                all_ok = false;
+            }
+            cur = seg_end;
+        }
+        all_ok
+    }
+
+    /// Return a mutable slice into the host shadow mapping for `[va, va + len)`.
+    pub fn slice_mut(&mut self, va: u64, len: usize) -> Option<&mut [u8]> {
+        let base = self.non_svm_arena.gpuaddr;
+        let size = self.non_svm_arena.size as u64;
+        if va >= base && va + (len as u64) <= base + size {
+            let off = (va - base) as usize;
+            return Some(&mut self.non_svm_arena.as_mut_slice()[off..off + len]);
+        }
+        if let Some((&k, obj)) = self.svm_regions.range_mut(..=va).next_back() {
+            let off = (va - k) as usize;
+            if off + len <= obj.size {
+                return Some(&mut obj.as_mut_slice()[off..off + len]);
+            }
+        }
+        None
+    }
+
+    /// Return a read-only slice into the host shadow mapping for `[va, va + len)`.
+    pub fn slice(&self, va: u64, len: usize) -> Option<&[u8]> {
+        let base = self.non_svm_arena.gpuaddr;
+        let size = self.non_svm_arena.size as u64;
+        if va >= base && va + (len as u64) <= base + size {
+            let off = (va - base) as usize;
+            return Some(&self.non_svm_arena.as_slice()[off..off + len]);
+        }
+        if let Some((&k, obj)) = self.svm_regions.range(..=va).next_back() {
+            let off = (va - k) as usize;
+            if off + len <= obj.size {
+                return Some(&obj.as_slice()[off..off + len]);
+            }
+        }
+        None
+    }
+
+    /// Submit guest IBs directly to the physical Adreno 830 on an isolated host draw
+    /// context keyed by `(pt_ttbr0, guest_ctxt_id)`, flushing/invalidating caches as
+    /// needed, and auto-recreating the draw context if a transient fault poisons it.
+    pub fn execute_ibs_for_ctx(
+        &mut self,
+        key: (u64, u32),
+        guest_ctx_flags: u32,
+        ibs: &[(u64, u64)],
+        min_va: u64,
+        max_va: u64,
+        timeout_ms: u32,
+    ) -> io::Result<u32> {
+        for &(addr, sz) in ibs {
+            if self.slice(addr, sz as usize).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "IB {addr:#x}..{:#x} outside host mirror ({:#x}..{:#x})",
+                        addr + sz,
+                        self.non_svm_base(),
+                        self.non_svm_end()
+                    ),
+                ));
+            }
+        }
+        let host_ctx = match self.guest_ctxs.get(&key).copied() {
+            Some(id) => id,
+            None => {
+                let id = self.dev.create_draw_context_with_flags(guest_ctx_flags)?;
+                self.guest_ctxs.insert(key, id);
+                id
+            }
+        };
+        self.sync_range_to_gpu(min_va, max_va);
+        let res = self.dev.submit_ib_list_ctx(host_ctx, ibs).and_then(|ts| {
+            self.dev.wait_timestamp_ctx(host_ctx, ts, timeout_ms)?;
+            Ok(ts)
+        });
+        self.sync_range_from_gpu(min_va, max_va);
+        if let Err(ref e) = res {
+            if matches!(e.raw_os_error(), Some(35) | Some(110)) {
+                if let Some(dead) = self.guest_ctxs.remove(&key) {
+                    self.dev.destroy_draw_context(dead);
+                }
+            }
+        }
+        res
+    }
+
+    /// Submit guest IBs directly to the physical Adreno 830 on the default context.
+    pub fn execute_ibs(&mut self, ibs: &[(u64, u64)], timeout_ms: u32) -> io::Result<u32> {
+        let ts = self.dev.submit_ib_list(ibs)?;
+        self.dev.wait_timestamp(ts, timeout_ms)?;
+        Ok(ts)
+    }
+}
+
+impl Drop for HostKgslContextMirror {
+    fn drop(&mut self) {
+        for &ctx_id in self.guest_ctxs.values() {
+            self.dev.destroy_draw_context(ctx_id);
+        }
+        self.guest_ctxs.clear();
     }
 }
