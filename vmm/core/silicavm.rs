@@ -42,6 +42,7 @@ use devices::IrqLevelEvent;
 use devices::Suspendable;
 use qcom_sm8750::build_sm8750_smem_image;
 use qcom_sm8750::Sm8750GeniUart;
+use qcom_sm8750::Sm8750IceEngine;
 use qcom_sm8750::Sm8750RpmhStub;
 use qcom_sm8750::Sm8750TcsrMutex;
 use qcom_sm8750::Sm8750ThermalStub;
@@ -362,7 +363,7 @@ impl GeniUartAdapter {
             log_file,
             line_buf: Vec::with_capacity(256),
             irq_evt,
-            smc_log_budget: 64,
+            smc_log_budget: 512,
         }
     }
 
@@ -806,16 +807,15 @@ pub fn register_platform_devices(
                 )
                 .map_err(|e| format!("failed to insert sm8750-ufs-ice: {e}"))?;
 
+            let ice = Sm8750IceEngine::new(SM8750_UFS_AUX_BASE, SM8750_UFS_AUX_SIZE);
+            let ice_range = ice.mmio_range();
             mmio_bus
                 .insert(
-                    Arc::new(Mutex::new(ScratchMmioDevice::new(
-                        "sm8750-ufs-aux",
-                        SM8750_UFS_AUX_SIZE,
-                    ))),
-                    SM8750_UFS_AUX_BASE,
-                    SM8750_UFS_AUX_SIZE,
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(ice))),
+                    ice_range.base,
+                    ice_range.size,
                 )
-                .map_err(|e| format!("failed to insert sm8750-ufs-aux: {e}"))?;
+                .map_err(|e| format!("failed to insert sm8750-ufs-ice-engine: {e}"))?;
 
             let tcsr = Sm8750TcsrMutex::new(SM8750_TCSR_MUTEX_BASE);
             let tcsr_range = tcsr.mmio_range();

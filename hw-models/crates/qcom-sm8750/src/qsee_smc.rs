@@ -57,6 +57,7 @@ const QCOM_SCM_MP_SHMBRIDGE_QUERY: u8 = 0x1f;
 const QCOM_SCM_ES_INVALIDATE_ICE_KEY: u8 = 0x03;
 const QCOM_SCM_ES_CONFIG_SET_ICE_KEY: u8 = 0x04;
 const QCOM_SCM_ES_CLEAR_ICE_KEY: u8 = 0x05;
+const QCOM_SCM_ES_DERIVE_SW_SECRET: u8 = 0x07;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShmBridgeEntry {
@@ -374,8 +375,8 @@ impl Sm8750SmcMailboxBank {
         &mut self,
         rel_offset: u64,
         value: u64,
-        read_mem: R,
-        write_mem: W,
+        mut read_mem: R,
+        mut write_mem: W,
     ) where
         R: FnMut(u64, &mut [u8]) -> Result<(), String>,
         W: FnMut(u64, &[u8]) -> Result<(), String>,
@@ -392,6 +393,8 @@ impl Sm8750SmcMailboxBank {
                 let args = self.slot_args[slot];
                 let fid = args[0] as u32;
                 let owner = (fid >> 24) & 0x3f;
+                let svc = ((fid >> 8) & 0xff) as u8;
+                let cmd = (fid & 0xff) as u8;
                 let res = if owner == ARM_SMCCC_OWNER_TRUSTED_OS {
                     // Dispatch MINK / smcinvoke message directly over GuestMemory (`in_buf = args[2], len = args[3]`)
                     let mink_rc = self
@@ -404,11 +407,40 @@ impl Sm8750SmcMailboxBank {
                         x2: u64::from(mink_rc), // MINK Object_OK (0) or error
                         x3: 0,
                     }
+                } else if owner == ARM_SMCCC_OWNER_SIP
+                    && svc == QCOM_SCM_SVC_ES
+                    && cmd == QCOM_SCM_ES_DERIVE_SW_SECRET
+                {
+                    // `qcom_scm_derive_sw_secret(eph_pa=args[2], eph_len=args[3], secret_pa=args[4], secret_len=args[5])`
+                    let eph_pa = args[2];
+                    let eph_len = (args[3] as usize).min(256);
+                    let secret_pa = args[4];
+                    let secret_len = (args[5] as usize).min(64);
+                    let mut eph = vec![0u8; eph_len];
+                    if eph_len > 0 {
+                        let _ = read_mem(eph_pa, &mut eph);
+                    }
+                    let mut derived = Vec::with_capacity(64);
+                    let mut h0_in = eph.clone();
+                    h0_in.extend_from_slice(b"qcom-ice-sw-secret-0");
+                    derived.extend_from_slice(&crate::keymint_ta::sha256(&h0_in));
+                    let mut h1_in = eph;
+                    h1_in.extend_from_slice(b"qcom-ice-sw-secret-1");
+                    derived.extend_from_slice(&crate::keymint_ta::sha256(&h1_in));
+                    if secret_len > 0 {
+                        let _ = write_mem(secret_pa, &derived[..secret_len]);
+                    }
+                    SmcResult {
+                        x0: 0,
+                        x1: 0,
+                        x2: 0,
+                        x3: 0,
+                    }
                 } else {
                     self.inner.handle_smc(args)
                 };
                 self.slot_res[slot] = res;
-                if self.recent_log.len() < 64 {
+                if self.recent_log.len() < 512 {
                     self.recent_log
                         .push(([args[0], args[1], args[2], args[3]], res));
                 }

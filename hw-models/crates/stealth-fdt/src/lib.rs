@@ -599,8 +599,11 @@ impl FdtBlob {
         if soc.child("ufshc@1d84000").is_none() {
             let mut ufs = FdtNode::new("ufshc@1d84000");
             ufs.set_prop_str("compatible", "qcom,ufshc");
-            ufs.set_prop_u64_cells("reg", &[0x01d8_4000, 0x3000]);
-            ufs.set_prop_str("reg-names", "ufs_mem");
+            ufs.set_prop_u64_cells("reg", &[0x01d8_4000, 0x3000, 0x01d8_8000, 0x18000]);
+            ufs.properties
+                .insert("reg-names".to_string(), b"ufs_mem\0ice\0".to_vec());
+            ufs.properties
+                .insert("qcom,ice-use-hwkm".to_string(), Vec::new());
             // Edge-rising (1) matches Gunyah's native doorbell IRQ type (eliminates gh_dbl.ko type-mismatch race)
             ufs.set_prop_u32_cells("interrupts", &[0, ufs_spi.unwrap_or(0x109), 1]);
             ufs.set_prop_u32_cells("phys", &[PHANDLE_UFS_PHY]);

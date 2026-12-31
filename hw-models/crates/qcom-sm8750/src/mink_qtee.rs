@@ -15,6 +15,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::keymint_ta::Sm8750KeyMintTa;
+
 /// MINK standard return codes (`Object_OK`, etc.).
 pub const OBJECT_OK: u32 = 0;
 pub const OBJECT_ERROR_BADOBJ: u32 = 2;
@@ -23,11 +25,11 @@ pub const OBJECT_ERROR_BADOBJ: u32 = 2;
 pub const OBJECT_OP_RELEASE: u32 = 0xffff;
 pub const OBJECT_OP_RETAIN: u32 = 0xfffe;
 
-/// Known Qualcomm QTEE service UIDs opened via `IOpener_open(uid)`.
+/// Known Qualcomm QTEE service UIDs opened via `IOpener_open(uid)` (verified on SM8750).
 pub const QTEE_UID_CLIENT_ENV: u32 = 0;
 pub const QTEE_UID_APP_LOADER: u32 = 3;
-pub const QTEE_UID_REGISTER_LISTENER_CBO: u32 = 12;
-pub const QTEE_UID_APP_CLIENT: u32 = 148;
+pub const QTEE_UID_REGISTER_LISTENER_CBO: u32 = 87; // 0x57
+pub const QTEE_UID_APP_CLIENT: u32 = 151; // 0x97
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MinkObjectKind {
@@ -65,6 +67,7 @@ pub struct Sm8750MinkQtee {
     next_handle: u32,
     objects: BTreeMap<u32, MinkObjectEntry>,
     registered_listeners: Vec<u32>,
+    keymint: Sm8750KeyMintTa,
     traces: Vec<MinkInvokeTrace>,
     total_invokes: u64,
 }
@@ -85,6 +88,7 @@ impl Default for Sm8750MinkQtee {
             next_handle: 0x10,
             objects,
             registered_listeners: Vec::new(),
+            keymint: Sm8750KeyMintTa::default(),
             traces: Vec::new(),
             total_invokes: 0,
         }
@@ -217,6 +221,25 @@ impl Sm8750MinkQtee {
                         }
                     }
 
+                    // Route `keymaster64` TA commands (`bi=1, bo=1`) to our pure-Rust KeyMint v3 CBOR TA
+                    if let MinkObjectKind::AppObject { ref name } = target_kind {
+                        if name.contains("keymaster") && bi >= 1 && bo >= 1 {
+                            let rsp = self.keymint.handle_command(&in0);
+                            let bo0_idx = bi;
+                            let bo0_off = arg_u32(&buf, bo0_idx, 0) as usize;
+                            let bo0_cap = arg_u32(&buf, bo0_idx, 1) as usize;
+                            let write_len = rsp.len().min(bo0_cap);
+                            if bo0_off < buf.len() && bo0_off.saturating_add(write_len) <= buf.len() {
+                                buf[bo0_off..bo0_off + write_len].copy_from_slice(&rsp[..write_len]);
+                                // Update output buffer actual size in descriptor `[+4]`
+                                let desc_off = 12 + bo0_idx * 8;
+                                buf[desc_off + 4..desc_off + 8]
+                                    .copy_from_slice(&(write_len as u32).to_le_bytes());
+                                dirty = true;
+                            }
+                        }
+                    }
+
                     // Populate every requested output object slot (`oo`) with a valid, tracked handle
                     let oo_start = bi + bo + oi;
                     for i in 0..oo {
@@ -243,7 +266,7 @@ impl Sm8750MinkQtee {
                                 let name = String::from_utf8_lossy(&in0)
                                     .trim_end_matches('\0')
                                     .to_string();
-                                MinkObjectKind::AppObject { name }
+                                MinkObjectKind::AppController { name }
                             }
                             (MinkObjectKind::AppController { name }, _) => {
                                 MinkObjectKind::AppObject { name: name.clone() }
@@ -268,7 +291,7 @@ impl Sm8750MinkQtee {
             write_mem(in_buf_pa, &buf)?;
         }
 
-        if self.traces.len() < 64 {
+        if self.traces.len() < 512 {
             let preview_len = in0.len().min(32);
             self.traces.push(MinkInvokeTrace {
                 cxt,

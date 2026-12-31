@@ -1404,8 +1404,8 @@ impl MmioDevice for Sm8750UfsIceStub {
             REG_UIC_COMMAND_ARG_3 => u64::from(self.uic_arg3),
             // CC=1 capability, CFGC=31 (32 keyslots), CFGPTR=0x02 (0x200)
             REG_CRYPTO_CAPABILITY => (0x02 << 24) | (31 << 8) | 1,
-            // AES-256-XTS (ALG_ID=0, KS=256-bit, SDUSB=4K)
-            REG_CRYPTO_CAP_0 => (0x08 << 16) | (0x02 << 8) | 0x00,
+            // UFSHCI CRYPTOCAP_0: ALG_ID[7:0]=0x00 (AES-XTS), SDUSB[15:8]=0x08 (4096B), KS[23:16]=0x03 (256-bit)
+            REG_CRYPTO_CAP_0 => (0x03 << 16) | (0x08 << 8) | 0x00,
             _ => 0,
         }
     }
@@ -1471,6 +1471,61 @@ impl MmioDevice for Sm8750UfsIceStub {
             REG_UIC_COMMAND => self.handle_uic_command(val32),
             _ => {}
         }
+    }
+}
+
+/// Qualcomm SM8750 Inline Crypto Engine (ICE v4.0.0 + HWKM v2.0.0) MMIO model
+/// at `0x01d8_8000` (size `0x18000`, extended to `0x1f000` to cover `mcq_vs`/`mcq_sqd`).
+///
+/// Serves the exact status/version/BIST registers probed by stock `qcom_ice.ko`
+/// and `ufshcd-crypto-qti.ko` so `blk-crypto` advertises `BLK_CRYPTO_KEY_TYPE_HW_WRAPPED`
+/// (`dm-default-key` + `fscrypt` inline crypto on UFS 4.0).
+pub struct Sm8750IceEngine {
+    base: u64,
+    size: u64,
+    regs: std::collections::BTreeMap<u64, u32>,
+}
+
+impl Sm8750IceEngine {
+    pub fn new(base: u64, size: u64) -> Self {
+        Self {
+            base,
+            size,
+            regs: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl MmioDevice for Sm8750IceEngine {
+    fn debug_label(&self) -> &'static str {
+        "sm8750-ufs-ice-engine"
+    }
+
+    fn mmio_range(&self) -> MmioRange {
+        MmioRange {
+            base: self.base,
+            size: self.size,
+        }
+    }
+
+    fn read(&mut self, offset: u64, _width: AccessWidth) -> u64 {
+        match offset {
+            // QCOM_ICE_REG_VERSION: major=4, minor=0, step=0 -> hwkm_version = 2
+            0x0008 => 0x0400_0000,
+            // QCOM_ICE_REG_FUSE_SETTING: 0 = fuses intact / ICE usable
+            0x0010 => 0x0000_0000,
+            // QCOM_ICE_REG_BIST_STATUS: upper nibble 0 = self-test complete
+            0x0070 => 0x0000_0000,
+            // QCOM_ICE_REG_HWKM_VERSION: v2.0.0
+            0x8000 => 0x0200_0000,
+            // QCOM_ICE_REG_HWKM_BIST_STATUS: expected mask 0x287 for HWKM v2
+            0x9004 => 0x0000_0287,
+            _ => u64::from(self.regs.get(&offset).copied().unwrap_or(0)),
+        }
+    }
+
+    fn write(&mut self, offset: u64, _width: AccessWidth, value: u64) {
+        self.regs.insert(offset, value as u32);
     }
 }
 
