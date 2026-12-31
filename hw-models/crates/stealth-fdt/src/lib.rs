@@ -26,6 +26,7 @@ pub const DEFAULT_FORBIDDEN_MARKERS: &[&str] = &[
     "qemu",
     "crosvm",
     "droidvm",
+    "dummy-virt",
     "goldfish",
     "ranchu",
     "cuttlefish",
@@ -369,6 +370,15 @@ impl FdtBlob {
     /// Inject minimal native Qualcomm SM8750 MMIO device nodes (GENI UART,
     /// RPMh RSC, TSENS thermal, UFSHCI 4.0) if not already present from an OEM DTB.
     pub fn inject_qcom_sm8750_nodes(&mut self) {
+        if self
+            .root
+            .get_prop_str("compatible")
+            .map(|c| c.contains("dummy-virt"))
+            .unwrap_or(true)
+        {
+            self.root.set_prop_str("compatible", "qcom,sm8750");
+        }
+
         let soc = self.root.ensure_child_mut("soc@0");
         if !soc.properties.contains_key("compatible") {
             soc.set_prop_str("compatible", "simple-bus");
@@ -426,7 +436,7 @@ impl FdtBlob {
         }
 
         fn node_matches_forbidden(node: &FdtNode, markers: &[String]) -> bool {
-            if node.name == "gunyah-vm-config" {
+            if node.name == "gunyah-vm-config" || node.name.starts_with("shim_handoff@") {
                 return false;
             }
             if contains_marker(&node.name, markers) {
@@ -450,6 +460,18 @@ impl FdtBlob {
                     .unwrap_or(false)
                 {
                     node.set_prop_str("image-name", "linux-vm");
+                    return 1;
+                }
+                return 0;
+            }
+            if node.name.starts_with("shim_handoff@") {
+                // Preserve reg + no-map for Gunyah RM while scrubbing "droidvm,shim-handoff"
+                if node
+                    .get_prop_str("compatible")
+                    .map(|s| contains_marker(&s, markers))
+                    .unwrap_or(false)
+                {
+                    node.set_prop_str("compatible", "qcom,rm-handoff");
                     return 1;
                 }
                 return 0;

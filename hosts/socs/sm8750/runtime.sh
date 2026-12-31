@@ -450,7 +450,9 @@ cmd_start() {
 
   "${CROSVM_BIN}" run \
     --hypervisor gunyah \
+    --disable-sandbox \
     --protected-vm-pseudo-unprotected \
+    --prepare-lend-mthp-mode chunked \
     --socket "${CROSVM_SOCK}" \
     --mem "${auto_mem_mib}" \
     --cpus "${vcpus}" \

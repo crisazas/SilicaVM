@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Bare-metal ARM64 Linux-image-compatible EL1 hardware smoke test for SilicaVM.
+// Executes in native hardware EL1 over Qualcomm Gunyah (/dev/gunyah) and probes
+// SilicaVM's Rust qcom-sm8750 MMIO models:
+//   1. CurrentEL == EL1 (0x4)
+//   2. UFSHCI 4.0 VER (0x01d84008 == 0x400) + HCE->HCS ready (0x0f)
+//   3. TSENS sensor 0 (0x0c2630a0 == (1<<21)|350)
+//   4. RPMh RSC_DRV_ID (0x17a00000 == 0x00030000)
+//   5. Qualcomm GENI UART TX (0x00a90000) emitting "SILICAVM_EL1_PASS\n"
+//   6. Clean PSCI SYSTEM_OFF (HVC 0x84000008)
+
+.section .text.boot, "ax"
+.global _start
+
+_start:
+    // Standard ARM64 Linux Image 64-byte header
+    b       entry                   // 0x00: code0 (branch over header)
+    .word   0                       // 0x04: code1
+    .quad   0                       // 0x08: text_offset
+    .quad   0x10000                 // 0x10: image_size (64 KiB)
+    .quad   0x0a                    // 0x18: flags (LE, 4K pages, anywhere)
+    .quad   0                       // 0x20: res2
+    .quad   0                       // 0x28: res3
+    .quad   0                       // 0x30: res4
+    .ascii  "ARM\x64"               // 0x38: magic
+    .word   0                       // 0x3c: res5
+
+entry:
+    // 1. Verify CurrentEL == EL1 (CurrentEL[3:2] == 1 -> value 0x4)
+    mrs     x1, CurrentEL
+    and     x1, x1, #0xc
+    cmp     x1, #0x4
+    b.ne    fail_el
+
+    // 2. Probe UFSHCI 4.0 at 0x01d84000
+    movz    x2, #0x4000
+    movk    x2, #0x01d8, lsl #16
+    ldr     w3, [x2, #0x08]         // REG_UFS_VERSION
+    cmp     w3, #0x400
+    b.ne    fail_ufs
+    mov     w4, #1
+    str     w4, [x2, #0x34]         // REG_CONTROLLER_ENABLE = 1
+    ldr     w3, [x2, #0x30]         // REG_CONTROLLER_STATUS
+    cmp     w3, #0x0f
+    b.ne    fail_ufs
+
+    // 3. Probe TSENS v2.4 at 0x0c263000 (sensor 0 at +0xa0)
+    movz    x2, #0x3000
+    movk    x2, #0x0c26, lsl #16
+    ldr     w3, [x2, #0xa0]
+    movz    w4, #350
+    movk    w4, #0x0020, lsl #16    // TSENS_VALID_BIT (1<<21) | 350
+    cmp     w3, w4
+    b.ne    fail_tsens
+
+    // 4. Probe RPMh RSC at 0x17a00000 (RSC_DRV_ID == 0x00030000)
+    movz    x2, #0x0000
+    movk    x2, #0x17a0, lsl #16
+    ldr     w3, [x2, #0x00]
+    movz    w4, #0x0000
+    movk    w4, #0x0003, lsl #16
+    cmp     w3, w4
+    b.ne    fail_rpmh
+
+    // All hardware EL1 + SM8750 MMIO checks passed!
+    adr     x5, msg_pass
+    mov     w6, #18                 // len("SILICAVM_EL1_PASS\n")
+    bl      geni_uart_write
+    b       shutdown
+
+fail_el:
+    adr     x5, msg_fail_el
+    mov     w6, #16
+    bl      geni_uart_write
+    b       shutdown
+
+fail_ufs:
+    adr     x5, msg_fail_ufs
+    mov     w6, #17
+    bl      geni_uart_write
+    b       shutdown
+
+fail_tsens:
+    adr     x5, msg_fail_tsens
+    mov     w6, #19
+    bl      geni_uart_write
+    b       shutdown
+
+fail_rpmh:
+    adr     x5, msg_fail_rpmh
+    mov     w6, #18
+    bl      geni_uart_write
+
+shutdown:
+    // PSCI_0_2_FN_SYSTEM_OFF = 0x84000008 via HVC
+    movz    x0, #0x0008
+    movk    x0, #0x8400, lsl #16
+    hvc     #0
+1:
+    wfi
+    b       1b
+
+// Write w6 bytes from x5 to Qualcomm GENI Debug UART at 0x00a90000
+geni_uart_write:
+    movz    x10, #0x0000
+    movk    x10, #0x00a9, lsl #16
+    str     w6, [x10, #0x270]       // SE_GENI_TX_TRANS_LEN
+    movz    w11, #0x0000
+    movk    w11, #0x0800, lsl #16   // UART_START_TX (1 << 27)
+    str     w11, [x10, #0x600]      // SE_GENI_M_CMD0
+.Ltx_loop:
+    cbz     w6, .Ltx_done
+    mov     w12, #0
+    mov     w13, #0                 // shift = 0, 8, 16, 24
+    mov     w14, #4
+.Lpack:
+    cbz     w6, .Lpush
+    cbz     w14, .Lpush
+    ldrb    w15, [x5], #1
+    lsl     w15, w15, w13
+    orr     w12, w12, w15
+    add     w13, w13, #8
+    sub     w14, w14, #1
+    sub     w6, w6, #1
+    b       .Lpack
+.Lpush:
+    str     w12, [x10, #0x700]      // SE_GENI_TX_FIFON
+    b       .Ltx_loop
+.Ltx_done:
+    ret
+
+.balign 4
+msg_pass:
+    .ascii  "SILICAVM_EL1_PASS\n"
+msg_fail_el:
+    .ascii  "SILICAVM_FAIL_E\n"
+msg_fail_ufs:
+    .ascii  "SILICAVM_FAIL_UF\n"
+msg_fail_tsens:
+    .ascii  "SILICAVM_FAIL_TSEN\n"
+msg_fail_rpmh:
+    .ascii  "SILICAVM_FAIL_RPM\n"

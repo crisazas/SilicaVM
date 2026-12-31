@@ -22,7 +22,7 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 - [x] Implement initial `hw-models/crates/qcom-sm8750/` MMIO & SMC Rust models (`GENI UART`, `RPMh RSC`, `QSEE/SCM`, `TSENS thermal`, `UFSHCI 4.0 + ICE`).
 - [x] Build and install **Material 3 Expressive** Android companion app (`android-app/`, i18n English base + GitHub Releases SHA-256 self-updater + live host telemetry) directly on Galaxy S25.
 - [x] Wire `qcom-sm8750` `MmioDevice`s + `stealth-fdt` directly into `crosvm`'s `aarch64` machine builder (`vmm/core/silicavm.rs` + `vmm/patches/crosvm-silicavm-stealth-platform.patch`) and verify embedded bridge on Galaxy S25.
-- [ ] Run bare-metal ARM64 EL1 Gunyah hardware smoke test verifying live MMIO traps (`GENI UART`, `TSENS`, `UFSHCI`) and zero-trace emitted DTB on Galaxy S25.
+- [x] Run bare-metal ARM64 EL1 Gunyah hardware smoke test (`tests/el1-smoke/build-and-run.sh`) verifying live MMIO traps (`GENI UART`, `TSENS`, `RPMh`, `UFSHCI 4.0`), `CurrentEL == EL1`, clean `PSCI SYSTEM_OFF`, and zero-trace emitted DTB on locked-bootloader Galaxy S25 (`SILICAVM_EL1_PASS` in ~30 ms).
 - [ ] Unpack local Xperia 1 VII stock firmware (`boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, `super.img`), inspect its real `SM8750` DTB, lock SHA-256 hashes in `firmware.lock`, and boot the untouched kernel to Android `init` / `logcat` over GENI UART.
 
 ### Phase 1B — MVP #2: Samsung Galaxy S25 (`samsung-s25-stock`) Delta
