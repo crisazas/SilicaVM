@@ -21,8 +21,9 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 - [x] Implement **Stealth FDT Builder & Auditor** (`hw-models/crates/stealth-fdt/`) with round-trip FDT v17 parsing/sanitization and zero-trace verification tests.
 - [x] Implement initial `hw-models/crates/qcom-sm8750/` MMIO & SMC Rust models (`GENI UART`, `RPMh RSC`, `QSEE/SCM`, `TSENS thermal`, `UFSHCI 4.0 + ICE`).
 - [x] Build and install **Material 3 Expressive** Android companion app (`android-app/`, i18n English base + GitHub Releases SHA-256 self-updater + live host telemetry) directly on Galaxy S25.
-- [ ] Unpack local Xperia 1 VII stock firmware (`boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, `super.img`), inspect its real `SM8750` DTB, and lock SHA-256 hashes in `firmware.lock`.
-- [ ] Wire `qcom-sm8750` `MmioDevice`s + `stealth-fdt` directly into `crosvm`'s `aarch64` machine builder and boot the untouched Xperia 1 VII stock kernel to Android `init` / `logcat` over GENI UART.
+- [x] Wire `qcom-sm8750` `MmioDevice`s + `stealth-fdt` directly into `crosvm`'s `aarch64` machine builder (`vmm/core/silicavm.rs` + `vmm/patches/crosvm-silicavm-stealth-platform.patch`) and verify embedded bridge on Galaxy S25.
+- [ ] Run bare-metal ARM64 EL1 Gunyah hardware smoke test verifying live MMIO traps (`GENI UART`, `TSENS`, `UFSHCI`) and zero-trace emitted DTB on Galaxy S25.
+- [ ] Unpack local Xperia 1 VII stock firmware (`boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, `super.img`), inspect its real `SM8750` DTB, lock SHA-256 hashes in `firmware.lock`, and boot the untouched kernel to Android `init` / `logcat` over GENI UART.
 
 ### Phase 1B — MVP #2: Samsung Galaxy S25 (`samsung-s25-stock`) Delta
 - [ ] Reuse 100% of `qcom-sm8750` models from Phase 1A and add Samsung-specific stubs (Samsung hypervisor `UH`/`RKP`/`KDP` probes, `PROCA`/`FIVE`/`DEFEX` checks, Samsung thermal/TSP nodes).

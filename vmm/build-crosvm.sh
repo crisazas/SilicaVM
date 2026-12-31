@@ -233,7 +233,8 @@ if [[ ! -f "${SHIM_OUT}" || "${CLEAN}" -eq 1 ]]; then
     "${SHIM_OUT}"
 fi
 
-# 5. Apply any project-owned crosvm patches cleanly and idempotently
+# 5. Copy SilicaVM stealth bridge module and apply project-owned crosvm patches idempotently
+cp -f "${SCRIPT_DIR}/core/silicavm.rs" "${CROSVM_SRC}/aarch64/src/silicavm.rs"
 for p in "${SCRIPT_DIR}/patches"/crosvm-*.patch; do
   [[ -f "${p}" ]] || continue
   if ! patch -d "${CROSVM_SRC}" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then

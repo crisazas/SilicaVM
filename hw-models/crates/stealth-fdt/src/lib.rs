@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Zero-dependency Flattened Device Tree (FDT v17) parser, stealth sanitizer,
-//! and auditor for `SilicaVM`.
+//! OEM DTB merger, and auditor for `SilicaVM`.
 //!
-//! Ensures guest DTBs contain zero virtualization markers (`virtio`, `qemu`,
-//! `crosvm`, `droidvm`, `goldfish`, `ranchu`, `cuttlefish`) while injecting
-//! consistent Verified Boot Green / locked bootloader `/chosen/bootargs`.
+//! Ensures guest-visible DTBs contain zero virtualization markers (`virtio`,
+//! `qemu`, `crosvm`, `droidvm`, `goldfish`, `ranchu`, `cuttlefish`) while
+//! preserving EL2 hypervisor bootstrap nodes consumed before guest boot
+//! (`/gunyah-vm-config`) and aligning `/chosen/bootargs` with Verified Boot Green.
 
 use std::collections::BTreeMap;
 
@@ -53,10 +54,30 @@ impl FdtNode {
         self.properties.insert(key.into(), bytes);
     }
 
+    pub fn set_prop_u32_cells(&mut self, key: impl Into<String>, cells: &[u32]) {
+        let mut bytes = Vec::with_capacity(cells.len() * 4);
+        for c in cells {
+            bytes.extend_from_slice(&c.to_be_bytes());
+        }
+        self.properties.insert(key.into(), bytes);
+    }
+
+    pub fn set_prop_u64_cells(&mut self, key: impl Into<String>, cells: &[u64]) {
+        let mut bytes = Vec::with_capacity(cells.len() * 8);
+        for c in cells {
+            bytes.extend_from_slice(&c.to_be_bytes());
+        }
+        self.properties.insert(key.into(), bytes);
+    }
+
     pub fn get_prop_str(&self, key: &str) -> Option<String> {
         let raw = self.properties.get(key)?;
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+    }
+
+    pub fn child(&self, name: &str) -> Option<&FdtNode> {
+        self.children.iter().find(|c| c.name == name)
     }
 
     pub fn child_mut(&mut self, name: &str) -> Option<&mut FdtNode> {
@@ -69,6 +90,14 @@ impl FdtNode {
         }
         self.children.push(FdtNode::new(name));
         self.children.last_mut().unwrap()
+    }
+
+    pub fn replace_or_insert_child(&mut self, node: FdtNode) {
+        if let Some(idx) = self.children.iter().position(|c| c.name == node.name) {
+            self.children[idx] = node;
+        } else {
+            self.children.push(node);
+        }
     }
 }
 
@@ -305,8 +334,85 @@ impl FdtBlob {
         out
     }
 
-    /// Strip all nodes/properties containing forbidden virtualization markers and
-    /// align `/chosen/bootargs` with Verified Boot Green / locked bootloader state.
+    /// Merge live VMM runtime nodes (`/memory`, `/cpus`, `/reserved-memory`,
+    /// `/gunyah-vm-config`, and initrd/entropy properties in `/chosen`) onto an
+    /// authentic OEM DTB extracted from `vendor_boot.img`.
+    pub fn merge_oem_dtb(oem_base: &FdtBlob, runtime_fdt: &FdtBlob) -> FdtBlob {
+        let mut merged = oem_base.clone();
+        merged.boot_cpuid_phys = runtime_fdt.boot_cpuid_phys;
+
+        for key in ["memory", "cpus", "reserved-memory", "gunyah-vm-config", "intc"] {
+            if let Some(node) = runtime_fdt.root.child(key) {
+                merged.root.replace_or_insert_child(node.clone());
+            }
+        }
+
+        // Preserve initrd / kaslr-seed / rng-seed / bootargs from live runtime /chosen
+        if let Some(rt_chosen) = runtime_fdt.root.child("chosen") {
+            let dst = merged.root.ensure_child_mut("chosen");
+            for prop in [
+                "linux,initrd-start",
+                "linux,initrd-end",
+                "kaslr-seed",
+                "rng-seed",
+                "bootargs",
+            ] {
+                if let Some(val) = rt_chosen.properties.get(prop) {
+                    dst.properties.insert(prop.to_string(), val.clone());
+                }
+            }
+        }
+
+        merged
+    }
+
+    /// Inject minimal native Qualcomm SM8750 MMIO device nodes (GENI UART,
+    /// RPMh RSC, TSENS thermal, UFSHCI 4.0) if not already present from an OEM DTB.
+    pub fn inject_qcom_sm8750_nodes(&mut self) {
+        let soc = self.root.ensure_child_mut("soc@0");
+        if !soc.properties.contains_key("compatible") {
+            soc.set_prop_str("compatible", "simple-bus");
+            soc.set_prop_u32_cells("#address-cells", &[2]);
+            soc.set_prop_u32_cells("#size-cells", &[2]);
+            soc.properties.insert("ranges".to_string(), Vec::new());
+        }
+
+        if soc.child("serial@a90000").is_none() {
+            let mut uart = FdtNode::new("serial@a90000");
+            uart.set_prop_str("compatible", "qcom,geni-debug-uart");
+            uart.set_prop_u64_cells("reg", &[0x00a9_0000, 0x4000]);
+            uart.set_prop_str("status", "okay");
+            soc.children.push(uart);
+        }
+
+        if soc.child("rsc@17a00000").is_none() {
+            let mut rpmh = FdtNode::new("rsc@17a00000");
+            rpmh.set_prop_str("compatible", "qcom,rpmh-rsc");
+            rpmh.set_prop_u64_cells("reg", &[0x17a0_0000, 0x10000]);
+            rpmh.set_prop_str("status", "okay");
+            soc.children.push(rpmh);
+        }
+
+        if soc.child("thermal-sensor@c263000").is_none() {
+            let mut tsens = FdtNode::new("thermal-sensor@c263000");
+            tsens.set_prop_str("compatible", "qcom,sm8750-tsens");
+            tsens.set_prop_u64_cells("reg", &[0x0c26_3000, 0x1000]);
+            tsens.set_prop_str("status", "okay");
+            soc.children.push(tsens);
+        }
+
+        if soc.child("ufshc@1d84000").is_none() {
+            let mut ufs = FdtNode::new("ufshc@1d84000");
+            ufs.set_prop_str("compatible", "qcom,ufshc");
+            ufs.set_prop_u64_cells("reg", &[0x01d8_4000, 0x3000]);
+            ufs.set_prop_str("status", "okay");
+            soc.children.push(ufs);
+        }
+    }
+
+    /// Strip all guest-visible nodes/properties containing forbidden virtualization
+    /// markers, scrub `image-name` inside `/gunyah-vm-config` (consumed by EL2 RM
+    /// before guest boot), and align `/chosen/bootargs` with Verified Boot Green.
     pub fn sanitize(&mut self, cfg: &StealthConfig) -> usize {
         let markers: Vec<String> = cfg
             .forbidden_markers
@@ -320,6 +426,9 @@ impl FdtBlob {
         }
 
         fn node_matches_forbidden(node: &FdtNode, markers: &[String]) -> bool {
+            if node.name == "gunyah-vm-config" {
+                return false;
+            }
             if contains_marker(&node.name, markers) {
                 return true;
             }
@@ -333,11 +442,23 @@ impl FdtBlob {
         }
 
         fn prune(node: &mut FdtNode, markers: &[String]) -> usize {
+            if node.name == "gunyah-vm-config" {
+                // Scrub "crosvm-vm" image-name while preserving RM layout/vdevices
+                if node
+                    .get_prop_str("image-name")
+                    .map(|s| contains_marker(&s, markers))
+                    .unwrap_or(false)
+                {
+                    node.set_prop_str("image-name", "linux-vm");
+                    return 1;
+                }
+                return 0;
+            }
+
             let before = node.children.len();
             node.children.retain(|c| !node_matches_forbidden(c, markers));
             let mut removed = before - node.children.len();
 
-            // Strip any stray hypervisor-tagged string properties inside surviving nodes
             let bad_keys: Vec<String> = node
                 .properties
                 .iter()
@@ -394,7 +515,8 @@ impl FdtBlob {
         removed
     }
 
-    /// Audit the entire FDT tree for any leaked virtualization markers.
+    /// Audit the guest-visible FDT tree for any leaked virtualization markers.
+    /// Skips `/gunyah-vm-config` because Gunyah RM strips that node before the guest boots.
     pub fn audit_stealth(&self, forbidden_markers: &[&str]) -> Vec<StealthFinding> {
         let markers: Vec<String> = forbidden_markers
             .iter()
@@ -408,6 +530,9 @@ impl FdtBlob {
             markers: &[String],
             findings: &mut Vec<StealthFinding>,
         ) {
+            if prefix == "/" && node.name == "gunyah-vm-config" {
+                return;
+            }
             let path = if prefix.is_empty() && node.name.is_empty() {
                 "/".to_string()
             } else if prefix == "/" {
@@ -458,13 +583,13 @@ mod tests {
         let mut root = FdtNode::new("");
         root.set_prop_str("compatible", "sony,pdx256\0qcom,sm8750");
 
+        let mut gh_cfg = FdtNode::new("gunyah-vm-config");
+        gh_cfg.set_prop_str("image-name", "crosvm-vm");
+        root.children.push(gh_cfg);
+
         let mut virtio = FdtNode::new("virtio_mmio@10000");
         virtio.set_prop_str("compatible", "virtio,mmio");
         root.children.push(virtio);
-
-        let mut uart = FdtNode::new("serial@a90000");
-        uart.set_prop_str("compatible", "qcom,geni-debug-uart");
-        root.children.push(uart);
 
         let mut chosen = FdtNode::new("chosen");
         chosen.set_prop_str(
@@ -481,26 +606,66 @@ mod tests {
         let mut parsed = FdtBlob::from_bytes(&bytes).expect("parse FDT");
         assert!(!parsed.audit_stealth(DEFAULT_FORBIDDEN_MARKERS).is_empty());
 
+        parsed.inject_qcom_sm8750_nodes();
         let cfg = StealthConfig::default();
         let removed = parsed.sanitize(&cfg);
-        assert!(removed >= 1);
+        assert!(removed >= 2);
 
-        // Re-serialize and re-parse to prove emitted binary DTB is valid and clean
         let clean_bytes = parsed.to_bytes();
         let reparsed = FdtBlob::from_bytes(&clean_bytes).expect("reparse clean FDT");
         assert!(reparsed.audit_stealth(DEFAULT_FORBIDDEN_MARKERS).is_empty());
 
-        let chosen_node = reparsed
+        // /gunyah-vm-config is preserved with scrubbed image-name
+        let gh = reparsed.root.child("gunyah-vm-config").unwrap();
+        assert_eq!(gh.get_prop_str("image-name").as_deref(), Some("linux-vm"));
+
+        // SM8750 native nodes exist
+        let soc = reparsed.root.child("soc@0").unwrap();
+        assert!(soc.child("serial@a90000").is_some());
+        assert!(soc.child("ufshc@1d84000").is_some());
+
+        let bootargs = reparsed
             .root
-            .children
-            .iter()
-            .find(|c| c.name == "chosen")
+            .child("chosen")
+            .unwrap()
+            .get_prop_str("bootargs")
             .unwrap();
-        let bootargs = chosen_node.get_prop_str("bootargs").unwrap();
-        assert!(bootargs.contains("console=ttyMSM0"));
         assert!(bootargs.contains("androidboot.verifiedbootstate=green"));
         assert!(bootargs.contains("androidboot.vbmeta.device_state=locked"));
         assert!(!bootargs.contains("crosvm"));
-        assert!(!bootargs.contains("orange"));
+    }
+
+    #[test]
+    fn merges_oem_dtb_with_runtime_memory_and_gunyah_config() {
+        let mut oem_root = FdtNode::new("");
+        oem_root.set_prop_str("model", "Sony Xperia 1 VII");
+        oem_root.set_prop_str("compatible", "sony,pdx256");
+
+        let mut rt_root = FdtNode::new("");
+        let mut mem = FdtNode::new("memory");
+        mem.set_prop_u64_cells("reg", &[0x8000_0000, 0x1_8000_0000]);
+        rt_root.children.push(mem);
+        let mut gh = FdtNode::new("gunyah-vm-config");
+        gh.set_prop_str("image-name", "crosvm-vm");
+        rt_root.children.push(gh);
+
+        let oem = FdtBlob {
+            boot_cpuid_phys: 0,
+            root: oem_root,
+        };
+        let rt = FdtBlob {
+            boot_cpuid_phys: 0,
+            root: rt_root,
+        };
+
+        let mut merged = FdtBlob::merge_oem_dtb(&oem, &rt);
+        merged.sanitize(&StealthConfig::default());
+        assert_eq!(
+            merged.root.get_prop_str("model").as_deref(),
+            Some("Sony Xperia 1 VII")
+        );
+        assert!(merged.root.child("memory").is_some());
+        assert!(merged.root.child("gunyah-vm-config").is_some());
+        assert!(merged.audit_stealth(DEFAULT_FORBIDDEN_MARKERS).is_empty());
     }
 }

@@ -240,6 +240,11 @@ cmd_smoke_test() {
     echo "[FAIL] crosvm missing Gunyah support" >&2
     exit 1
   fi
+  if grep -aq "SILICAVM_STEALTH_PLATFORM=qcom-sm8750" "${CROSVM_BIN}"; then
+    echo "[OK] crosvm embeds SilicaVM stealth platform bridge (qcom-sm8750 + stealth-fdt)"
+  else
+    echo "[WARN] crosvm binary does not contain SilicaVM stealth bridge signature (rebuild VMM)"
+  fi
 
   cmd_status
   echo "[OK] SM8750 pre-flight smoke test passed (non-destructive)."
@@ -431,8 +436,17 @@ cmd_start() {
 
   echo "==> Launching ${guest_id} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, return=${return_mode})..."
   local log_file="${LOGS_DIR}/${guest_id}-latest.log"
-  local dtb_args=""
-  [ -f "${dtb_img}" ] && dtb_args="--device-tree-overlay ${dtb_img}"
+  local uart_log="${LOGS_DIR}/${guest_id}-geni-uart.log"
+  local emitted_dtb="${LOGS_DIR}/${guest_id}-emitted.dtb"
+  rm -f "${uart_log}" "${emitted_dtb}"
+
+  export SILICAVM_PLATFORM="qcom-sm8750"
+  export SILICAVM_UART_LOG="${uart_log}"
+  if [ -f "${dtb_img}" ]; then
+    export SILICAVM_STEALTH_DTB="${dtb_img}"
+  else
+    unset SILICAVM_STEALTH_DTB 2>/dev/null || true
+  fi
 
   "${CROSVM_BIN}" run \
     --hypervisor gunyah \
@@ -440,11 +454,11 @@ cmd_start() {
     --socket "${CROSVM_SOCK}" \
     --mem "${auto_mem_mib}" \
     --cpus "${vcpus}" \
+    --dump-device-tree-blob "${emitted_dtb}" \
     --serial "type=file,path=${log_file},hardware=serial,earlycon=true" \
-    ${dtb_args} \
     "${kernel_img}" &
   echo "$!" > "${PID_FILE}"
-  echo "[OK] crosvm started (pid=$!, Auto-Max RAM=${auto_mem_mib} MiB, log=${log_file})"
+  echo "[OK] crosvm started (pid=$!, Auto-Max RAM=${auto_mem_mib} MiB, uart=${uart_log}, dtb=${emitted_dtb})"
 }
 
 SUBCMD="${1:-status}"

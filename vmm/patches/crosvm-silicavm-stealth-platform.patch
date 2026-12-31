@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: BSD-3-Clause
+Subject: [PATCH] aarch64: hook SilicaVM stealth platform MMIO devices and FDT sanitizer
+
+Wires `aarch64/src/silicavm.rs` (copied from `vmm/core/silicavm.rs`) and local
+`hw-models` crates (`core-bus`, `stealth-fdt`, `qcom-sm8750`) into crosvm's
+AArch64 VM builder and FDT finalization step. Inactive unless
+`SILICAVM_PLATFORM` is set in the environment.
+
+--- a/aarch64/Cargo.toml
++++ b/aarch64/Cargo.toml
+@@ -12,6 +12,7 @@
+ [dependencies]
+ anyhow = "1"
+ arch = { path = "../arch" }
++core-bus = { path = "../../../../hw-models/crates/core-bus" }
+ cros_fdt = { path = "../cros_fdt" }
+ devices = { path = "../devices" }
+ gdbstub = { version = "0.7.0", optional = true }
+@@ -21,9 +22,12 @@
+ kernel_cmdline = { path = "../kernel_cmdline" }
+ kernel_loader = { path = "../kernel_loader" }
+ libc = "0.2"
++qcom-sm8750 = { path = "../../../../hw-models/crates/qcom-sm8750" }
+ rand = "0.8"
+ remain = "0.2"
+ resources = { path = "../resources" }
++snapshot = { workspace = true }
++stealth-fdt = { path = "../../../../hw-models/crates/stealth-fdt" }
+ swap = { path = "../swap" }
+ sync = { path = "../common/sync" }
+ base = { path = "../base" }
+--- a/aarch64/src/lib.rs
++++ b/aarch64/src/lib.rs
+@@ -99,6 +99,7 @@
+ use vm_memory::MemoryRegionPurpose;
+ 
+ mod fdt;
++mod silicavm;
+ 
+ const AARCH64_FDT_MAX_SIZE: u64 = 0x200000;
+ const AARCH64_FDT_ALIGN: u64 = 0x200000;
+@@ -2083,6 +2084,9 @@
+             None
+         };
+ 
++        silicavm::register_platform_devices(&mmio_bus)
++            .map_err(|msg| Error::CreateFdt(cros_fdt::Error::FilterError(msg)))?;
++
+         // The tree has a smaller slot in a pseudo-unprotected VM: it shares a 2 MiB lent region
+         // with the shim instead of sitting in 2 MiB of its own at the top of RAM.
+         let fdt_max_size = if shares_guest_ram {
+--- a/aarch64/src/fdt.rs
++++ b/aarch64/src/fdt.rs
+@@ -1301,7 +1301,9 @@
+         &phandles,
+     )?;
+ 
+-    let fdt_final = fdt.finish()?;
++    let fdt_final = crate::silicavm::transform_fdt_for_stealth(fdt.finish()?)
++        .map_err(Error::FilterError)?;
++
+ 
+     if let Some(file_path) = dump_device_tree_blob {
+         let mut fd = open_file_or_duplicate(
