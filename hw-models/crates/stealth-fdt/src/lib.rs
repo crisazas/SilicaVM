@@ -394,6 +394,7 @@ impl FdtBlob {
         const PHANDLE_UFS_REG_1P2: u32 = 0x5005;
         const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
         const PHANDLE_UFS_REG_2P5: u32 = 0x5007;
+        const PHANDLE_TCSR_MUTEX: u32 = 0x5008;
 
         if self
             .root
@@ -421,7 +422,21 @@ impl FdtBlob {
                 dk_mem.set_prop_u32_cells("phandle", &[PHANDLE_DEBUG_KINFO_MEM]);
                 resv.children.push(dk_mem);
             }
+            // Authentic Qualcomm SMEM v12 reserved region (`soc_id=618`, `SM8750`)
+            if resv.child("smem_region@8e000000").is_none() {
+                let mut smem = FdtNode::new("smem_region@8e000000");
+                smem.set_prop_str("compatible", "qcom,smem");
+                smem.set_prop_u64_cells("reg", &[0x8e00_0000, 0x0020_0000]);
+                smem.set_prop_u32_cells("hwlocks", &[PHANDLE_TCSR_MUTEX, 3]);
+                smem.properties.insert("no-map".to_string(), Vec::new());
+                resv.children.push(smem);
+            }
         }
+
+        // Note: Qualcomm `/firmware/scm` (`qcom,scm`) requires userspace SMC trapping
+        // (KVM backend). Under Type-1 Gunyah EL2, guest SMC calls do not trap to crosvm
+        // and cause stock `qcom_scm_invoke_smc` to BUG on legacy convention fallback, so
+        // `/firmware/scm` is only injected when requested (e.g. KVM hosts).
 
         // Provide `/aliases` matching real SM8750 (`serial0`, `ufshc1`) so stock
         // `qcom_geni_serial` resolves line 0 instead of failing with -ENODEV.
@@ -534,6 +549,7 @@ impl FdtBlob {
             tcsr.set_prop_str("compatible", "qcom,tcsr-mutex");
             tcsr.set_prop_u64_cells("reg", &[0x01f4_0000, 0x20000]);
             tcsr.set_prop_u32_cells("#hwlock-cells", &[1]);
+            tcsr.set_prop_u32_cells("phandle", &[PHANDLE_TCSR_MUTEX]);
             tcsr.set_prop_str("status", "okay");
             soc.children.push(tcsr);
         }

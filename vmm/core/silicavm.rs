@@ -39,12 +39,14 @@ use devices::IrqChip;
 use devices::IrqEventSource;
 use devices::IrqLevelEvent;
 use devices::Suspendable;
+use qcom_sm8750::build_sm8750_smem_image;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750RpmhStub;
 use qcom_sm8750::Sm8750TcsrMutex;
 use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
 use qcom_sm8750::Sm8750UfsPhyStub;
+use qcom_sm8750::SM8750_SMEM_GUEST_ADDR;
 use qcom_sm8750::SM8750_TCSR_MUTEX_BASE;
 use qcom_sm8750::UfsLun;
 use qcom_sm8750::SM8750_UFS_PHY_MMIO_BASE;
@@ -596,6 +598,25 @@ pub fn register_platform_devices(
                     tcsr_range.size,
                 )
                 .map_err(|e| format!("failed to insert sm8750-tcsr-mutex: {e}"))?;
+
+            // Populate authentic SMEM v12 table (`soc_id=618`, `SM8750`) in reserved guest RAM
+            let smem_seed: u64 = std::env::var("SILICAVM_SEED")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(1);
+            let smem_img = build_sm8750_smem_image((0x511c_0000u32).wrapping_add(smem_seed as u32));
+            match mem.write_all_at_addr(&smem_img, GuestAddress(SM8750_SMEM_GUEST_ADDR)) {
+                Ok(()) => base::info!(
+                    "SilicaVM: populated SMEM v12 table at guest PA {:#x} ({} KiB, soc_id=618 SM8750)",
+                    SM8750_SMEM_GUEST_ADDR,
+                    smem_img.len() / 1024
+                ),
+                Err(e) => base::warn!(
+                    "SilicaVM: could not write SMEM v12 at {:#x}: {} (guest RAM may be < 256 MiB)",
+                    SM8750_SMEM_GUEST_ADDR,
+                    e
+                ),
+            }
 
             let mut gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
             match HostKgslDevice::open() {
