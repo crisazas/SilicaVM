@@ -514,11 +514,37 @@ pub struct HostKgslContextMirror {
 }
 
 impl HostKgslContextMirror {
-    pub const NON_SVM_ARENA_BYTES: usize = 256 * 1024 * 1024;
+    /// Preferred contiguous 1:1 non-SVM mirror arena sizes (768 MiB -> 512 MiB -> 384 MiB -> 256 MiB).
+    /// Full Android 17 SystemUI + SetupWizard contexts can map >256 MiB of GPU buffers.
+    pub const NON_SVM_ARENA_BYTES: usize = 768 * 1024 * 1024;
+    const ARENA_FALLBACK_SIZES: [usize; 4] = [
+        768 * 1024 * 1024,
+        512 * 1024 * 1024,
+        384 * 1024 * 1024,
+        256 * 1024 * 1024,
+    ];
 
     pub fn new() -> io::Result<Self> {
         let mut dev = HostKgslDevice::open()?;
-        let non_svm_arena = dev.alloc_gpuobj(Self::NON_SVM_ARENA_BYTES)?;
+        let mut last_err = None;
+        let mut non_svm_arena = None;
+        for &sz in &Self::ARENA_FALLBACK_SIZES {
+            match dev.alloc_gpuobj(sz) {
+                Ok(obj) => {
+                    non_svm_arena = Some(obj);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let non_svm_arena = match non_svm_arena {
+            Some(obj) => obj,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, "failed to allocate KGSL arena")
+                }))
+            }
+        };
         let _ = dev.ensure_draw_context()?;
         Ok(Self {
             dev,

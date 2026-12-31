@@ -14,6 +14,13 @@
 //!   - `SILICAVM_UART_LOG=<path>`      : Optional file capturing Qualcomm GENI UART TX bytes.
 //!   - `SILICAVM_BRINGUP_CONSOLE=1`    : Optional Phase-1 bring-up flag preserving PL011 SBSA UART.
 //!   - `SILICAVM_SERIAL=<string>`      : Optional synthetic `androidboot.serialno` override.
+//!   - `SILICAVM_UFS_SERIAL=<hex>`     : Optional custom UFS LUN serial hex override.
+//!   - `SILICAVM_WIFI_MAC=<mac>`       : Optional custom Wi-Fi MAC (`xx:xx:xx:xx:xx:xx`).
+//!   - `SILICAVM_BT_MAC=<mac>`         : Optional custom Bluetooth MAC (`xx:xx:xx:xx:xx:xx`).
+//!   - `SILICAVM_IMEI=<15 digits>`     : Optional custom Luhn-valid synthetic IMEI (Slot 1).
+//!   - `SILICAVM_IMEI2=<15 digits>`    : Optional custom Luhn-valid synthetic IMEI (Slot 2).
+//!   - `SILICAVM_ANDROID_ID=<16 hex>`  : Optional custom 64-bit synthetic Android ID.
+//!   - `SILICAVM_DRM_ID=<32 hex>`      : Optional custom 128-bit synthetic DRM device ID.
 //!   - `SILICAVM_OEM=<sony|samsung>`   : OEM prefix used with `SILICAVM_SEED`.
 //!   - `SILICAVM_SEED=<u64>`           : Deterministic synthetic identity seed.
 
@@ -50,13 +57,23 @@ use qcom_sm8750::build_sm8750_smem_image;
 use qcom_sm8750::spawn_host_touch_bridge;
 use qcom_sm8750::AtmelMxtTouch;
 use qcom_sm8750::GeniDmaOp;
+use qcom_sm8750::GlinkQrtrSensorHub;
 use qcom_sm8750::Sm8750GeniI2c;
 use qcom_sm8750::Sm8750GeniUart;
+use qcom_sm8750::Sm8750Ipcc;
 use qcom_sm8750::Sm8750QupWrapper;
+use qcom_sm8750::IPCC_CLIENT_LPASS;
+use qcom_sm8750::IPCC_SIGNAL_GLINK;
+use qcom_sm8750::SM8750_ADSP_GLINK_DESC_PA;
+use qcom_sm8750::SM8750_ADSP_GLINK_RX_FIFO_PA;
+use qcom_sm8750::SM8750_ADSP_GLINK_TX_FIFO_PA;
 use qcom_sm8750::SM8750_GENI_I2C0_BASE;
 use qcom_sm8750::SM8750_GENI_I2C0_SIZE;
+use qcom_sm8750::SM8750_IPCC_BASE;
+use qcom_sm8750::SM8750_IPCC_SIZE;
 use qcom_sm8750::SM8750_QUPV3_1_BASE;
 use qcom_sm8750::SM8750_QUPV3_1_SIZE;
+use qcom_sm8750::SMEM_ADSP_GLINK_FIFO_SIZE;
 use qcom_sm8750::Sm8750IceEngine;
 use qcom_sm8750::Sm8750Llcc;
 use qcom_sm8750::Sm8750MdssSde;
@@ -130,6 +147,7 @@ static ALLOCATED_APPS_SMMU_CTX_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_MDSS_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_TLMM_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_I2C0_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_IPCC_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMC_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Default ARM64 GKI 6.6 (39-bit VA) `FIX_EARLYCON_MEM_BASE` constant virtual address.
@@ -386,10 +404,16 @@ struct GeniUartAdapter {
     line_buf: Vec<u8>,
     irq_evt: Option<IrqEdgeEvent>,
     smc_log_budget: u32,
+    ipcc_handle: Arc<std::sync::Mutex<Option<Arc<Mutex<IpccGlinkAdapter>>>>>,
 }
 
 impl GeniUartAdapter {
-    fn new(base: u64, mem: GuestMemory, irq_evt: Option<IrqEdgeEvent>) -> Self {
+    fn new(
+        base: u64,
+        mem: GuestMemory,
+        irq_evt: Option<IrqEdgeEvent>,
+        ipcc_handle: Arc<std::sync::Mutex<Option<Arc<Mutex<IpccGlinkAdapter>>>>>,
+    ) -> Self {
         let log_file = std::env::var("SILICAVM_UART_LOG").ok().and_then(|path| {
             OpenOptions::new()
                 .create(true)
@@ -405,6 +429,7 @@ impl GeniUartAdapter {
             line_buf: Vec::with_capacity(256),
             irq_evt,
             smc_log_budget: 512,
+            ipcc_handle,
         }
     }
 
@@ -420,6 +445,16 @@ impl GeniUartAdapter {
                     "[silicavm-smc] fid={:#010x} a1={:#x} a2={:#x} a3={:#x} -> x0={:#x} x1={:#x} x2={:#x}",
                     args[0], args[1], args[2], args[3], res.x0, res.x1, res.x2
                 );
+            }
+            // When `qcom_q6v5_pas` calls `qcom_scm_pas_auth_and_reset(pas_id=1)` for ADSP,
+            // fire IPCC `handover` (3, 4) and `ready` (3, 5) so `qcom_q6v5_wait_for_start`
+            // completes and `qcom_glink_smem` brings up the `IPCRTR` QRTR Sensor Hub channel.
+            if is_pas && (args[0] & 0xff) == 0x05 && args[2] == 1 {
+                if let Ok(guard) = self.ipcc_handle.lock() {
+                    if let Some(ref ipcc) = *guard {
+                        ipcc.lock().trigger_adsp_ready();
+                    }
+                }
             }
         }
         if self.smc_log_budget > 0 {
@@ -652,7 +687,8 @@ struct MdssDisplayAdapter {
     last_seq: u64,
     trace_budget: u32,
     host_display: Option<(HostDrmDisplay, DisplayConnectorSummary, DumbFramebuffer)>,
-    host_ubwc_fb: Option<DumbFramebuffer>,
+    host_ubwc_fbs: [Option<DumbFramebuffer>; 2],
+    ubwc_back_idx: usize,
     ubwc_attempted: bool,
 }
 
@@ -711,7 +747,8 @@ impl MdssDisplayAdapter {
             last_seq: 0,
             trace_budget: 16,
             host_display,
-            host_ubwc_fb: None,
+            host_ubwc_fbs: [None, None],
+            ubwc_back_idx: 0,
             ubwc_attempted: false,
         }
     }
@@ -749,7 +786,9 @@ impl MdssDisplayAdapter {
         {
             let ctx_opt = self.smmu.lock().ok().map(|st| st.contexts[cb_idx].clone());
             if let Some(ctx) = ctx_opt {
-                // Prefer zero-overhead hardware UBWC v5.0 scanout on identical SM8750 DPU v12.0
+                // Prefer zero-overhead double-buffered hardware UBWC v5.0 scanout on identical
+                // SM8750 DPU v12.0 (writes into back buffer, then flips atomically on VSYNC so
+                // the live OLED scanout never tears or flickers mid-copy).
                 if frame.ubwc_enabled && frame.meta_iova != 0 && frame.iova > frame.meta_iova {
                     let meta_size = (frame.iova - frame.meta_iova) as usize;
                     if !self.ubwc_attempted {
@@ -760,17 +799,27 @@ impl MdssDisplayAdapter {
                             frame.stride,
                             meta_size,
                         ) {
-                            Ok(ufb) => {
+                            Ok(ufb0) => {
+                                let ufb1 = drm
+                                    .create_ubwc_fb(
+                                        u32::from(frame.width),
+                                        u32::from(frame.height),
+                                        frame.stride,
+                                        meta_size,
+                                    )
+                                    .ok();
                                 base::info!(
-                                    "[silicavm-mdss] allocated hardware UBWC v5.0 host FB (fb={} {}x{} pitch={} meta={} total={})",
-                                    ufb.fb_id,
-                                    ufb.width,
-                                    ufb.height,
-                                    ufb.pitch,
+                                    "[silicavm-mdss] allocated hardware UBWC v5.0 host FB(s) (fb0={}, fb1={:?}, {}x{} pitch={} meta={} total={})",
+                                    ufb0.fb_id,
+                                    ufb1.as_ref().map(|b| b.fb_id),
+                                    ufb0.width,
+                                    ufb0.height,
+                                    ufb0.pitch,
                                     meta_size,
-                                    ufb.size
+                                    ufb0.size
                                 );
-                                self.host_ubwc_fb = Some(ufb);
+                                self.host_ubwc_fbs = [Some(ufb0), ufb1];
+                                self.ubwc_back_idx = 0;
                             }
                             Err(e) => {
                                 base::warn!(
@@ -783,7 +832,13 @@ impl MdssDisplayAdapter {
 
                 let mut presented_ubwc = false;
                 if frame.ubwc_enabled && frame.meta_iova != 0 && frame.iova > frame.meta_iova {
-                    if let Some(ref mut ufb) = self.host_ubwc_fb {
+                    let has_double_buf = self.host_ubwc_fbs[1].is_some();
+                    let target_idx = if self.host_ubwc_fbs[self.ubwc_back_idx].is_some() {
+                        self.ubwc_back_idx
+                    } else {
+                        0
+                    };
+                    if let Some(ref mut ufb) = self.host_ubwc_fbs[target_idx] {
                         let dst = ufb.pixels_mut();
                         let total = dst.len();
                         let meta_base = u64::from(frame.meta_iova);
@@ -814,10 +869,14 @@ impl MdssDisplayAdapter {
                         match drm.present(panel, ufb) {
                             Ok(()) => {
                                 presented_ubwc = true;
+                                if has_double_buf {
+                                    self.ubwc_back_idx ^= 1;
+                                }
                                 if self.trace_budget > 0 {
                                     base::info!(
-                                        "[silicavm-mdss] host DRM UBWC-HW present OK (commit #{}, frame_nz={}, meta_nz={}/4096)",
+                                        "[silicavm-mdss] host DRM UBWC-HW present OK (commit #{}, fb={}, frame_nz={}, meta_nz={}/4096)",
                                         frame.seq,
+                                        ufb.fb_id,
                                         sample_nz,
                                         meta_nz,
                                     );
@@ -827,7 +886,7 @@ impl MdssDisplayAdapter {
                                 base::warn!(
                                     "[silicavm-mdss] host DRM UBWC-HW present failed ({e}); disabling UBWC path"
                                 );
-                                self.host_ubwc_fb = None;
+                                self.host_ubwc_fbs = [None, None];
                             }
                         }
                     }
@@ -918,6 +977,136 @@ impl BusDevice for MdssDisplayAdapter {
 }
 
 impl Suspendable for MdssDisplayAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Adapter bridging Qualcomm SM8750 IPCC v1 (`0x0040_6000`) doorbells to the
+/// SMEM GLINK (`IPCRTR`) + QRTR v1 + QMI Sensor Hub (`SNS_CLIENT_SVC` = 400) engine.
+struct IpccGlinkAdapter {
+    ipcc: Sm8750Ipcc,
+    hub: GlinkQrtrSensorHub,
+    mem: GuestMemory,
+    irq_evt: IrqLevelEvent,
+    log_budget: u32,
+}
+
+impl IpccGlinkAdapter {
+    fn new(ipcc: Sm8750Ipcc, mem: GuestMemory, irq_evt: IrqLevelEvent) -> Self {
+        Self {
+            ipcc,
+            hub: GlinkQrtrSensorHub::new(),
+            mem,
+            irq_evt,
+            log_budget: 24,
+        }
+    }
+
+    /// Signal ADSP PAS `handover` `(3, 4)` and `ready` `(3, 5)` interrupts via IPCC
+    /// after `qcom_scm_pas_auth_and_reset(pas_id=1)` succeeds.
+    fn trigger_adsp_ready(&mut self) {
+        self.ipcc.queue_recv(IPCC_CLIENT_LPASS, 4); // handover
+        self.ipcc.queue_recv(IPCC_CLIENT_LPASS, 5); // ready
+        if self.ipcc.has_pending_irq() {
+            let _ = self.irq_evt.trigger();
+        }
+        base::info!(
+            "[silicavm-adsp] PAS auth_and_reset(pas_id=1) -> queued IPCC handover(3,4) + ready(3,5) (pending={})",
+            self.ipcc.has_pending_irq()
+        );
+    }
+}
+
+impl BusDevice for IpccGlinkAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.ipcc.debug_label().to_string()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let width = width_from_len(data.len());
+        let val = self.ipcc.read(info.offset, width);
+        write_le_value(val, data);
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let width = width_from_len(data.len());
+        let val = read_le_value(data);
+        self.ipcc.write(info.offset, width, val);
+        if let Some((client, signal)) = self.ipcc.take_sent_doorbell() {
+            let mut wrote = false;
+            if client == IPCC_CLIENT_LPASS && signal == IPCC_SIGNAL_GLINK {
+                let mem = &self.mem;
+                let prev_qmi = self.hub.total_qmi_reqs;
+                let prev_gpr = self.hub.total_gpr_reqs;
+                wrote = self.hub.pump(
+                    SM8750_ADSP_GLINK_DESC_PA,
+                    SM8750_ADSP_GLINK_TX_FIFO_PA,
+                    SM8750_ADSP_GLINK_RX_FIFO_PA,
+                    SMEM_ADSP_GLINK_FIFO_SIZE,
+                    &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
+                    &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
+                );
+                if wrote {
+                    self.ipcc.queue_recv(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
+                }
+                if self.hub.total_qmi_reqs > prev_qmi || self.hub.total_gpr_reqs > prev_gpr {
+                    for trace in self.hub.take_qmi_traces() {
+                        base::info!(
+                            "[silicavm-glink] (qmi={} gpr={}): {}",
+                            self.hub.total_qmi_reqs,
+                            self.hub.total_gpr_reqs,
+                            trace
+                        );
+                    }
+                }
+            }
+            if self.log_budget > 0 {
+                self.log_budget -= 1;
+                let mut desc = [0u8; 16];
+                let _ = self
+                    .mem
+                    .read_exact_at_addr(&mut desc, GuestAddress(SM8750_ADSP_GLINK_DESC_PA));
+                let w0 = u32::from_le_bytes(desc[0..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+                let w2 = u32::from_le_bytes(desc[8..12].try_into().unwrap());
+                let w3 = u32::from_le_bytes(desc[12..16].try_into().unwrap());
+                base::info!(
+                    "[silicavm-ipcc] guest doorbell client={} signal={} wrote={} pending={} qmi_reqs={} desc=[tx:{}/{} rx:{}/{}]",
+                    client,
+                    signal,
+                    wrote,
+                    self.ipcc.has_pending_irq(),
+                    self.hub.total_qmi_reqs,
+                    w0,
+                    w1,
+                    w2,
+                    w3
+                );
+            }
+        }
+        // Re-assert level SPI whenever an enabled signal is pending (including right when
+        // `qcom_glink_smem_register` calls `enable_irq()` -> `IPCC_REG_RECV_SIGNAL_ENABLE`).
+        if self.ipcc.has_pending_irq() {
+            let _ = self.irq_evt.trigger();
+        }
+    }
+}
+
+impl Suspendable for IpccGlinkAdapter {
     fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
         AnySnapshot::to_any(())
     }
@@ -1026,12 +1215,13 @@ impl AdrenoGpuAdapter {
         let min_va = pages.first().map(|p| p.0).unwrap_or(0);
         let max_va = pages.last().map(|p| p.0 + p.2).unwrap_or(0);
 
-        // Ensure any mapped SVM pages (< non_svm_base) have 1:1 host mappings
+        // Ensure any mapped SVM pages (`< non_svm_base` or high 39-bit SVM `>= 0x50_0000_0000`)
+        // have 1:1 host mappings.
         let non_svm_base = mirror.non_svm_base();
         let mut svm_run_start: Option<u64> = None;
         let mut svm_run_end: u64 = 0;
         for &(va, _pa, sz, _wr) in &pages {
-            if va < non_svm_base {
+            if va < non_svm_base || va >= 0x50_0000_0000 {
                 match svm_run_start {
                     Some(_) if va == svm_run_end => {
                         svm_run_end = va + sz;
@@ -1055,6 +1245,8 @@ impl AdrenoGpuAdapter {
         // Sync guest RAM -> host GPU mirror and snapshot writable pages for exact diff-only writeback
         let mut synced_in = 0usize;
         let mut missed = 0usize;
+        let mut min_miss_va = u64::MAX;
+        let mut max_miss_va = 0u64;
         let mut wr_entries: Vec<(u64, u64, usize, usize)> = Vec::new();
         pre_exec_snap.clear();
         for &(va, pa, sz, wr) in &pages {
@@ -1070,6 +1262,8 @@ impl AdrenoGpuAdapter {
                 }
             } else {
                 missed += 1;
+                min_miss_va = min_miss_va.min(va);
+                max_miss_va = max_miss_va.max(va + sz);
             }
         }
 
@@ -1085,7 +1279,7 @@ impl AdrenoGpuAdapter {
             .execute_ibs_for_ctx((pt_ttbr0, ctxt_id), ctx_flags, &host_ibs, min_va, max_va, 2500)
             .map_err(|e| {
                 format!(
-                    "host GPU execute_ibs failed (ttbr0={pt_ttbr0:#x} ctxt={ctxt_id} flags={ctx_flags:#x} ib0={ib0:#x} miss={missed}): {e}"
+                    "host GPU execute_ibs failed (ttbr0={pt_ttbr0:#x} ctxt={ctxt_id} flags={ctx_flags:#x} ib0={ib0:#x} miss={missed} miss_va={min_miss_va:#x}..{max_miss_va:#x}): {e}"
                 )
             })?;
 
@@ -1342,7 +1536,11 @@ struct GeniI2cAdapter {
 
 impl GeniI2cAdapter {
     fn new(inner: Sm8750GeniI2c, mem: GuestMemory, irq_evt: IrqEdgeEvent) -> Self {
-        Self { inner, mem, irq_evt }
+        Self {
+            inner,
+            mem,
+            irq_evt,
+        }
     }
 }
 
@@ -1371,7 +1569,7 @@ impl BusDevice for GeniI2cAdapter {
                     gpa,
                     len,
                 } => {
-                    let mut buf = vec![0u8; len.min(4096)];
+                    let mut buf = vec![0u8; len.min(65536)];
                     let _ = self.mem.read_exact_at_addr(&mut buf, GuestAddress(gpa));
                     self.inner.complete_dma_tx(slave_addr, &buf);
                 }
@@ -1380,13 +1578,13 @@ impl BusDevice for GeniI2cAdapter {
                     gpa,
                     len,
                 } => {
-                    if let Some(rx) = self.inner.complete_dma_rx(slave_addr, len.min(4096)) {
+                    if let Some(rx) = self.inner.complete_dma_rx(slave_addr, len.min(65536)) {
                         let _ = self.mem.write_all_at_addr(&rx, GuestAddress(gpa));
                     }
                 }
             }
         }
-        if self.inner.irq_pending() {
+        if self.inner.take_irq_pulse() {
             let _ = self.irq_evt.trigger();
         }
     }
@@ -1546,11 +1744,19 @@ pub fn register_platform_devices(
 
     match platform.as_str() {
         "qcom-sm8750" => {
+            let shared_ipcc: Arc<std::sync::Mutex<Option<Arc<Mutex<IpccGlinkAdapter>>>>> =
+                Arc::new(std::sync::Mutex::new(None));
+
             let (uart_spi, uart_evt) =
                 allocate_edge_spi(irq_chip, system_allocator, "sm8750-geni-uart")?;
             ALLOCATED_UART_SPI.store(uart_spi, Ordering::SeqCst);
 
-            let uart = GeniUartAdapter::new(SM8750_GENI_UART_BASE, mem.clone(), Some(uart_evt));
+            let uart = GeniUartAdapter::new(
+                SM8750_GENI_UART_BASE,
+                mem.clone(),
+                Some(uart_evt),
+                Arc::clone(&shared_ipcc),
+            );
             let uart_range = uart.inner.mmio_range();
             mmio_bus
                 .insert(Arc::new(Mutex::new(uart)), uart_range.base, uart_range.size)
@@ -1600,14 +1806,9 @@ pub fn register_platform_devices(
                 allocate_edge_spi(irq_chip, system_allocator, "sm8750-ufs-ice")?;
             ALLOCATED_UFS_SPI.store(ufs_spi, Ordering::SeqCst);
 
+            let ident = SyntheticIdentity::from_env();
             let mut ufs = Sm8750UfsIceStub::new(SM8750_UFSHC_BASE);
-            if let Ok(seed_str) = std::env::var("SILICAVM_SEED") {
-                if let Ok(seed) = seed_str.trim().parse::<u64>() {
-                    let oem = std::env::var("SILICAVM_OEM").unwrap_or_else(|_| "sony".to_string());
-                    let ident = SyntheticIdentity::from_seed(seed, &oem);
-                    ufs.set_serial(ident.ufs_serial_hex);
-                }
-            }
+            ufs.set_serial(ident.ufs_serial_hex.clone());
             if let Ok(lun0_path) = std::env::var("SILICAVM_UFS_LUN0") {
                 let p = lun0_path.trim();
                 if !p.is_empty() {
@@ -1689,11 +1890,7 @@ pub fn register_platform_devices(
                 .map_err(|e| format!("failed to insert sm8750-msm-imem: {e}"))?;
 
             // Populate authentic SMEM v12 table (`soc_id=618`, `SM8750`) in reserved guest RAM
-            let smem_seed: u64 = std::env::var("SILICAVM_SEED")
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(1);
-            let smem_img = build_sm8750_smem_image((0x511c_0000u32).wrapping_add(smem_seed as u32));
+            let smem_img = build_sm8750_smem_image(ident.smem_serial_num());
             match mem.write_all_at_addr(&smem_img, GuestAddress(SM8750_SMEM_GUEST_ADDR)) {
                 Ok(()) => base::info!(
                     "SilicaVM: populated SMEM v12 table at guest PA {:#x} ({} KiB, soc_id=618 SM8750)",
@@ -1860,6 +2057,41 @@ pub fn register_platform_devices(
                 )
                 .map_err(|e| format!("failed to insert sm8750-geni-i2c0: {e}"))?;
 
+            // Register SM8750 ADSP PAS register aperture (`0x0300_0000`, 64 KiB) +
+            // Qualcomm IPCC v1 (`0x0040_6000`) + GLINK-SMEM (`IPCRTR`) +
+            // QRTR Qualcomm Sensor Hub (`SNS_CLIENT_SVC` = 400) with zero virtio traces.
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(ScratchMmioDevice::new(
+                        "sm8750-adsp-pas-regs",
+                        0x1_0000,
+                    ))),
+                    0x0300_0000,
+                    0x1_0000,
+                )
+                .map_err(|e| format!("failed to insert sm8750-adsp-pas-regs: {e}"))?;
+
+            let (ipcc_spi, ipcc_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "sm8750-ipcc")?;
+            ALLOCATED_IPCC_SPI.store(ipcc_spi, Ordering::SeqCst);
+            let ipcc = Sm8750Ipcc::new(SM8750_IPCC_BASE, SM8750_IPCC_SIZE);
+            let ipcc_range = ipcc.mmio_range();
+            let ipcc_adapter = Arc::new(Mutex::new(IpccGlinkAdapter::new(
+                ipcc,
+                mem.clone(),
+                ipcc_evt,
+            )));
+            if let Ok(mut slot) = shared_ipcc.lock() {
+                *slot = Some(Arc::clone(&ipcc_adapter));
+            }
+            mmio_bus
+                .insert(
+                    Arc::clone(&ipcc_adapter) as Arc<Mutex<dyn BusDevice>>,
+                    ipcc_range.base,
+                    ipcc_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-ipcc: {e}"))?;
+
             // Install Gunyah in-RAM __arm_smccc_smc -> GENI MMIO mailbox trampoline
             // (keeps 100% of UFS disk / AVB 2.0 / dm-verity / SELinux untouched stock).
             match install_gunyah_smc_bridge(mem) {
@@ -1944,6 +2176,167 @@ pub fn register_platform_devices(
     }
 }
 
+/// Build an uncompressed `newc` (`070701`) CPIO entry with 4-byte alignment padding.
+fn append_newc_cpio_entry(out: &mut Vec<u8>, ino: u32, mode: u32, name: &str, data: &[u8]) {
+    let namesize = name.len() + 1; // includes trailing NUL
+    let hdr = format!(
+        "070701{ino:08x}{mode:08x}00000000000000000000000100000000{:08x}00000000000000000000000000000000{namesize:08x}00000000",
+        data.len() as u32
+    );
+    out.extend_from_slice(hdr.as_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+/// Wrap raw CPIO bytes in a self-contained LZ4-legacy (`0x184c2102`) literal-only stream
+/// so Linux `unpack_to_rootfs` seamlessly appends it after concatenated LZ4-legacy ramdisks.
+fn wrap_lz4_legacy_literal_archive(raw: &[u8]) -> Vec<u8> {
+    let mut blk = Vec::with_capacity(raw.len() + 16);
+    let n = raw.len();
+    if n < 15 {
+        blk.push((n as u8) << 4);
+    } else {
+        blk.push(0xf0);
+        let mut rem = n - 15;
+        while rem >= 255 {
+            blk.push(255);
+            rem -= 255;
+        }
+        blk.push(rem as u8);
+    }
+    blk.extend_from_slice(raw);
+
+    let mut out = Vec::with_capacity(8 + blk.len());
+    out.extend_from_slice(&[0x02, 0x21, 0x4c, 0x18]); // LZ4 legacy magic
+    out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+    out.extend_from_slice(&blk);
+    out
+}
+
+/// Optional bring-up-only (`SILICAVM_BRINGUP_LOGCAT=1`) in-RAM debug ramdisk overlay.
+///
+/// Injects `/force_debuggable` and `/adb_debug.prop` (`ro.debuggable=1`) right before the
+/// `#BOOTCONFIG\n` trailer (preserving & updating bootconfig checksums) without touching a
+/// single byte of the guest's UFS stock ROM or SELinux policy. Completely inactive (no-op)
+/// in stealth/production mode.
+pub fn maybe_inject_bringup_debug_ramdisk(
+    mem: &GuestMemory,
+    initrd_addr: GuestAddress,
+    initrd_size: usize,
+    max_size: usize,
+) -> Result<usize, String> {
+    let enabled = std::env::var("SILICAVM_BRINGUP_LOGCAT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !enabled || initrd_size < 20 {
+        return Ok(initrd_size);
+    }
+
+    const BC_MAGIC: &[u8; 12] = b"#BOOTCONFIG\n";
+    let mut head = [0u8; 4];
+    mem.read_exact_at_addr(&mut head, initrd_addr)
+        .map_err(|e| format!("failed to read initrd header: {e}"))?;
+    let is_lz4_legacy = head == [0x02, 0x21, 0x4c, 0x18];
+
+    let mut tail = [0u8; 20];
+    let tail_addr = initrd_addr
+        .checked_add((initrd_size - 20) as u64)
+        .ok_or_else(|| "initrd tail address overflow".to_string())?;
+    mem.read_exact_at_addr(&mut tail, tail_addr)
+        .map_err(|e| format!("failed to read initrd tail: {e}"))?;
+
+    let (cpio_end, existing_bc) = if &tail[8..20] == BC_MAGIC {
+        let bc_len = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]) as usize;
+        if bc_len + 20 > initrd_size {
+            return Err(format!("invalid bootconfig size {bc_len} > initrd_size {initrd_size}"));
+        }
+        let bc_start = initrd_size - 20 - bc_len;
+        let mut bc_bytes = vec![0u8; bc_len];
+        let bc_addr = initrd_addr
+            .checked_add(bc_start as u64)
+            .ok_or_else(|| "bootconfig address overflow".to_string())?;
+        mem.read_exact_at_addr(&mut bc_bytes, bc_addr)
+            .map_err(|e| format!("failed to read bootconfig: {e}"))?;
+        (bc_start, Some(bc_bytes))
+    } else {
+        (initrd_size, None)
+    };
+
+    let mut cpio_raw = Vec::with_capacity(512);
+    append_newc_cpio_entry(&mut cpio_raw, 1, 0o100644, "force_debuggable", b"");
+    append_newc_cpio_entry(
+        &mut cpio_raw,
+        2,
+        0o100644,
+        "adb_debug.prop",
+        b"ro.debuggable=1\nro.adb.secure=0\nro.force.debuggable=1\n",
+    );
+    append_newc_cpio_entry(&mut cpio_raw, 0, 0, "TRAILER!!!", b"");
+
+    let mut patch = Vec::with_capacity(1024);
+    if is_lz4_legacy {
+        // Concatenate directly as a sibling LZ4-legacy stream (no leading zero padding,
+        // matching how vendor_ramdisk + init_boot_ramdisk are concatenated in Android GKI).
+        patch.extend_from_slice(&wrap_lz4_legacy_literal_archive(&cpio_raw));
+        while (cpio_end + patch.len()) % 4 != 0 {
+            patch.push(0);
+        }
+    } else {
+        let pad = (4 - (cpio_end % 4)) % 4;
+        patch.resize(pad, 0u8);
+        patch.extend_from_slice(&cpio_raw);
+    }
+
+    if let Some(bc_bytes) = existing_bc {
+        let bc_text = String::from_utf8_lossy(&bc_bytes);
+        let mut new_bc = String::with_capacity(bc_bytes.len() + 64);
+        for line in bc_text.trim_end_matches('\0').lines() {
+            if line.trim().starts_with("androidboot.serialconsole") {
+                continue;
+            }
+            new_bc.push_str(line);
+            new_bc.push('\n');
+        }
+        let mut new_bc_bytes = new_bc.into_bytes();
+        while new_bc_bytes.len() % 4 != 0 {
+            new_bc_bytes.push(0);
+        }
+        let bc_len = new_bc_bytes.len() as u32;
+        let bc_csum: u32 = new_bc_bytes.iter().fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)));
+        patch.extend_from_slice(&new_bc_bytes);
+        patch.extend_from_slice(&bc_len.to_le_bytes());
+        patch.extend_from_slice(&bc_csum.to_le_bytes());
+        patch.extend_from_slice(BC_MAGIC);
+    }
+
+    let new_total = cpio_end + patch.len();
+    if new_total > max_size {
+        return Err(format!(
+            "bringup debug ramdisk ({new_total} B) exceeds initrd_max_size ({max_size} B)"
+        ));
+    }
+    let write_addr = initrd_addr
+        .checked_add(cpio_end as u64)
+        .ok_or_else(|| "initrd patch address overflow".to_string())?;
+    mem.write_all_at_addr(&patch, write_addr)
+        .map_err(|e| format!("failed to write bringup debug ramdisk: {e}"))?;
+
+    base::info!(
+        "SilicaVM: injected in-RAM bring-up debug ramdisk (/force_debuggable + /adb_debug.prop, lz4_legacy={}, initrd {} -> {} bytes, UFS untouched)",
+        is_lz4_legacy,
+        initrd_size,
+        new_total
+    );
+    Ok(new_total)
+}
+
 /// Sanitize (and optionally merge with an authentic OEM DTB) the emitted FDT
 /// before `crosvm` writes it into guest RAM. Fails closed if any virtualization
 /// marker survives the stealth audit.
@@ -2006,30 +2399,52 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
         if i2c0_spi != u32::MAX {
             blob.inject_qcom_sm8750_touch_i2c(i2c0_spi);
         }
+        let ipcc_spi = ALLOCATED_IPCC_SPI.load(Ordering::SeqCst);
+        if ipcc_spi != u32::MAX {
+            blob.inject_qcom_sm8750_ipcc_glink(ipcc_spi);
+        }
     }
 
     let mut cfg = StealthConfig::default();
-    cfg.keep_bringup_console = std::env::var("SILICAVM_BRINGUP_CONSOLE")
+    let bringup_logcat = std::env::var("SILICAVM_BRINGUP_LOGCAT")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-
-    if let Ok(serial) = std::env::var("SILICAVM_SERIAL") {
-        if !serial.trim().is_empty() {
-            cfg.serial_number = serial.trim().to_string();
-        }
-    } else if let Ok(seed_str) = std::env::var("SILICAVM_SEED") {
-        if let Ok(seed) = seed_str.trim().parse::<u64>() {
-            let oem = std::env::var("SILICAVM_OEM").unwrap_or_else(|_| "sony".to_string());
-            let ident = SyntheticIdentity::from_seed(seed, &oem);
-            base::info!(
-                "SilicaVM: derived synthetic identity (oem={}, serial={}, wifi_mac={})",
-                oem,
-                ident.serial_number,
-                SyntheticIdentity::format_mac(ident.wifi_mac)
-            );
-            cfg.serial_number = ident.serial_number;
-        }
+    cfg.keep_bringup_console = bringup_logcat
+        || std::env::var("SILICAVM_BRINGUP_CONSOLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    if bringup_logcat {
+        // Only in explicit bring-up logcat mode: unlock AVB debug ramdisk gate so
+        // stock Android 17 `init` loads `/debug_ramdisk/adb_debug.prop` (`ro.debuggable=1`)
+        // and starts `service console` on `/dev/console` (`ttyAMA0`) with SELinux Enforcing.
+        cfg.vbmeta_device_state = "unlocked".to_string();
+        cfg.verified_boot_state = "orange".to_string();
+        cfg.extra_bootargs
+            .retain(|a| a != "androidboot.flash.locked=1");
+        cfg.extra_bootargs
+            .push("androidboot.flash.locked=0".to_string());
+        cfg.extra_bootargs
+            .push("androidboot.serialconsole=1".to_string());
     }
+
+    let ident = SyntheticIdentity::from_env();
+    let wifi_mac_str = SyntheticIdentity::format_mac(ident.wifi_mac);
+    let bt_mac_str = SyntheticIdentity::format_mac(ident.bt_mac);
+    base::info!(
+        "SilicaVM: container identity (seed={}, serial={}, ufs_serial={}, wifi_mac={}, bt_mac={}, imei={}, android_id={})",
+        ident.seed,
+        ident.serial_number,
+        ident.ufs_serial_hex,
+        wifi_mac_str,
+        bt_mac_str,
+        ident.imei,
+        ident.android_id,
+    );
+    cfg.serial_number = ident.serial_number;
+    cfg.extra_bootargs
+        .push(format!("androidboot.wifimacaddr={wifi_mac_str}"));
+    cfg.extra_bootargs
+        .push(format!("androidboot.btmacaddr={bt_mac_str}"));
     if platform == "qcom-sm8750" {
         cfg.extra_bootargs
             .push("msm_drm.dsi_display0=qcom,mdss_dsi_sim_video:".to_string());

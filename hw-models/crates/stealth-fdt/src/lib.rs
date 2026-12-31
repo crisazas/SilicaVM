@@ -578,12 +578,14 @@ impl FdtBlob {
                 soc.children.push(reg);
             }
         }
-        // Dedicated toggleable regulators for Adreno 830 CX/GX GDSCs (must NOT be
-        // `regulator-always-on`, otherwise `regulator_disable()` skips
-        // `REGULATOR_EVENT_DISABLE` and `kgsl_pwrctrl_enable_cx_gdsc()` times out).
-        for (node_name, reg_name, uv, ph) in [
-            ("gpu-cx-gdsc", "gpu_cc_cx_gdsc", 800_000u32, PHANDLE_GPU_CX_GDSC),
-            ("gpu-gx-gdsc", "gpu_cc_gx_gdsc", 800_000u32, PHANDLE_GPU_GX_GDSC),
+        // Dedicated GPIO-backed toggleable regulators for Adreno 830 CX/GX GDSCs.
+        // Binding an unused `qcom,sun-tlmm` GPIO ensures `regulator-fixed` gets a real
+        // `ena_pin`, so `regulator_disable()` emits `REGULATOR_EVENT_DISABLE` (`0x80`)
+        // and `kgsl_cx_gdsc_event()` immediately calls `complete_all(&cx_gdsc_gate)`
+        // (eliminating the 5.0-second `GPU CX wait timeout` stalls).
+        for (node_name, reg_name, uv, ph, gpio_pin) in [
+            ("gpu-cx-gdsc", "gpu_cc_cx_gdsc", 800_000u32, PHANDLE_GPU_CX_GDSC, 99u32),
+            ("gpu-gx-gdsc", "gpu_cc_gx_gdsc", 800_000u32, PHANDLE_GPU_GX_GDSC, 97u32),
         ] {
             if soc.child(node_name).is_none() {
                 let mut reg = FdtNode::new(node_name);
@@ -591,6 +593,9 @@ impl FdtBlob {
                 reg.set_prop_str("regulator-name", reg_name);
                 reg.set_prop_u32_cells("regulator-min-microvolt", &[uv]);
                 reg.set_prop_u32_cells("regulator-max-microvolt", &[uv]);
+                reg.set_prop_u32_cells("gpio", &[PHANDLE_SUN_TLMM, gpio_pin, 0]);
+                reg.properties
+                    .insert("enable-active-high".to_string(), Vec::new());
                 reg.set_prop_u32_cells("phandle", &[ph]);
                 soc.children.push(reg);
             }
@@ -858,9 +863,8 @@ impl FdtBlob {
                 b"gmu_clk\0cxo_clk\0axi_clk\0memnoc_clk\0ahb_clk\0hub_clk\0".to_vec(),
             );
             gmu.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 6]);
-            // Omit `vddcx-supply` / `vdd-supply` so `kgsl_pwrctrl_init` leaves `cx_gdsc == NULL`
-            // (a GPIO-less `regulator-fixed` has `ops->disable == NULL` and never fires
-            // `REGULATOR_EVENT_DISABLE`, which would otherwise stall `cx_gdsc_gate`).
+            gmu.set_prop_u32_cells("vddcx-supply", &[PHANDLE_GPU_CX_GDSC]);
+            gmu.set_prop_u32_cells("vdd-supply", &[PHANDLE_GPU_GX_GDSC]);
             gmu.set_prop_u32_cells("iommus", &[PHANDLE_KGSL_SMMU, 5, 0]);
             gmu.set_prop_u32_cells("qcom,gmu-freq-table", &[0x1dcd_6500, 0x40, 0x26be_3680, 0x80]);
             gmu.set_prop_u32_cells("qcom,gmu-perf-ddr-bw", &[0x5caf6a]);
@@ -874,6 +878,7 @@ impl FdtBlob {
             smmu.set_prop_str("compatible", "qcom,kgsl-smmu-v2");
             // `kgsl_iommu_bind` parses `reg` via `of_property_read_u32_array(np, "reg", reg, 2)`
             smmu.set_prop_u32_cells("reg", &[0x03da_0000, 0x40000]);
+            smmu.set_prop_u32_cells("vddcx-supply", &[PHANDLE_GPU_CX_GDSC]);
             smmu.set_prop_str("status", "okay");
             for (sid, cb_name) in [(0u32, "gfx3d_user"), (1u32, "gfx3d_lpac"), (2u32, "gfx3d_secure")]
             {
@@ -1141,7 +1146,12 @@ impl FdtBlob {
             );
             mdp.set_prop_u32_cells("qcom,sde-mixer-off", &[0x45000, 0x46000]);
             mdp.set_prop_u32_cells("qcom,sde-mixer-size", &[0x400]);
-            mdp.set_prop_u32_cells("qcom,sde-mixer-blendstages", &[11]);
+            // Expose 1 hardware blendstage (keeping all 8 authentic VIG+DMA SSPPs intact so
+            // Qualcomm SDM `ResourceImpl::GetScaleLutConfig` probes cleanly): single-layer
+            // screens scan out directly, while multi-layer Android UI (Wallpaper + SetupWizard +
+            // StatusBar + NavBar) automatically composites on the native Adreno 830 into one
+            // complete 1080x2340 UBWC v5.0 framebuffer for tear-free double-buffered scanout.
+            mdp.set_prop_u32_cells("qcom,sde-mixer-blendstages", &[1]);
             mdp.set_prop_u32_cells("qcom,sde-mixer-linewidth", &[0xa00]);
             mdp.properties.insert(
                 "qcom,sde-mixer-display-pref".to_string(),
@@ -1152,10 +1162,7 @@ impl FdtBlob {
                 b"none\0none\0".to_vec(),
             );
             mdp.set_prop_u32_cells("qcom,sde-mixer-pair-mask", &[2, 1]);
-            mdp.set_prop_u32_cells(
-                "qcom,sde-mixer-blend-op-off",
-                &[0x40, 0x70, 0xa0, 0xd0, 0x100, 0x130, 0x160, 0x190, 0x1c0, 0x1f0, 0x220],
-            );
+            mdp.set_prop_u32_cells("qcom,sde-mixer-blend-op-off", &[0x40]);
             mdp.set_prop_u32_cells("qcom,sde-pp-off", &[0x6a000, 0x6b000]);
             mdp.set_prop_u32_cells("qcom,sde-pp-size", &[0x2c]);
             mdp.set_prop_u32_cells("qcom,sde-pp-slave", &[0, 0]);
@@ -1366,6 +1373,7 @@ impl FdtBlob {
     /// SM8750 TLMM GPIO 13) for zero-virtio stealth touch input bridged from the host.
     pub fn inject_qcom_sm8750_touch_i2c(&mut self, i2c_spi: u32) {
         const PHANDLE_UFS_CLK: u32 = 0x5001;
+        const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
         const PHANDLE_SUN_TLMM: u32 = 0x5017;
         let soc = self.root.ensure_child_mut("soc");
         if soc.child("qcom,qupv3_1_geni_se@ac0000").is_some() {
@@ -1380,6 +1388,7 @@ impl FdtBlob {
         qup.properties
             .insert("clock-names".to_string(), b"m-ahb\0s-ahb\0".to_vec());
         qup.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK, PHANDLE_UFS_CLK]);
+        qup.properties.insert("dma-coherent".to_string(), Vec::new());
         qup.set_prop_str("status", "okay");
 
         let mut i2c = FdtNode::new("i2c@a80000");
@@ -1392,12 +1401,15 @@ impl FdtBlob {
             .insert("clock-names".to_string(), b"se-clk\0se\0".to_vec());
         i2c.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK, PHANDLE_UFS_CLK]);
         i2c.set_prop_u32_cells("clock-frequency", &[400_000]);
+        i2c.properties.insert("dma-coherent".to_string(), Vec::new());
         i2c.set_prop_str("qcom,i2c-touch-active", "atmel,maxtouch");
         i2c.set_prop_str("status", "okay");
 
         let mut touch = FdtNode::new("atmel_mxt_ts@4a");
         touch.set_prop_str("compatible", "atmel,maxtouch");
         touch.set_prop_u32_cells("reg", &[0x4a]);
+        touch.set_prop_u32_cells("vdda-supply", &[PHANDLE_UFS_REG_1P8]);
+        touch.set_prop_u32_cells("vdd-supply", &[PHANDLE_UFS_REG_1P8]);
         touch.set_prop_u32_cells("interrupt-parent", &[PHANDLE_SUN_TLMM]);
         touch.set_prop_u32_cells("interrupts", &[13, 1]);
         touch.set_prop_u32_cells("irq-gpios", &[PHANDLE_SUN_TLMM, 13, 0]);
@@ -1405,8 +1417,341 @@ impl FdtBlob {
         touch.set_prop_str("status", "okay");
 
         i2c.children.push(touch);
+
+        // Native Cirrus Logic CS40L25A haptics controller (`cirrus_cs40l2x.ko`) on the same
+        // GENI I2C0 bus so `/sys/class/leds/cs40l25:vibrator/device` binds cleanly and
+        // `vendor.vibrator.cs40l25` (`IVibrator/default`) never crashes or stalls `system_server`.
+        let mut vib = FdtNode::new("cs40l25a@40");
+        vib.set_prop_str("compatible", "cirrus,cs40l25a");
+        vib.set_prop_u32_cells("reg", &[0x40]);
+        vib.set_prop_u32_cells("VA-supply", &[PHANDLE_UFS_REG_1P8]);
+        vib.set_prop_u32_cells("VP-supply", &[PHANDLE_UFS_REG_1P8]);
+        vib.set_prop_u32_cells("cirrus,fw-id-remap", &[0x0014_00d0]);
+        vib.set_prop_u32_cells("cirrus,boost-ind-nanohenry", &[1000]);
+        vib.set_prop_u32_cells("cirrus,boost-cap-microfarad", &[15]);
+        vib.set_prop_u32_cells("cirrus,boost-ipk-milliamp", &[3500]);
+        vib.set_prop_u32_cells("cirrus,f0-default", &[0x002a_8000]);
+        vib.set_prop_u32_cells("cirrus,f0-min", &[0x0027_e000]);
+        vib.set_prop_u32_cells("cirrus,f0-max", &[0x002d_2000]);
+        vib.set_prop_u32_cells("cirrus,redc-default", &[0x0004_bf17]);
+        vib.set_prop_u32_cells("cirrus,redc-min", &[0x0004_1900]);
+        vib.set_prop_u32_cells("cirrus,redc-max", &[0x0005_4af6]);
+        vib.set_prop_u32_cells("reset-gpios", &[PHANDLE_SUN_TLMM, 6, 0]);
+        vib.set_prop_u32_cells("interrupt-parent", &[PHANDLE_SUN_TLMM]);
+        vib.set_prop_u32_cells("interrupts", &[66, 2]);
+        vib.set_prop_str("status", "okay");
+        i2c.children.push(vib);
+
         qup.children.push(i2c);
         soc.children.push(qup);
+    }
+
+    /// Inject SM8750 Qualcomm IPCC v1 doorbell controller (`qcom,ipcc@406000`),
+    /// `qcom,smp2p-adsp`, authentic `remoteproc-adsp@03000000` (`qcom,sun-adsp-pas`)
+    /// with child `glink-edge` (`IPCRTR` QRTR endpoint), and `qcom,msm-adsp-loader`
+    /// so stock `qcom_ipcc.ko`, `smp2p.ko`, `qcom_q6v5_pas.ko`, `qcom_glink_smem.ko`,
+    /// and `qrtr_smd.ko` bring up the native Qualcomm Sensor Hub (`SNS_CLIENT_SVC` = 400)
+    /// with zero virtio devices.
+    pub fn inject_qcom_sm8750_ipcc_glink(&mut self, ipcc_spi: u32) {
+        const PHANDLE_UFS_CLK: u32 = 0x5001;
+        const PHANDLE_IPCC: u32 = 0x5030;
+        const PHANDLE_ADSP_DTB_MEM: u32 = 0x5031;
+        const PHANDLE_ADSP_MEM: u32 = 0x5032;
+        const PHANDLE_SMP2P_ADSP_OUT: u32 = 0x5033;
+        const PHANDLE_ADSP_PAS: u32 = 0x5034;
+        const PHANDLE_STUB_CODEC: u32 = 0x5035;
+
+        // Reserve authentic SM8750 ADSP ELF + DTB carveout regions (`no-map`)
+        {
+            let resv = self.root.ensure_child_mut("reserved-memory");
+            if resv.child("q6_adsp_dtb_region@9a280000").is_none() {
+                let mut dtb_mem = FdtNode::new("q6_adsp_dtb_region@9a280000");
+                dtb_mem.set_prop_u64_cells("reg", &[0x9a28_0000, 0x0008_0000]);
+                dtb_mem.properties.insert("no-map".to_string(), Vec::new());
+                dtb_mem.set_prop_u32_cells("phandle", &[PHANDLE_ADSP_DTB_MEM]);
+                resv.children.push(dtb_mem);
+            }
+            if resv.child("adspslpi_region@9a300000").is_none() {
+                let mut adsp_mem = FdtNode::new("adspslpi_region@9a300000");
+                adsp_mem.set_prop_u64_cells("reg", &[0x9a30_0000, 0x03a8_0000]);
+                adsp_mem.properties.insert("no-map".to_string(), Vec::new());
+                adsp_mem.set_prop_u32_cells("phandle", &[PHANDLE_ADSP_MEM]);
+                resv.children.push(adsp_mem);
+            }
+        }
+
+        let soc = self.root.ensure_child_mut("soc");
+        if soc.child("qcom,ipcc@406000").is_none() {
+            let mut ipcc = FdtNode::new("qcom,ipcc@406000");
+            ipcc.set_prop_str("compatible", "qcom,ipcc");
+            ipcc.set_prop_u64_cells("reg", &[0x0040_6000, 0x1000]);
+            // Level-high (4) matches `qcom_ipcc.ko` + Gunyah `GH_IRQFD_LEVEL`
+            ipcc.set_prop_u32_cells("interrupts", &[0, ipcc_spi, 4]);
+            ipcc.properties
+                .insert("interrupt-controller".to_string(), Vec::new());
+            ipcc.set_prop_u32_cells("#interrupt-cells", &[3]);
+            ipcc.set_prop_u32_cells("#mbox-cells", &[2]);
+            ipcc.set_prop_u32_cells("phandle", &[PHANDLE_IPCC]);
+            ipcc.set_prop_str("status", "okay");
+            soc.children.push(ipcc);
+        }
+
+        if soc.child("qcom,smp2p-adsp").is_none() {
+            let mut smp2p = FdtNode::new("qcom,smp2p-adsp");
+            smp2p.set_prop_str("compatible", "qcom,smp2p");
+            smp2p.set_prop_u32_cells("qcom,smem", &[443, 429]);
+            smp2p.set_prop_u32_cells("interrupt-parent", &[PHANDLE_IPCC]);
+            smp2p.set_prop_u32_cells("interrupts", &[3, 2, 1]);
+            smp2p.set_prop_u32_cells("mboxes", &[PHANDLE_IPCC, 3, 2]);
+            smp2p.set_prop_u32_cells("qcom,local-pid", &[0]);
+            smp2p.set_prop_u32_cells("qcom,remote-pid", &[2]);
+            smp2p.set_prop_str("status", "okay");
+
+            let mut out = FdtNode::new("master-kernel");
+            out.set_prop_str("qcom,entry-name", "master-kernel");
+            out.set_prop_u32_cells("#qcom,smem-state-cells", &[1]);
+            out.set_prop_u32_cells("phandle", &[PHANDLE_SMP2P_ADSP_OUT]);
+            smp2p.children.push(out);
+
+            soc.children.push(smp2p);
+        }
+
+        if soc.child("remoteproc-adsp@03000000").is_none() {
+            let mut rproc = FdtNode::new("remoteproc-adsp@03000000");
+            rproc.set_prop_str("compatible", "qcom,sun-adsp-pas");
+            rproc.set_prop_u64_cells("reg", &[0x0300_0000, 0x1_0000]);
+            rproc.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            rproc.set_prop_str("clock-names", "xo");
+            rproc.properties.insert(
+                "firmware-name".to_string(),
+                b"adsp.mdt\0adsp_dtb.mdt\0".to_vec(),
+            );
+            rproc.set_prop_u32_cells("memory-region", &[PHANDLE_ADSP_MEM, PHANDLE_ADSP_DTB_MEM]);
+            // Disjoint IPCC signals on LPASS client 3:
+            //   0 = glink-edge, 2 = smp2p-adsp,
+            //   1 = wdog, 3 = fatal, 4 = handover, 5 = ready, 6 = stop-ack, 7 = shutdown-ack
+            rproc.set_prop_u32_cells(
+                "interrupts-extended",
+                &[
+                    PHANDLE_IPCC, 3, 1, 1,
+                    PHANDLE_IPCC, 3, 3, 1,
+                    PHANDLE_IPCC, 3, 4, 1,
+                    PHANDLE_IPCC, 3, 5, 1,
+                    PHANDLE_IPCC, 3, 6, 1,
+                    PHANDLE_IPCC, 3, 7, 1,
+                ],
+            );
+            rproc.properties.insert(
+                "interrupt-names".to_string(),
+                b"wdog\0fatal\0handover\0ready\0stop-ack\0shutdown-ack\0".to_vec(),
+            );
+            rproc.set_prop_u32_cells("qcom,smem-states", &[PHANDLE_SMP2P_ADSP_OUT, 0]);
+            rproc.set_prop_str("qcom,smem-state-names", "stop");
+            rproc.set_prop_u32_cells("phandle", &[PHANDLE_ADSP_PAS]);
+            rproc.set_prop_str("status", "okay");
+
+            let mut edge = FdtNode::new("glink-edge");
+            edge.set_prop_u32_cells("qcom,remote-pid", &[2]); // SMEM_HOST_ADSP
+            edge.set_prop_str("transport", "smem");
+            edge.set_prop_u32_cells("mboxes", &[PHANDLE_IPCC, 3, 0]);
+            edge.set_prop_str("mbox-names", "adsp_smem");
+            edge.set_prop_u32_cells("interrupt-parent", &[PHANDLE_IPCC]);
+            edge.set_prop_u32_cells("interrupts", &[3, 0, 1]);
+            edge.set_prop_str("label", "adsp");
+            edge.set_prop_str("qcom,glink-label", "lpass");
+
+            let mut qrtr = FdtNode::new("qcom,adsp_qrtr");
+            qrtr.set_prop_str("qcom,glink-channels", "IPCRTR");
+            qrtr.set_prop_u32_cells("qcom,net-id", &[2]);
+            qrtr.set_prop_u32_cells("qcom,intents", &[0x800, 16, 0x2000, 8, 0x4400, 4]);
+            qrtr.set_prop_u32_cells("qcom,no-wake-svc", &[0x190]);
+            edge.children.push(qrtr);
+
+            // AudioReach GPR bus (`adsp_apps`) -> `spf_core` + `audio-pkt` (`/dev/aud_pasthru_adsp`)
+            let mut gpr = FdtNode::new("qcom,gpr");
+            gpr.set_prop_str("compatible", "qcom,gpr");
+            gpr.set_prop_u32_cells("reg", &[2]); // GPR_DOMAIN_ID_ADSP = 2
+            gpr.set_prop_str("qcom,glink-channels", "adsp_apps");
+            gpr.set_prop_u32_cells("qcom,intents", &[0x400, 20]);
+            gpr.set_prop_u32_cells("#address-cells", &[1]);
+            gpr.set_prop_u32_cells("#size-cells", &[0]);
+            gpr.set_prop_str("status", "okay");
+
+            let mut spf = FdtNode::new("spf_core");
+            spf.set_prop_str("compatible", "qcom,spf_core");
+            spf.set_prop_u32_cells("reg", &[3]); // GPR_SVC_ADSP_CORE = 3
+            gpr.children.push(spf);
+
+            let mut audpkt = FdtNode::new("audio-pkt");
+            audpkt.set_prop_str("compatible", "qcom,audio-pkt");
+            audpkt.set_prop_u32_cells("reg", &[0x17]); // GPR_SVC_AUDIO_PKT = 23
+            audpkt.set_prop_str("qcom,audiopkt-ch-name", "apr_audio_svc");
+            gpr.children.push(audpkt);
+
+            edge.children.push(gpr);
+
+            // PMIC GLINK RPMSG channel (`PMIC_RTR_ADSP_APPS`) for `qti_pmic_glink.ko`
+            // + `qti_battery_charger.ko` (`/sys/class/qcom-battery` & `/sys/class/power_supply`).
+            let mut pmic_rpmsg = FdtNode::new("qcom,pmic_glink_rpmsg");
+            pmic_rpmsg.set_prop_str("qcom,glink-channels", "PMIC_RTR_ADSP_APPS");
+            edge.children.push(pmic_rpmsg);
+
+            rproc.children.push(edge);
+            soc.children.push(rproc);
+        }
+
+        if soc.child("qcom,pmic_glink").is_none() {
+            let mut pmic = FdtNode::new("qcom,pmic_glink");
+            pmic.set_prop_str("compatible", "qcom,qti-pmic-glink");
+            pmic.set_prop_str("qcom,pmic-glink-channel", "PMIC_RTR_ADSP_APPS");
+            pmic.set_prop_str("status", "okay");
+
+            let mut bc = FdtNode::new("qcom,battery_charger");
+            bc.set_prop_str("compatible", "qcom,battery-charger");
+            bc.set_prop_str("status", "okay");
+            pmic.children.push(bc);
+
+            soc.children.push(pmic);
+        }
+
+        if soc.child("qcom,msm-adsp-loader").is_none() {
+            let mut loader = FdtNode::new("qcom,msm-adsp-loader");
+            loader.set_prop_str("compatible", "qcom,adsp-loader");
+            loader.set_prop_u32_cells("qcom,rproc-handle", &[PHANDLE_ADSP_PAS]);
+            loader.set_prop_str("status", "okay");
+            soc.children.push(loader);
+        }
+
+        if soc.child("qcom,msm-adsp-notify").is_none() {
+            let mut notify = FdtNode::new("qcom,msm-adsp-notify");
+            notify.set_prop_str("compatible", "qcom,adsp-notify");
+            notify.set_prop_u32_cells("qcom,rproc-handle", &[PHANDLE_ADSP_PAS]);
+            notify.set_prop_str("status", "okay");
+            soc.children.push(notify);
+        }
+
+        if soc.child("spf_core_platform").is_none() {
+            let mut spf_plat = FdtNode::new("spf_core_platform");
+            spf_plat.set_prop_str("compatible", "qcom,spf-core-platform");
+            spf_plat.set_prop_str("status", "okay");
+            soc.children.push(spf_plat);
+        }
+
+        if soc.child("qcom,audio-pkt-core-platform").is_none() {
+            let mut ap_plat = FdtNode::new("qcom,audio-pkt-core-platform");
+            ap_plat.set_prop_str("compatible", "qcom,audio-pkt-core-platform");
+            ap_plat.set_prop_str("status", "okay");
+            soc.children.push(ap_plat);
+        }
+
+        // AudioReach DMA-BUF / ION memory bridge (`audpkt_ion_dlkm.ko`) exposing both
+        // `/dev/msm_audio_ion` (requires `qcom,smmu-enabled` + `qcom,smmu-version` + `iommus`
+        // pointing at a disabled `#iommu-cells = <2>` stub so Linux uses direct DMA with zero
+        // `-EPROBE_DEFER`) and `/dev/msm_audio_ion_cma` so `liblx-osal.so` (`ar_shmem_init`)
+        // and `gsl_shmem_alloc` succeed cleanly.
+        const PHANDLE_AUDIO_IOMMU_STUB: u32 = 0x503a;
+        if soc.child("audio-iommu-stub").is_none() {
+            let mut iommu = FdtNode::new("audio-iommu-stub");
+            iommu.set_prop_u32_cells("#iommu-cells", &[2]);
+            iommu.set_prop_u32_cells("phandle", &[PHANDLE_AUDIO_IOMMU_STUB]);
+            iommu.set_prop_str("status", "disabled");
+            soc.children.push(iommu);
+        }
+
+        if soc.child("qcom,msm-audio-ion").is_none() {
+            let mut aion = FdtNode::new("qcom,msm-audio-ion");
+            aion.set_prop_str("compatible", "qcom,msm-audio-ion");
+            aion.properties.insert("dma-coherent".to_string(), Vec::new());
+            aion.properties.insert("qcom,non-hyp-assign".to_string(), Vec::new());
+            aion.properties.insert("qcom,smmu-enabled".to_string(), Vec::new());
+            aion.set_prop_u32_cells("qcom,smmu-version", &[2]);
+            aion.set_prop_u64_cells("qcom,smmu-sid-mask", &[0x0f]);
+            aion.set_prop_u32_cells("iommus", &[PHANDLE_AUDIO_IOMMU_STUB, 0x1001, 0x80]);
+            aion.set_prop_str("status", "okay");
+            soc.children.push(aion);
+        }
+
+        if soc.child("qcom,msm-audio-ion-cma").is_none() {
+            let mut aion_cma = FdtNode::new("qcom,msm-audio-ion-cma");
+            aion_cma.set_prop_str("compatible", "qcom,msm-audio-ion-cma");
+            aion_cma.properties.insert("dma-coherent".to_string(), Vec::new());
+            aion_cma.properties.insert("qcom,non-hyp-assign".to_string(), Vec::new());
+            aion_cma.set_prop_str("status", "okay");
+            soc.children.push(aion_cma);
+        }
+
+        // Native SM8750 ALSA stub sound card (`stub_dlkm.ko` + `machine_dlkm.ko`)
+        // exposing `/dev/snd/controlC0`, `/proc/asound/cards`, and `/sys/kernel/snd_card/card_state`
+        // so `vendor.audio-hal-aidl` (`audiohalservice.qti`), `audioserver`, and `AudioService`
+        // initialize cleanly with zero virtio-snd traces.
+        if soc.child("qcom,msm-stub-codec").is_none() {
+            let mut stub_codec = FdtNode::new("qcom,msm-stub-codec");
+            stub_codec.set_prop_str("compatible", "qcom,msm-stub-codec");
+            stub_codec.set_prop_u32_cells("phandle", &[PHANDLE_STUB_CODEC]);
+            stub_codec.set_prop_str("status", "okay");
+            soc.children.push(stub_codec);
+        }
+
+        if soc.child("sound").is_none() {
+            let mut snd = FdtNode::new("sound");
+            snd.set_prop_str("compatible", "qcom,sun-asoc-snd-stub");
+            snd.set_prop_str("qcom,model", "sun-mtp-snd-card");
+            snd.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            snd.set_prop_str("clock-names", "lpass_audio_hw_vote");
+            snd.set_prop_u32_cells("asoc-codec", &[PHANDLE_STUB_CODEC]);
+            snd.set_prop_str("asoc-codec-names", "msm-stub-codec.1");
+            snd.set_prop_str("status", "okay");
+            soc.children.push(snd);
+        }
+
+        // Inject authentic Snapdragon 8 Elite (SM8750) 6+2 Oryon CPU topology (`/cpus/cpu-map`)
+        // so `cpu_topology[cpu].package_id` groups into 2 clusters (0..5 and 6..7) instead of
+        // 8 distinct single-CPU packages (which trips `machine_dlkm.ko`'s 4-cluster UBSAN bound).
+        if let Some(cpus) = self.root.child_mut("cpus") {
+            if cpus.child("cpu-map").is_none() {
+                const PHANDLE_CPU_BASE: u32 = 0x5040;
+                let mut cpu_phandles: Vec<u32> = Vec::new();
+                for child in &mut cpus.children {
+                    if child.name.starts_with("cpu@") {
+                        let ph = if let Some(raw) = child.properties.get("phandle") {
+                            if raw.len() == 4 {
+                                u32::from_be_bytes(raw.as_slice().try_into().unwrap())
+                            } else {
+                                let fresh = PHANDLE_CPU_BASE + cpu_phandles.len() as u32;
+                                child.set_prop_u32_cells("phandle", &[fresh]);
+                                fresh
+                            }
+                        } else {
+                            let fresh = PHANDLE_CPU_BASE + cpu_phandles.len() as u32;
+                            child.set_prop_u32_cells("phandle", &[fresh]);
+                            fresh
+                        };
+                        cpu_phandles.push(ph);
+                    }
+                }
+                if !cpu_phandles.is_empty() {
+                    let mut cpu_map = FdtNode::new("cpu-map");
+                    let split = if cpu_phandles.len() >= 8 { 6 } else { cpu_phandles.len() };
+                    let mut c0 = FdtNode::new("cluster0");
+                    for (idx, &ph) in cpu_phandles[..split].iter().enumerate() {
+                        let mut core = FdtNode::new(format!("core{idx}"));
+                        core.set_prop_u32_cells("cpu", &[ph]);
+                        c0.children.push(core);
+                    }
+                    cpu_map.children.push(c0);
+                    if split < cpu_phandles.len() {
+                        let mut c1 = FdtNode::new("cluster1");
+                        for (idx, &ph) in cpu_phandles[split..].iter().enumerate() {
+                            let mut core = FdtNode::new(format!("core{idx}"));
+                            core.set_prop_u32_cells("cpu", &[ph]);
+                            c1.children.push(core);
+                        }
+                        cpu_map.children.push(c1);
+                    }
+                    cpus.children.push(cpu_map);
+                }
+            }
+        }
     }
 
     /// Inject authentic SM8750 `/firmware` QSEE/SCM nodes (`qcom_scm`, `qtee_shmbridge`,
@@ -1570,6 +1915,8 @@ impl FdtBlob {
                     && !tok.starts_with("androidboot.verifiedbootstate=")
                     && !tok.starts_with("androidboot.vbmeta.device_state=")
                     && !tok.starts_with("androidboot.serialno=")
+                    && !(cfg.keep_bringup_console
+                        && (*tok == "console=ttynull" || tok.starts_with("console=ttyS0")))
                     && !(has_extra_earlycon && tok.starts_with("earlycon="))
             })
             .map(ToString::to_string)
@@ -1590,6 +1937,7 @@ impl FdtBlob {
             }
         }
         chosen.set_prop_str("bootargs", &kept_tokens.join(" "));
+        self.root.set_prop_str("serial-number", &cfg.serial_number);
 
         removed
     }

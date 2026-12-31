@@ -137,15 +137,22 @@ impl Sm8750MdssSde {
     }
 
     fn snapshot_active_plane(&mut self) {
-        let mut found: Option<(u64, u32)> = None;
+        // Select the largest active SSPP plane (area = width * height) so full-screen
+        // 1080x2340 frames always take precedence over auxiliary status/cursor pipes.
+        let mut best: Option<(u64, u32, u64)> = None;
         for &pbase in SSPP_BASES_SDE.iter().chain(SSPP_BASES.iter()) {
             let addr = self.regs.get(&(pbase + SSPP_SRC0_ADDR)).copied().unwrap_or(0);
             if addr != 0 {
-                found = Some((pbase, addr));
-                break;
+                let sz = self.regs.get(&(pbase + SSPP_SRC_SIZE)).copied().unwrap_or(0);
+                let w = u64::from(sz & 0xffff);
+                let h = u64::from((sz >> 16) & 0xffff);
+                let area = w.saturating_mul(h);
+                if best.map(|(_, _, best_area)| area > best_area).unwrap_or(true) {
+                    best = Some((pbase, addr, area));
+                }
             }
         }
-        let (pbase, iova) = found.unwrap_or((SSPP_BASES_SDE[0], 0));
+        let (pbase, iova) = best.map(|(b, a, _)| (b, a)).unwrap_or((SSPP_BASES_SDE[0], 0));
         let src_size = self.regs.get(&(pbase + SSPP_SRC_SIZE)).copied().unwrap_or(0);
         let width = (src_size & 0xffff) as u16;
         let height = ((src_size >> 16) & 0xffff) as u16;

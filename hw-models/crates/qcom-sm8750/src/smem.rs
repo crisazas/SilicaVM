@@ -15,7 +15,25 @@ pub const SM8750_SMEM_GUEST_ADDR: u64 = 0x8e00_0000;
 pub const SM8750_SMEM_SIZE: usize = 0x0020_0000; // 2 MiB
 
 const SMEM_GLOBAL_HOST: u16 = 0xfffe;
+const SMEM_HOST_APPS: u16 = 0;
+const SMEM_HOST_ADSP: u16 = 2;
 const SMEM_ITEM_HW_SW_BUILD_ID: u16 = 137;
+const SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR: u16 = 478;
+const SMEM_GLINK_NATIVE_XPRT_FIFO_0: u16 = 479;
+const SMEM_GLINK_NATIVE_XPRT_FIFO_1: u16 = 480;
+
+/// Fixed SMEM offsets for the pre-allocated APPS<->ADSP GLINK SMEM transport.
+pub const SMEM_ADSP_PART_OFFSET: usize = 0x40000;
+pub const SMEM_ADSP_PART_SIZE: u32 = 0x20000; // 128 KiB
+pub const SMEM_ADSP_GLINK_DESC_OFFSET: usize = SMEM_ADSP_PART_OFFSET + 32 + 16; // 0x40030 (32 bytes)
+pub const SMEM_ADSP_GLINK_TX_FIFO_OFFSET: usize = SMEM_ADSP_GLINK_DESC_OFFSET + 32 + 16; // 0x40060 (16 KiB)
+pub const SMEM_ADSP_GLINK_FIFO_SIZE: usize = 0x4000; // 16 KiB
+pub const SMEM_ADSP_GLINK_RX_FIFO_OFFSET: usize =
+    SMEM_ADSP_GLINK_TX_FIFO_OFFSET + SMEM_ADSP_GLINK_FIFO_SIZE + 16; // 0x44070 (16 KiB)
+
+pub const SM8750_ADSP_GLINK_DESC_PA: u64 = SM8750_SMEM_GUEST_ADDR + SMEM_ADSP_GLINK_DESC_OFFSET as u64;
+pub const SM8750_ADSP_GLINK_TX_FIFO_PA: u64 = SM8750_SMEM_GUEST_ADDR + SMEM_ADSP_GLINK_TX_FIFO_OFFSET as u64;
+pub const SM8750_ADSP_GLINK_RX_FIFO_PA: u64 = SM8750_SMEM_GUEST_ADDR + SMEM_ADSP_GLINK_RX_FIFO_OFFSET as u64;
 const SMEM_HEADER_MAGIC_PTABLE: &[u8; 4] = b"$TOC";
 const SMEM_PARTITION_MAGIC: &[u8; 4] = b"$PRT";
 const SMEM_VERSION_GLOBAL_MASTER: u32 = 0x000c_0000; // SMEM v12 (version 12 << 16)
@@ -138,23 +156,49 @@ pub fn build_sm8750_smem_image(serial_num: u32) -> Vec<u8> {
     mem[pe_off + 4..pe_off + 8].copy_from_slice(&(socinfo.len() as u32).to_le_bytes());
     mem[pe_off + 16..pe_off + 16 + socinfo.len()].copy_from_slice(&socinfo);
 
+    // 3b. Private SMEM v12 Partition (`$PRT`) for APPS (0) <-> ADSP (2) GLINK transport
+    //     Pre-allocates items 478 (32-byte FIFO descriptor), 479 (16 KiB TX FIFO),
+    //     and 480 (16 KiB RX FIFO) so `qcom_glink_smem.ko` binds immediately at fixed PAs.
+    let adsp_free_uncached = (SMEM_ADSP_GLINK_RX_FIFO_OFFSET + SMEM_ADSP_GLINK_FIFO_SIZE
+        - SMEM_ADSP_PART_OFFSET) as u32;
+    mem[SMEM_ADSP_PART_OFFSET..SMEM_ADSP_PART_OFFSET + 4].copy_from_slice(SMEM_PARTITION_MAGIC);
+    mem[SMEM_ADSP_PART_OFFSET + 4..SMEM_ADSP_PART_OFFSET + 6]
+        .copy_from_slice(&SMEM_HOST_APPS.to_le_bytes());
+    mem[SMEM_ADSP_PART_OFFSET + 6..SMEM_ADSP_PART_OFFSET + 8]
+        .copy_from_slice(&SMEM_HOST_ADSP.to_le_bytes());
+    mem[SMEM_ADSP_PART_OFFSET + 8..SMEM_ADSP_PART_OFFSET + 12]
+        .copy_from_slice(&SMEM_ADSP_PART_SIZE.to_le_bytes());
+    mem[SMEM_ADSP_PART_OFFSET + 12..SMEM_ADSP_PART_OFFSET + 16]
+        .copy_from_slice(&adsp_free_uncached.to_le_bytes());
+    mem[SMEM_ADSP_PART_OFFSET + 16..SMEM_ADSP_PART_OFFSET + 20]
+        .copy_from_slice(&SMEM_ADSP_PART_SIZE.to_le_bytes());
+
+    let write_priv_hdr = |buf: &mut [u8], hdr_off: usize, item: u16, size: u32| {
+        buf[hdr_off..hdr_off + 2].copy_from_slice(&0xa5a5u16.to_le_bytes());
+        buf[hdr_off + 2..hdr_off + 4].copy_from_slice(&item.to_le_bytes());
+        buf[hdr_off + 4..hdr_off + 8].copy_from_slice(&size.to_le_bytes());
+    };
+    write_priv_hdr(&mut mem, SMEM_ADSP_GLINK_DESC_OFFSET - 16, SMEM_GLINK_NATIVE_XPRT_DESCRIPTOR, 32);
+    write_priv_hdr(
+        &mut mem,
+        SMEM_ADSP_GLINK_TX_FIFO_OFFSET - 16,
+        SMEM_GLINK_NATIVE_XPRT_FIFO_0,
+        SMEM_ADSP_GLINK_FIFO_SIZE as u32,
+    );
+    write_priv_hdr(
+        &mut mem,
+        SMEM_ADSP_GLINK_RX_FIFO_OFFSET - 16,
+        SMEM_GLINK_NATIVE_XPRT_FIFO_1,
+        SMEM_ADSP_GLINK_FIFO_SIZE as u32,
+    );
+
     // 4. `struct smem_ptable` (`$TOC`) at the last 4 KiB page of SMEM (`SMEM_SIZE - 4096`)
-    //      0x00: magic[4] = "$TOC"
-    //      0x04: version (u32) = 1
-    //      0x08: num_entries (u32) = 1
-    //      0x0c: reserved[5] (20 bytes)
-    //      0x20: entry[0] (`struct smem_ptable_entry`, 32 bytes):
-    //        0x00: offset (u32) = 0x10000
-    //        0x04: size (u32)   = 0x20000
-    //        0x08: flags (u32)  = 0
-    //        0x0c: host0 (u16)  = 0xfffe
-    //        0x0e: host1 (u16)  = 0xfffe
-    //        0x10: cacheline (u32) = 64
-    //        0x14: reserved[3] (12 bytes)
+    //    entry[0]: Global partition (0xfffe / 0xfffe)
+    //    entry[1]: APPS<->ADSP GLINK partition (0 / 2)
     let ptable_off = SM8750_SMEM_SIZE - 4096;
     mem[ptable_off..ptable_off + 4].copy_from_slice(SMEM_HEADER_MAGIC_PTABLE);
     mem[ptable_off + 4..ptable_off + 8].copy_from_slice(&1u32.to_le_bytes());
-    mem[ptable_off + 8..ptable_off + 12].copy_from_slice(&1u32.to_le_bytes());
+    mem[ptable_off + 8..ptable_off + 12].copy_from_slice(&2u32.to_le_bytes());
 
     let e0 = ptable_off + 32;
     mem[e0..e0 + 4].copy_from_slice(&(part_off as u32).to_le_bytes());
@@ -163,6 +207,15 @@ pub fn build_sm8750_smem_image(serial_num: u32) -> Vec<u8> {
     mem[e0 + 12..e0 + 14].copy_from_slice(&SMEM_GLOBAL_HOST.to_le_bytes());
     mem[e0 + 14..e0 + 16].copy_from_slice(&SMEM_GLOBAL_HOST.to_le_bytes());
     mem[e0 + 16..e0 + 20].copy_from_slice(&64u32.to_le_bytes());
+
+    // Each `struct smem_ptable_entry` is 48 bytes (20 bytes fields + 28 bytes `reserved[7]`).
+    let e1 = e0 + 48;
+    mem[e1..e1 + 4].copy_from_slice(&(SMEM_ADSP_PART_OFFSET as u32).to_le_bytes());
+    mem[e1 + 4..e1 + 8].copy_from_slice(&SMEM_ADSP_PART_SIZE.to_le_bytes());
+    mem[e1 + 8..e1 + 12].copy_from_slice(&0u32.to_le_bytes());
+    mem[e1 + 12..e1 + 14].copy_from_slice(&SMEM_HOST_APPS.to_le_bytes());
+    mem[e1 + 14..e1 + 16].copy_from_slice(&SMEM_HOST_ADSP.to_le_bytes());
+    mem[e1 + 16..e1 + 20].copy_from_slice(&64u32.to_le_bytes());
 
     mem
 }

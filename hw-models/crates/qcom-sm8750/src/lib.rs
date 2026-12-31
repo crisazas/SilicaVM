@@ -8,6 +8,7 @@
 pub mod cmd_db;
 pub mod geni_i2c;
 pub mod host_touch;
+pub mod ipcc_glink;
 pub mod keymint_ta;
 pub mod llcc;
 pub mod mdss_sde;
@@ -29,6 +30,10 @@ pub use geni_i2c::{
     SM8750_QUPV3_1_SIZE,
 };
 pub use host_touch::{discover_host_touchscreen, spawn_host_touch_bridge};
+pub use ipcc_glink::{
+    GlinkQrtrSensorHub, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, SM8750_IPCC_BASE,
+    SM8750_IPCC_SIZE,
+};
 pub use keymint_ta::Sm8750KeyMintTa;
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
 pub use mdss_sde::{
@@ -41,7 +46,11 @@ pub use qsee_smc::{
     GENI_SMC_MAILBOX_OFFSET, SM8750_SMC_MAILBOX_BASE, SM8750_SMC_MAILBOX_SIZE,
 };
 pub use rpmh::Sm8750RpmhStub;
-pub use smem::{build_sm8750_smem_image, SM8750_SMEM_GUEST_ADDR, SM8750_SMEM_SIZE};
+pub use smem::{
+    build_sm8750_smem_image, SM8750_ADSP_GLINK_DESC_PA, SM8750_ADSP_GLINK_RX_FIFO_PA,
+    SM8750_ADSP_GLINK_TX_FIFO_PA, SM8750_SMEM_GUEST_ADDR, SM8750_SMEM_SIZE,
+    SMEM_ADSP_GLINK_FIFO_SIZE,
+};
 pub use smmu_v500::{
     Sm8750SmmuV500, SmmuContextState, SmmuSharedState, SMMU_NUM_CONTEXT_BANKS,
     SM8750_APPS_SMMU_BASE, SM8750_APPS_SMMU_SIZE, SM8750_KGSL_SMMU_BASE, SM8750_KGSL_SMMU_SIZE,

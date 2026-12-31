@@ -41,7 +41,21 @@ AArch64 VM builder and FDT finalization step. Inactive unless
  
  const AARCH64_FDT_MAX_SIZE: u64 = 0x200000;
  const AARCH64_FDT_ALIGN: u64 = 0x200000;
-@@ -2083,6 +2084,14 @@
+@@ -1339,6 +1340,13 @@
+                         let initrd_size =
+                             arch::load_image(&mem, &mut initrd_file, initrd_addr, initrd_max_size)
+                                 .map_err(Error::InitrdLoadFailure)?;
++                        let initrd_size = silicavm::maybe_inject_bringup_debug_ramdisk(
++                            &mem,
++                            initrd_addr,
++                            initrd_size,
++                            initrd_max_size as usize,
++                        )
++                        .map_err(|msg| Error::CreateFdt(cros_fdt::Error::FilterError(msg)))?;
+                         payload_end = initrd_addr
+                             .checked_add(initrd_size.try_into().unwrap())
+                             .and_then(|end| end.checked_sub(1))
+@@ -2083,6 +2091,14 @@
              None
          };
  

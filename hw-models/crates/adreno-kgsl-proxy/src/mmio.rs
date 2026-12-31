@@ -62,6 +62,8 @@ const REG_GMU_RSCC_SEQ_CTRL: u64 = 0x23b07 * 4;
 const REG_GMU_RSCC_SEQ_STATUS: u64 = 0x23b08 * 4;
 /// RSCC window (`0x3d50000 - 0x3d00000 = 0x50000`) sleep status (`+0x10`, bit 16 = sleep done).
 const REG_RSCC_SLEEP_STATUS: u64 = 0x50010;
+/// Gen8 CX GDSC status polled by `kgsl_cx_gdsc_event` (`0x26421 * 4 = 0x99084`, bit 15 = collapsed).
+const REG_GEN8_CX_GDSC_STATUS: u64 = 0x26421 * 4;
 
 /// Gen8 GMU boot result: `(val & 0x1ff) == 0x100` AND `(val & 0xe00) == 0`
 /// (bits 9..11 are GMU fault bits checked by `gen8_hfi_send_cmd_wait_inline`).
@@ -538,6 +540,7 @@ impl MmioDevice for Adreno830MmioProxy {
             REG_GMU_GMU2HOST_INTR_INFO => u64::from(self.gmu2host_intr_info),
             REG_GMU_GMU2HOST_INTR_MASK => u64::from(self.gmu2host_intr_mask),
             REG_RSCC_SLEEP_STATUS => 1 << 16, // RSCC sleep sequence complete (`gen8_rscc_sleep_sequence`)
+            REG_GEN8_CX_GDSC_STATUS => 1 << 15, // CX GDSC collapse complete (`kgsl_cx_gdsc_event`)
             _ => u64::from(self.regs.get(&reg).copied().unwrap_or(0)),
         }
     }
@@ -662,5 +665,9 @@ mod tests {
 
         gpu.write(REG_RBBM_INT_CLEAR_CMD, AccessWidth::U32, u64::from(RBBM_INT_CP_SW));
         assert!(!gpu.irq_pending());
+        assert_ne!(
+            gpu.read(REG_GEN8_CX_GDSC_STATUS, AccessWidth::U32) & (1 << 15),
+            0
+        );
     }
 }
