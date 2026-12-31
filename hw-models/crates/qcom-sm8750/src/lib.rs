@@ -6,6 +6,8 @@
 //! Samsung Galaxy S25 Ultra, etc.).
 
 pub mod cmd_db;
+pub mod geni_i2c;
+pub mod host_touch;
 pub mod keymint_ta;
 pub mod llcc;
 pub mod mdss_sde;
@@ -21,6 +23,12 @@ pub mod ufs_ice;
 pub mod ufs_phy;
 
 pub use cmd_db::{build_sm8750_cmd_db_image, SM8750_CMD_DB_GUEST_ADDR, SM8750_CMD_DB_SIZE};
+pub use geni_i2c::{
+    mxt_crc24, AtmelMxtTouch, GeniDmaOp, Sm8750GeniI2c, Sm8750QupWrapper, TouchEventKind,
+    ATMEL_MXT_I2C_ADDR, SM8750_GENI_I2C0_BASE, SM8750_GENI_I2C0_SIZE, SM8750_QUPV3_1_BASE,
+    SM8750_QUPV3_1_SIZE,
+};
+pub use host_touch::{discover_host_touchscreen, spawn_host_touch_bridge};
 pub use keymint_ta::Sm8750KeyMintTa;
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
 pub use mdss_sde::{

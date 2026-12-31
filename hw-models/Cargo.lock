@@ -25,6 +25,7 @@ name = "qcom-sm8750"
 version = "0.1.0"
 dependencies = [
  "core-bus",
+ "libc",
 ]
 
 [[package]]

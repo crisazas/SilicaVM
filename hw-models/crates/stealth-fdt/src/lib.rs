@@ -1361,6 +1361,54 @@ impl FdtBlob {
         let _ = PHANDLE_QCOM_SCM;
     }
 
+    /// Inject SM8750 QUPv3 wrapper (`qcom,qupv3_1_geni_se@ac0000`), GENI I2C0
+    /// (`i2c@a80000`), and native `atmel,maxtouch@4a` touchscreen node (IRQ wired via
+    /// SM8750 TLMM GPIO 13) for zero-virtio stealth touch input bridged from the host.
+    pub fn inject_qcom_sm8750_touch_i2c(&mut self, i2c_spi: u32) {
+        const PHANDLE_UFS_CLK: u32 = 0x5001;
+        const PHANDLE_SUN_TLMM: u32 = 0x5017;
+        let soc = self.root.ensure_child_mut("soc");
+        if soc.child("qcom,qupv3_1_geni_se@ac0000").is_some() {
+            return;
+        }
+        let mut qup = FdtNode::new("qcom,qupv3_1_geni_se@ac0000");
+        qup.set_prop_str("compatible", "qcom,geni-se-qup");
+        qup.set_prop_u64_cells("reg", &[0x00ac_0000, 0x2000]);
+        qup.set_prop_u32_cells("#address-cells", &[2]);
+        qup.set_prop_u32_cells("#size-cells", &[2]);
+        qup.properties.insert("ranges".to_string(), Vec::new());
+        qup.properties
+            .insert("clock-names".to_string(), b"m-ahb\0s-ahb\0".to_vec());
+        qup.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK, PHANDLE_UFS_CLK]);
+        qup.set_prop_str("status", "okay");
+
+        let mut i2c = FdtNode::new("i2c@a80000");
+        i2c.set_prop_str("compatible", "qcom,i2c-geni");
+        i2c.set_prop_u64_cells("reg", &[0x00a8_0000, 0x4000]);
+        i2c.set_prop_u32_cells("#address-cells", &[1]);
+        i2c.set_prop_u32_cells("#size-cells", &[0]);
+        i2c.set_prop_u32_cells("interrupts", &[0, i2c_spi, 1]);
+        i2c.properties
+            .insert("clock-names".to_string(), b"se-clk\0se\0".to_vec());
+        i2c.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK, PHANDLE_UFS_CLK]);
+        i2c.set_prop_u32_cells("clock-frequency", &[400_000]);
+        i2c.set_prop_str("qcom,i2c-touch-active", "atmel,maxtouch");
+        i2c.set_prop_str("status", "okay");
+
+        let mut touch = FdtNode::new("atmel_mxt_ts@4a");
+        touch.set_prop_str("compatible", "atmel,maxtouch");
+        touch.set_prop_u32_cells("reg", &[0x4a]);
+        touch.set_prop_u32_cells("interrupt-parent", &[PHANDLE_SUN_TLMM]);
+        touch.set_prop_u32_cells("interrupts", &[13, 1]);
+        touch.set_prop_u32_cells("irq-gpios", &[PHANDLE_SUN_TLMM, 13, 0]);
+        touch.set_prop_u32_cells("atmel,display-coords", &[0, 0, 1080, 2340]);
+        touch.set_prop_str("status", "okay");
+
+        i2c.children.push(touch);
+        qup.children.push(i2c);
+        soc.children.push(qup);
+    }
+
     /// Inject authentic SM8750 `/firmware` QSEE/SCM nodes (`qcom_scm`, `qtee_shmbridge`,
     /// `qcom_smcinvoke`, `qcom_mem_object`) when the SMC backend (KVM EL2 trap or
     /// Gunyah SMC-to-MMIO bridge) is active.

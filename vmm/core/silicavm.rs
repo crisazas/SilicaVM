@@ -47,7 +47,16 @@ use devices::IrqLevelEvent;
 use devices::Suspendable;
 use qcom_sm8750::build_sm8750_cmd_db_image;
 use qcom_sm8750::build_sm8750_smem_image;
+use qcom_sm8750::spawn_host_touch_bridge;
+use qcom_sm8750::AtmelMxtTouch;
+use qcom_sm8750::GeniDmaOp;
+use qcom_sm8750::Sm8750GeniI2c;
 use qcom_sm8750::Sm8750GeniUart;
+use qcom_sm8750::Sm8750QupWrapper;
+use qcom_sm8750::SM8750_GENI_I2C0_BASE;
+use qcom_sm8750::SM8750_GENI_I2C0_SIZE;
+use qcom_sm8750::SM8750_QUPV3_1_BASE;
+use qcom_sm8750::SM8750_QUPV3_1_SIZE;
 use qcom_sm8750::Sm8750IceEngine;
 use qcom_sm8750::Sm8750Llcc;
 use qcom_sm8750::Sm8750MdssSde;
@@ -120,6 +129,7 @@ static ALLOCATED_APPS_SMMU_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_APPS_SMMU_CTX_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_MDSS_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_TLMM_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_I2C0_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMC_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Default ARM64 GKI 6.6 (39-bit VA) `FIX_EARLYCON_MEM_BASE` constant virtual address.
@@ -1322,6 +1332,81 @@ impl Suspendable for AdrenoGpuAdapter {
     }
 }
 
+/// BusDevice adapter for Qualcomm SM8750 QUPv3 GENI I2C0 (`0xa80000`) supporting
+/// both FIFO and SE-DMA transfers against `GuestMemory` and edge SPI completion IRQs.
+struct GeniI2cAdapter {
+    inner: Sm8750GeniI2c,
+    mem: GuestMemory,
+    irq_evt: IrqEdgeEvent,
+}
+
+impl GeniI2cAdapter {
+    fn new(inner: Sm8750GeniI2c, mem: GuestMemory, irq_evt: IrqEdgeEvent) -> Self {
+        Self { inner, mem, irq_evt }
+    }
+}
+
+impl BusDevice for GeniI2cAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.inner.debug_label().to_owned()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let val = self.inner.read(info.offset, width_from_len(data.len()));
+        write_le_value(val, data);
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let val = read_le_value(data);
+        self.inner
+            .write(info.offset, width_from_len(data.len()), val);
+        if let Some(op) = self.inner.take_pending_dma() {
+            match op {
+                GeniDmaOp::Tx {
+                    slave_addr,
+                    gpa,
+                    len,
+                } => {
+                    let mut buf = vec![0u8; len.min(4096)];
+                    let _ = self.mem.read_exact_at_addr(&mut buf, GuestAddress(gpa));
+                    self.inner.complete_dma_tx(slave_addr, &buf);
+                }
+                GeniDmaOp::Rx {
+                    slave_addr,
+                    gpa,
+                    len,
+                } => {
+                    if let Some(rx) = self.inner.complete_dma_rx(slave_addr, len.min(4096)) {
+                        let _ = self.mem.write_all_at_addr(&rx, GuestAddress(gpa));
+                    }
+                }
+            }
+        }
+        if self.inner.irq_pending() {
+            let _ = self.irq_evt.trigger();
+        }
+    }
+}
+
+impl Suspendable for GeniI2cAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 /// Simple word-addressed read/write MMIO backing for auxiliary SoC register windows
 /// (such as SM8750 UFS `ice`, `mcq_vs`, and `mcq_sqd`).
 struct ScratchMmioDevice {
@@ -1701,19 +1786,79 @@ pub fn register_platform_devices(
                 .map_err(|e| format!("failed to insert sm8750-mdss-sde: {e}"))?;
 
             // Register SM8750 TLMM pinctrl/GPIO controller (`qcom,sun-tlmm` @ 0x0f000000)
-            let (tlmm_spi, _tlmm_evt) =
+            // with shared register state so host touchscreen events raise TLMM GPIO 13 IRQ.
+            let (tlmm_spi, tlmm_evt) =
                 allocate_edge_spi(irq_chip, system_allocator, "sm8750-sun-tlmm")?;
             ALLOCATED_TLMM_SPI.store(tlmm_spi, Ordering::SeqCst);
+            let tlmm_dev = Arc::new(Mutex::new(ScratchMmioDevice::new(
+                "sm8750-sun-tlmm",
+                SM8750_SUN_TLMM_SIZE,
+            )));
             mmio_bus
                 .insert(
-                    Arc::new(Mutex::new(ScratchMmioDevice::new(
-                        "sm8750-sun-tlmm",
-                        SM8750_SUN_TLMM_SIZE,
-                    ))),
+                    Arc::clone(&tlmm_dev) as Arc<Mutex<dyn BusDevice>>,
                     SM8750_SUN_TLMM_BASE,
                     SM8750_SUN_TLMM_SIZE,
                 )
                 .map_err(|e| format!("failed to insert sm8750-sun-tlmm: {e}"))?;
+
+            // Register SM8750 QUPv3 wrapper (`0xac0000`) + GENI I2C0 (`0xa80000`) + native
+            // `atmel,maxtouch@4a` touchscreen bridged from host `/dev/input/event*` (zero virtio-input).
+            let qup = Sm8750QupWrapper::new(SM8750_QUPV3_1_BASE, SM8750_QUPV3_1_SIZE);
+            let qup_range = qup.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(qup))),
+                    qup_range.base,
+                    qup_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-qupv3-1: {e}"))?;
+
+            let (i2c0_spi, i2c0_evt) =
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-geni-i2c0")?;
+            ALLOCATED_I2C0_SPI.store(i2c0_spi, Ordering::SeqCst);
+
+            let touch_model = Arc::new(std::sync::Mutex::new(AtmelMxtTouch::new(1080, 2340)));
+            let tlmm_for_touch = Arc::clone(&tlmm_dev);
+            // SM8750 TLMM single-tile GPIO 13 INTR_STATUS register = 13 * 0x1000 + 0x0c
+            const TLMM_GPIO13_INTR_STATUS_IDX: usize = (13 * 0x1000 + 0x0c) / 4;
+            match spawn_host_touch_bridge(Arc::clone(&touch_model), move || {
+                {
+                    let mut tlmm = tlmm_for_touch.lock();
+                    if let Some(slot) = tlmm.regs.get_mut(TLMM_GPIO13_INTR_STATUS_IDX) {
+                        *slot |= 1;
+                    }
+                }
+                let _ = tlmm_evt.trigger();
+            }) {
+                Ok((dev_path, dev_name, hx, hy)) => base::info!(
+                    "SilicaVM: attached host touchscreen bridge '{}' ({}, raw max {}x{}) -> QUPv3 I2C0 atmel,maxtouch@4a (i2c_spi={}, tlmm_gpio13_spi={})",
+                    dev_path,
+                    dev_name,
+                    hx,
+                    hy,
+                    i2c0_spi,
+                    tlmm_spi
+                ),
+                Err(e) => base::warn!(
+                    "SilicaVM: host touchscreen bridge unavailable ({}); guest atmel,maxtouch@4a ready without host events",
+                    e
+                ),
+            }
+            let geni_i2c =
+                Sm8750GeniI2c::new(SM8750_GENI_I2C0_BASE, SM8750_GENI_I2C0_SIZE, touch_model);
+            let i2c_range = geni_i2c.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(GeniI2cAdapter::new(
+                        geni_i2c,
+                        mem.clone(),
+                        i2c0_evt,
+                    ))),
+                    i2c_range.base,
+                    i2c_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-geni-i2c0: {e}"))?;
 
             // Install Gunyah in-RAM __arm_smccc_smc -> GENI MMIO mailbox trampoline
             // (keeps 100% of UFS disk / AVB 2.0 / dm-verity / SELinux untouched stock).
@@ -1856,6 +2001,10 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
         );
         if SMC_BRIDGE_ACTIVE.load(Ordering::SeqCst) {
             blob.inject_qcom_sm8750_firmware_scm();
+        }
+        let i2c0_spi = ALLOCATED_I2C0_SPI.load(Ordering::SeqCst);
+        if i2c0_spi != u32::MAX {
+            blob.inject_qcom_sm8750_touch_i2c(i2c0_spi);
         }
     }
 
