@@ -117,6 +117,11 @@ pub struct StealthConfig {
     pub verified_boot_state: String,
     pub vbmeta_device_state: String,
     pub extra_bootargs: Vec<String>,
+    /// Strip legacy synthetic virtual nodes emitted by crosvm (`pci`, `U6_16550A@*`,
+    /// `rtc@2000`, `gpio@4000`, `gpio-keys`) so zero Intel/VirtIO/QEMU/PrimeCell traces leak.
+    pub strip_legacy_virtual_nodes: bool,
+    /// Preserve `pl011@*` SBSA UART during Phase-1 bring-up when `SILICAVM_BRINGUP_CONSOLE=1`.
+    pub keep_bringup_console: bool,
 }
 
 impl Default for StealthConfig {
@@ -132,7 +137,10 @@ impl Default for StealthConfig {
             extra_bootargs: vec![
                 "androidboot.flash.locked=1".to_string(),
                 "androidboot.selinux=enforcing".to_string(),
+                "androidboot.veritymode=enforcing".to_string(),
             ],
+            strip_legacy_virtual_nodes: true,
+            keep_bringup_console: false,
         }
     }
 }
@@ -367,9 +375,26 @@ impl FdtBlob {
         merged
     }
 
-    /// Inject minimal native Qualcomm SM8750 MMIO device nodes (GENI UART,
-    /// RPMh RSC, TSENS thermal, UFSHCI 4.0) if not already present from an OEM DTB.
+    /// Inject minimal native Qualcomm SM8750 (`Sun v2`) MMIO device nodes (GENI UART,
+    /// RPMh RSC, TSENS thermal, UFS QMP PHY, UFSHCI 4.0, Adreno 830, `google,debug-kinfo`,
+    /// and `/aliases`) using exact real SM8750 addresses when not already provided by an OEM DTB.
     pub fn inject_qcom_sm8750_nodes(&mut self) {
+        self.inject_qcom_sm8750_nodes_with_irqs(None, None);
+    }
+
+    /// Same as [`inject_qcom_sm8750_nodes`], wiring dynamically allocated GICv3 SPI lines
+    /// for UFSHCI 4.0 (`ufs_spi`) and GENI UART (`uart_spi`) so stock Linux drivers
+    /// receive real hardware Gunyah doorbell interrupts.
+    pub fn inject_qcom_sm8750_nodes_with_irqs(&mut self, ufs_spi: Option<u32>, uart_spi: Option<u32>) {
+        const PHANDLE_DEBUG_KINFO_MEM: u32 = 0x5000;
+        const PHANDLE_UFS_CLK: u32 = 0x5001;
+        const PHANDLE_UFS_REG_0P9: u32 = 0x5002;
+        const PHANDLE_UFS_PHY: u32 = 0x5003;
+        const PHANDLE_UFS_HC: u32 = 0x5004;
+        const PHANDLE_UFS_REG_1P2: u32 = 0x5005;
+        const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
+        const PHANDLE_UFS_REG_2P5: u32 = 0x5007;
+
         if self
             .root
             .get_prop_str("compatible")
@@ -379,7 +404,40 @@ impl FdtBlob {
             self.root.set_prop_str("compatible", "qcom,sm8750");
         }
 
-        let soc = self.root.ensure_child_mut("soc@0");
+        // Reserve 4 KiB no-map page for Android GKI `google,debug-kinfo` so stock
+        // `debug_symbol.ko` and `qcom_logbuf_vendor_hooks.ko` initialize cleanly.
+        {
+            let resv = self.root.ensure_child_mut("reserved-memory");
+            if !resv.properties.contains_key("#address-cells") {
+                resv.set_prop_u32_cells("#address-cells", &[2]);
+                resv.set_prop_u32_cells("#size-cells", &[2]);
+                resv.properties.insert("ranges".to_string(), Vec::new());
+            }
+            if resv.child("debug_kinfo_region").is_none() {
+                let mut dk_mem = FdtNode::new("debug_kinfo_region");
+                dk_mem.set_prop_u32_cells("alloc-ranges", &[0, 0, 0xffff_ffff, 0xffff_ffff]);
+                dk_mem.set_prop_u32_cells("size", &[0, 0x1000]);
+                dk_mem.properties.insert("no-map".to_string(), Vec::new());
+                dk_mem.set_prop_u32_cells("phandle", &[PHANDLE_DEBUG_KINFO_MEM]);
+                resv.children.push(dk_mem);
+            }
+        }
+
+        // Provide `/aliases` matching real SM8750 (`serial0`, `ufshc1`) so stock
+        // `qcom_geni_serial` resolves line 0 instead of failing with -ENODEV.
+        {
+            let aliases = self.root.ensure_child_mut("aliases");
+            if !aliases.properties.contains_key("serial0") {
+                aliases.set_prop_str("serial0", "/soc/serial@a9c000");
+            }
+            if !aliases.properties.contains_key("ufshc1") {
+                aliases.set_prop_str("ufshc1", "/soc/ufshc@1d84000");
+            }
+        }
+
+        // Use `/soc` (without `@0`) so Linux sysfs path is literally
+        // `/sys/devices/platform/soc/1d84000.ufshc` matching stock `fstab.qcom`.
+        let soc = self.root.ensure_child_mut("soc");
         if !soc.properties.contains_key("compatible") {
             soc.set_prop_str("compatible", "simple-bus");
             soc.set_prop_u32_cells("#address-cells", &[2]);
@@ -387,34 +445,136 @@ impl FdtBlob {
             soc.properties.insert("ranges".to_string(), Vec::new());
         }
 
-        if soc.child("serial@a90000").is_none() {
-            let mut uart = FdtNode::new("serial@a90000");
+        if soc.child("google,debug-kinfo").is_none() {
+            let mut dk = FdtNode::new("google,debug-kinfo");
+            dk.set_prop_str("compatible", "google,debug-kinfo");
+            dk.set_prop_u32_cells("memory-region", &[PHANDLE_DEBUG_KINFO_MEM]);
+            soc.children.push(dk);
+        }
+
+        if soc.child("ufs-fixed-clk").is_none() {
+            let mut clk = FdtNode::new("ufs-fixed-clk");
+            clk.set_prop_str("compatible", "fixed-clock");
+            clk.set_prop_u32_cells("#clock-cells", &[0]);
+            clk.set_prop_u32_cells("clock-frequency", &[200_000_000]);
+            clk.set_prop_u32_cells("phandle", &[PHANDLE_UFS_CLK]);
+            soc.children.push(clk);
+        }
+
+        for (node_name, reg_name, uv, ph) in [
+            ("ufs-reg-0p9", "vreg_ufs_0p9", 912_000u32, PHANDLE_UFS_REG_0P9),
+            ("ufs-reg-1p2", "vreg_ufs_1p2", 1_200_000u32, PHANDLE_UFS_REG_1P2),
+            ("ufs-reg-1p8", "vreg_ufs_1p8", 1_800_000u32, PHANDLE_UFS_REG_1P8),
+            ("ufs-reg-2p5", "vreg_ufs_2p5", 2_500_000u32, PHANDLE_UFS_REG_2P5),
+        ] {
+            if soc.child(node_name).is_none() {
+                let mut reg = FdtNode::new(node_name);
+                reg.set_prop_str("compatible", "regulator-fixed");
+                reg.set_prop_str("regulator-name", reg_name);
+                reg.set_prop_u32_cells("regulator-min-microvolt", &[uv]);
+                reg.set_prop_u32_cells("regulator-max-microvolt", &[uv]);
+                reg.properties
+                    .insert("regulator-always-on".to_string(), Vec::new());
+                reg.properties
+                    .insert("regulator-boot-on".to_string(), Vec::new());
+                reg.set_prop_u32_cells("phandle", &[ph]);
+                soc.children.push(reg);
+            }
+        }
+
+        if soc.child("serial@a9c000").is_none() {
+            let mut uart = FdtNode::new("serial@a9c000");
             uart.set_prop_str("compatible", "qcom,geni-debug-uart");
-            uart.set_prop_u64_cells("reg", &[0x00a9_0000, 0x4000]);
+            uart.set_prop_u64_cells("reg", &[0x00a9_c000, 0x4000]);
+            if let Some(spi) = uart_spi {
+                uart.set_prop_u32_cells("interrupts", &[0, spi, 4]);
+            }
             uart.set_prop_str("status", "okay");
             soc.children.push(uart);
         }
 
-        if soc.child("rsc@17a00000").is_none() {
-            let mut rpmh = FdtNode::new("rsc@17a00000");
+        if soc.child("rsc@16500000").is_none() {
+            let mut rpmh = FdtNode::new("rsc@16500000");
             rpmh.set_prop_str("compatible", "qcom,rpmh-rsc");
-            rpmh.set_prop_u64_cells("reg", &[0x17a0_0000, 0x10000]);
+            rpmh.set_prop_u64_cells(
+                "reg",
+                &[0x1650_0000, 0x10000, 0x1651_0000, 0x10000, 0x1652_0000, 0x10000],
+            );
+            rpmh.properties.insert(
+                "reg-names".to_string(),
+                b"drv-0\0drv-1\0drv-2\0".to_vec(),
+            );
             rpmh.set_prop_str("status", "okay");
             soc.children.push(rpmh);
         }
 
-        if soc.child("thermal-sensor@c263000").is_none() {
-            let mut tsens = FdtNode::new("thermal-sensor@c263000");
-            tsens.set_prop_str("compatible", "qcom,sm8750-tsens");
-            tsens.set_prop_u64_cells("reg", &[0x0c26_3000, 0x1000]);
-            tsens.set_prop_str("status", "okay");
-            soc.children.push(tsens);
+        if soc.child("tsens0@c228000").is_none() {
+            let mut tsens0 = FdtNode::new("tsens0@c228000");
+            tsens0.set_prop_str("compatible", "qcom,tsens-v2");
+            tsens0.set_prop_u64_cells("reg", &[0x0c22_8000, 0x1000]);
+            tsens0.set_prop_u32_cells("#qcom,sensors", &[15]);
+            tsens0.set_prop_u32_cells("#thermal-sensor-cells", &[1]);
+            tsens0.set_prop_str("status", "okay");
+            soc.children.push(tsens0);
+        }
+
+        if soc.child("tsens1@c229000").is_none() {
+            let mut tsens1 = FdtNode::new("tsens1@c229000");
+            tsens1.set_prop_str("compatible", "qcom,tsens-v2");
+            tsens1.set_prop_u64_cells("reg", &[0x0c22_9000, 0x1000]);
+            tsens1.set_prop_u32_cells("#qcom,sensors", &[7]);
+            tsens1.set_prop_u32_cells("#thermal-sensor-cells", &[1]);
+            tsens1.set_prop_str("status", "okay");
+            soc.children.push(tsens1);
+        }
+
+        if soc.child("ufsphy_mem@1d80000").is_none() {
+            let mut phy = FdtNode::new("ufsphy_mem@1d80000");
+            phy.set_prop_str("compatible", "qcom,ufs-phy-qmp-v4-sun");
+            phy.set_prop_u64_cells("reg", &[0x01d8_0000, 0x2000]);
+            phy.set_prop_str("reg-names", "phy_mem");
+            phy.set_prop_u32_cells("#phy-cells", &[0]);
+            phy.set_prop_u32_cells("lanes-per-direction", &[2]);
+            phy.properties.insert(
+                "clock-names".to_string(),
+                b"ref_clk_src\0ref_aux_clk\0qref_clk\0rx_sym0_mux_clk\0rx_sym1_mux_clk\0tx_sym0_mux_clk\0rx_sym0_phy_clk\0rx_sym1_phy_clk\0tx_sym0_phy_clk\0".to_vec(),
+            );
+            phy.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 9]);
+            phy.set_prop_u32_cells("vdda-phy-supply", &[PHANDLE_UFS_REG_0P9]);
+            phy.set_prop_u32_cells("vdda-phy-min-microvolt", &[912_000]);
+            phy.set_prop_u32_cells("vdda-pll-supply", &[PHANDLE_UFS_REG_1P2]);
+            phy.set_prop_u32_cells("resets", &[PHANDLE_UFS_HC, 0]);
+            phy.set_prop_u32_cells("phandle", &[PHANDLE_UFS_PHY]);
+            phy.set_prop_str("status", "okay");
+            soc.children.push(phy);
         }
 
         if soc.child("ufshc@1d84000").is_none() {
             let mut ufs = FdtNode::new("ufshc@1d84000");
             ufs.set_prop_str("compatible", "qcom,ufshc");
             ufs.set_prop_u64_cells("reg", &[0x01d8_4000, 0x3000]);
+            ufs.set_prop_str("reg-names", "ufs_mem");
+            ufs.set_prop_u32_cells("interrupts", &[0, ufs_spi.unwrap_or(0x109), 4]);
+            ufs.set_prop_u32_cells("phys", &[PHANDLE_UFS_PHY]);
+            ufs.set_prop_str("phy-names", "ufsphy");
+            ufs.set_prop_u32_cells("#reset-cells", &[1]);
+            ufs.set_prop_u32_cells("lanes-per-direction", &[2]);
+            ufs.set_prop_u32_cells("dev-ref-clk-freq", &[0]);
+            ufs.properties.insert(
+                "clock-names".to_string(),
+                b"core_clk\0bus_aggr_clk\0iface_clk\0core_clk_unipro\0core_clk_ice\0ref_clk\0tx_lane0_sync_clk\0rx_lane0_sync_clk\0rx_lane1_sync_clk\0".to_vec(),
+            );
+            ufs.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 9]);
+            ufs.set_prop_u32_cells("vdd-hba-supply", &[PHANDLE_UFS_REG_0P9]);
+            ufs.set_prop_u32_cells("vcc-supply", &[PHANDLE_UFS_REG_2P5]);
+            ufs.set_prop_u32_cells("vccq-supply", &[PHANDLE_UFS_REG_1P2]);
+            ufs.set_prop_u32_cells("vccq2-supply", &[PHANDLE_UFS_REG_1P8]);
+            ufs.properties.insert("dma-coherent".to_string(), Vec::new());
+            ufs.properties
+                .insert("qcom,bypass-pbl-rst-wa".to_string(), Vec::new());
+            ufs.properties
+                .insert("qcom,disable-lpm".to_string(), Vec::new());
+            ufs.set_prop_u32_cells("phandle", &[PHANDLE_UFS_HC]);
             ufs.set_prop_str("status", "okay");
             soc.children.push(ufs);
         }
@@ -510,10 +670,44 @@ impl FdtBlob {
             removed
         }
 
-        let removed = prune(&mut self.root, &markers);
+        let mut removed = prune(&mut self.root, &markers);
+
+        // Strip crosvm's synthetic PC/PrimeCell nodes (PCI ECAM exposing Intel 440FX / VirtIO / QEMU,
+        // 16550A COM ports, PL030 RTC colliding with Gunyah doorbells, PL061 GPIO, and PL011 SBSA UART
+        // unless bring-up console mode is explicitly requested).
+        if cfg.strip_legacy_virtual_nodes {
+            let before = self.root.children.len();
+            self.root.children.retain(|c| {
+                let n = c.name.as_str();
+                if n == "pci"
+                    || n.starts_with("U6_16550A@")
+                    || n == "rtc@2000"
+                    || n == "gpio@4000"
+                    || n == "gpio-keys"
+                    || n == "pclk@3M"
+                {
+                    return false;
+                }
+                if !cfg.keep_bringup_console && n.starts_with("pl011@") {
+                    return false;
+                }
+                true
+            });
+            removed += before - self.root.children.len();
+        }
 
         // Sanitize and update /chosen/bootargs
         let chosen = self.root.ensure_child_mut("chosen");
+        if cfg.strip_legacy_virtual_nodes {
+            chosen.properties.remove("linux,pci-probe-only");
+            if chosen
+                .get_prop_str("stdout-path")
+                .map(|p| p.contains("U6_16550A"))
+                .unwrap_or(false)
+            {
+                chosen.set_prop_str("stdout-path", "serial0:115200n8");
+            }
+        }
         let existing = chosen.get_prop_str("bootargs").unwrap_or_default();
         let mut kept_tokens: Vec<String> = existing
             .split_whitespace()
@@ -649,10 +843,12 @@ mod tests {
         let gh = reparsed.root.child("gunyah-vm-config").unwrap();
         assert_eq!(gh.get_prop_str("image-name").as_deref(), Some("linux-vm"));
 
-        // SM8750 native nodes exist
-        let soc = reparsed.root.child("soc@0").unwrap();
-        assert!(soc.child("serial@a90000").is_some());
+        // SM8750 native nodes exist under /soc with real Sun v2 addresses
+        let soc = reparsed.root.child("soc").unwrap();
+        assert!(soc.child("serial@a9c000").is_some());
         assert!(soc.child("ufshc@1d84000").is_some());
+        assert!(soc.child("ufsphy_mem@1d80000").is_some());
+        assert!(soc.child("google,debug-kinfo").is_some());
 
         let bootargs = reparsed
             .root

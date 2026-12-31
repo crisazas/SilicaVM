@@ -16,14 +16,19 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 ---
 
 ## Phase 1 — Stealth Gunyah Bring-up & Headless Stock Kernel Boot
-### Phase 1A — MVP #1: Sony Xperia 1 VII (`sony-xperia-1-vii-stock`)
+### Phase 1A — MVP #1: Sony Xperia 1 VII (`sony-xperia-1-vii-stock`) (Complete)
 - [x] Probe connected Galaxy S25 host (`SM-S931B`, `dfroot`/KernelSU), stage `crosvm-android-arm64` + GKI 6.6 modules + clean-room `runtime.sh`, and pass live non-destructive Gunyah smoke test.
-- [x] Implement **Stealth FDT Builder & Auditor** (`hw-models/crates/stealth-fdt/`) with round-trip FDT v17 parsing/sanitization and zero-trace verification tests.
-- [x] Implement initial `hw-models/crates/qcom-sm8750/` MMIO & SMC Rust models (`GENI UART`, `RPMh RSC`, `QSEE/SCM`, `TSENS thermal`, `UFSHCI 4.0 + ICE`).
-- [x] Build and install **Material 3 Expressive** Android companion app (`android-app/`, i18n English base + GitHub Releases SHA-256 self-updater + live host telemetry) directly on Galaxy S25.
-- [x] Wire `qcom-sm8750` `MmioDevice`s + `stealth-fdt` directly into `crosvm`'s `aarch64` machine builder (`vmm/core/silicavm.rs` + `vmm/patches/crosvm-silicavm-stealth-platform.patch`) and verify embedded bridge on Galaxy S25.
-- [x] Run bare-metal ARM64 EL1 Gunyah hardware smoke test (`tests/el1-smoke/build-and-run.sh`) verifying live MMIO traps (`GENI UART`, `TSENS`, `RPMh`, `UFSHCI 4.0`), `CurrentEL == EL1`, clean `PSCI SYSTEM_OFF`, and zero-trace emitted DTB on locked-bootloader Galaxy S25 (`SILICAVM_EL1_PASS` in ~30 ms).
-- [ ] Unpack local Xperia 1 VII stock firmware (`boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, `super.img`), inspect its real `SM8750` DTB, lock SHA-256 hashes in `firmware.lock`, and boot the untouched kernel to Android `init` / `logcat` over GENI UART.
+- [x] Implement **Stealth FDT Builder & Auditor** (`hw-models/crates/stealth-fdt/`) with round-trip FDT v17 parsing/sanitization, exact `Sun v2` (`SM8750`) addresses, `google,debug-kinfo` reserved memory, legacy `pci`/`16550A`/`pl030` stripping, and zero-trace verification tests.
+- [x] Implement `hw-models/crates/qcom-sm8750/` MMIO & SMC Rust models (`GENI UART`, `RPMh RSC`, `QSEE/SCM`, `TSENS0/1 thermal`, `UFS QMP v4 PHY`, and full DMA-capable `UFSHCI 4.0 + ICE` with SCSI + UFS Query protocol and sparse file-backed LUNs).
+- [x] Build and install **Material 3 Expressive** Android companion app (`android-app/`, i18n English base + GitHub Releases SHA-256 self-updater + Auto-Max Gunyah RAM + live host telemetry) directly on Galaxy S25.
+- [x] Wire `qcom-sm8750` `MmioDevice`s + GuestMemory UFS DMA + GICv3 SPI interrupts + `stealth-fdt` directly into `crosvm`'s `aarch64` machine builder (`vmm/core/silicavm.rs` + `vmm/patches/crosvm-silicavm-stealth-platform.patch`) and verify embedded bridge on Galaxy S25.
+- [x] Run bare-metal ARM64 EL1 Gunyah hardware smoke test (`tests/el1-smoke/build-and-run.sh`) verifying live MMIO traps at exact `Sun v2` addresses (`UFS PHY 0x01d80000`, `UFSHCI 4.0 0x01d84000`, `TSENS0 0x0c228000`, `RPMh 0x16500000`, `Adreno 830 0x03d00000`, `GENI UART 0x00a9c000`), `CurrentEL == EL1`, clean `PSCI SYSTEM_OFF`, and zero-trace emitted DTB (`SILICAVM_EL1_PASS` in ~30 ms).
+- [x] Unpack Sony Xperia 1 VII (`SO-51F`, Android 17, `GKI 6.6.139`) stock firmware (`scripts/unpack-sony-sin.py` streaming SIN v5 `0xCAC5` LZ4 sparse decoder + `scripts/inspect-firmware.py` `#BOOTCONFIG` & AVB 2.0 digest extractor + `scripts/build-ufs-disk.py` sparse 4K-sector GPT builder) and boot the **100% untouched stock kernel, ramdisk, and `super.img`** live over `/dev/gunyah` on Galaxy S25:
+  - 114/114 stock Qualcomm/Sony vendor kernel modules loaded (`ufs-qcom.ko`, `phy-qcom-ufs-qmp-v4-sun.ko`, `qcom_ice.ko`, `debug_symbol.ko`, `qcom_logbuf_vendor_hooks.ko`, etc.)
+  - Stock `ufs-qcom.ko` enumerated native `1d84000.ufshc` (`KIOXIA THGJFAT2T84BAIRB`, `/dev/block/sda1..sda17`) over real UFSHCI 4.0 DMA + GICv3 SPI with **zero `virtio-blk` and zero `pci`**
+  - Authentic cryptographic **AVB 2.0** (`[libfs_avb] Returning avb_handle with status: Success`) + hardware `sha256-ce` **`dm-verity`** verified and mounted `/metadata`, `/system`, `/system_ext`, `/product`, `/vendor`, `/vendor_dlkm`, `/system_dlkm`, and `/odm`
+  - **`SELinux Enforcing`** (`enforcing=1`), `init second stage started!` (1.1 s), `ueventd` coldboot (0.137 s), `aconfigd_rust`, and `/system/bin/servicemanager` running live on locked-bootloader Galaxy S25!
+- [ ] Format synthetic Sony `TA` (Trim Area) partition so stock `tad` / `wait4tad` brings up full Android userspace (`vold` -> `surfaceflinger` -> `zygote64` -> `system_server`) and migrate earlycon to native GENI UART (`qcom,geni-se-qup` wrapper).
 
 ### Phase 1B — MVP #2: Samsung Galaxy S25 (`samsung-s25-stock`) Delta
 - [ ] Reuse 100% of `qcom-sm8750` models from Phase 1A and add Samsung-specific stubs (Samsung hypervisor `UH`/`RKP`/`KDP` probes, `PROCA`/`FIVE`/`DEFEX` checks, Samsung thermal/TSP nodes).

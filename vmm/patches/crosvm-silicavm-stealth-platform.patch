@@ -41,12 +41,17 @@ AArch64 VM builder and FDT finalization step. Inactive unless
  
  const AARCH64_FDT_MAX_SIZE: u64 = 0x200000;
  const AARCH64_FDT_ALIGN: u64 = 0x200000;
-@@ -2083,6 +2084,9 @@
+@@ -2083,6 +2084,14 @@
              None
          };
  
-+        silicavm::register_platform_devices(&mmio_bus)
-+            .map_err(|msg| Error::CreateFdt(cros_fdt::Error::FilterError(msg)))?;
++        silicavm::register_platform_devices(
++            &mmio_bus,
++            &mem,
++            irq_chip.as_irq_chip_mut(),
++            system_allocator,
++        )
++        .map_err(|msg| Error::CreateFdt(cros_fdt::Error::FilterError(msg)))?;
 +
          // The tree has a smaller slot in a pseudo-unprotected VM: it shares a 2 MiB lent region
          // with the shim instead of sitting in 2 MiB of its own at the top of RAM.

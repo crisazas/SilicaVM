@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Bare-metal ARM64 Linux-image-compatible EL1 hardware smoke test for SilicaVM.
 // Executes in native hardware EL1 over Qualcomm Gunyah (/dev/gunyah) and probes
-// SilicaVM's Rust qcom-sm8750 MMIO models:
+// SilicaVM's Rust qcom-sm8750 MMIO models at exact Sun v2 (SM8750) addresses:
 //   1. CurrentEL == EL1 (0x4)
-//   2. UFSHCI 4.0 VER (0x01d84008 == 0x400) + HCE->HCS ready (0x0f)
-//   3. TSENS sensor 0 (0x0c2630a0 == (1<<21)|350)
-//   4. RPMh RSC_DRV_ID (0x17a00000 == 0x00030000)
-//   5. Qualcomm GENI UART TX (0x00a90000) emitting "SILICAVM_EL1_PASS\n"
-//   6. Clean PSCI SYSTEM_OFF (HVC 0x84000008)
+//   2. UFS QMP PHY PCS ready (0x01d805a8 bit 0 == 1)
+//   3. UFSHCI 4.0 VER (0x01d84008 == 0x400) + HCE->HCS ready (0x0f)
+//   4. TSENS0 sensor 0 (0x0c2280a0 == (1<<21)|350)
+//   5. RPMh apps_rsc RSC_DRV_ID (0x16500000 == 0x00030000)
+//   6. Adreno 830 KGSL Proxy (0x03d00010 == 0x43050a01, GMU == 0xbabeface)
+//   7. Qualcomm GENI Debug UART TX (0x00a9c000) emitting "SILICAVM_EL1_PASS\n"
+//   8. Clean PSCI SYSTEM_OFF (HVC 0x84000008)
 
 .section .text.boot, "ax"
 .global _start
@@ -32,7 +34,14 @@ entry:
     cmp     x1, #0x4
     b.ne    fail_el
 
-    // 2. Probe UFSHCI 4.0 at 0x01d84000
+    // 2. Probe UFS QMP v4 PHY at 0x01d80000 (PCS_READY_STATUS at +0x5a8)
+    movz    x2, #0x0000
+    movk    x2, #0x01d8, lsl #16
+    ldr     w3, [x2, #0x5a8]
+    tst     w3, #1
+    b.eq    fail_ufs
+
+    // 3. Probe UFSHCI 4.0 at 0x01d84000
     movz    x2, #0x4000
     movk    x2, #0x01d8, lsl #16
     ldr     w3, [x2, #0x08]         // REG_UFS_VERSION
@@ -44,25 +53,25 @@ entry:
     cmp     w3, #0x0f
     b.ne    fail_ufs
 
-    // 3. Probe TSENS v2.4 at 0x0c263000 (sensor 0 at +0xa0)
-    movz    x2, #0x3000
-    movk    x2, #0x0c26, lsl #16
+    // 4. Probe TSENS0 v2.4 at 0x0c228000 (sensor 0 at +0xa0)
+    movz    x2, #0x8000
+    movk    x2, #0x0c22, lsl #16
     ldr     w3, [x2, #0xa0]
     movz    w4, #350
     movk    w4, #0x0020, lsl #16    // TSENS_VALID_BIT (1<<21) | 350
     cmp     w3, w4
     b.ne    fail_tsens
 
-    // 4. Probe RPMh RSC at 0x17a00000 (RSC_DRV_ID == 0x00030000)
+    // 5. Probe RPMh apps_rsc at 0x16500000 (RSC_DRV_ID == 0x00030000)
     movz    x2, #0x0000
-    movk    x2, #0x17a0, lsl #16
+    movk    x2, #0x1650, lsl #16
     ldr     w3, [x2, #0x00]
     movz    w4, #0x0000
     movk    w4, #0x0003, lsl #16
     cmp     w3, w4
     b.ne    fail_rpmh
 
-    // 5. Probe Adreno 830 KGSL Proxy at 0x03d00000 (RBBM_CHIP_ID + GMU ready)
+    // 6. Probe Adreno 830 KGSL Proxy at 0x03d00000 (RBBM_CHIP_ID + GMU ready)
     movz    x2, #0x0000
     movk    x2, #0x03d0, lsl #16
     ldr     w3, [x2, #0x10]         // REG_RBBM_CHIP_ID (0x0004 * 4)
@@ -122,9 +131,9 @@ shutdown:
     wfi
     b       1b
 
-// Write w6 bytes from x5 to Qualcomm GENI Debug UART at 0x00a90000
+// Write w6 bytes from x5 to Qualcomm GENI Debug UART at 0x00a9c000
 geni_uart_write:
-    movz    x10, #0x0000
+    movz    x10, #0xc000
     movk    x10, #0x00a9, lsl #16
     str     w6, [x10, #0x270]       // SE_GENI_TX_TRANS_LEN
     movz    w11, #0x0000

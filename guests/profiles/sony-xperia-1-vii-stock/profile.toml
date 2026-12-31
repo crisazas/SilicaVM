@@ -1,4 +1,4 @@
-# Emulated Guest Profile: Sony Xperia 1 VII Stock (XQ-FS54 / XQ-FS72)
+# Emulated Guest Profile: Sony Xperia 1 VII Stock (XQ-FS54 / XQ-FS72 / SO-51F)
 
 schema_version = 1
 id = "sony-xperia-1-vii-stock"
@@ -7,7 +7,7 @@ oem = "sony"
 model = "XQ-FS54"
 codename = "pdx256"
 marketing_name = "Sony Xperia 1 VII (Stock Untouched)"
-android_version = 15
+android_version = 17
 stock_untouched = true
 status = "mvp-primary"
 

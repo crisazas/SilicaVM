@@ -402,7 +402,7 @@ cmd_stop() {
 }
 
 cmd_start() {
-  local guest_id="" vcpus=8 thermal="auto" switch_mode="full" return_mode="reboot"
+  local guest_id="" vcpus=8 thermal="auto" switch_mode="full" return_mode="reboot" bringup_console=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --guest) guest_id="$2"; shift 2 ;;
@@ -410,6 +410,7 @@ cmd_start() {
       --thermal) thermal="$2"; shift 2 ;;
       --mode) switch_mode="$2"; shift 2 ;;
       --return-mode) return_mode="$2"; shift 2 ;;
+      --bringup-console) bringup_console=1; shift ;;
       *) echo "[ERROR] Unknown start option: $1" >&2; exit 2 ;;
     esac
   done
@@ -418,6 +419,11 @@ cmd_start() {
   local guest_dir="${PROFILES_DIR}/${guest_id}"
   local kernel_img="${guest_dir}/kernel"
   local dtb_img="${guest_dir}/stealth.dtb"
+  local initrd_img=""
+  [ -f "${guest_dir}/initrd_bootconfig.img" ] && initrd_img="${guest_dir}/initrd_bootconfig.img"
+  [ -z "${initrd_img}" ] && [ -f "${guest_dir}/initrd.img" ] && initrd_img="${guest_dir}/initrd.img"
+  local ufs_lun0="${guest_dir}/ufs_lun0.img"
+  local avb_cmdline_file="${guest_dir}/avb_cmdline.txt"
   if [ ! -f "${kernel_img}" ]; then
     echo "[ERROR] Guest kernel not staged at ${kernel_img}." >&2
     echo "        Extract OEM firmware with scripts/inspect-firmware.py and run scripts/stage.sh first." >&2
@@ -442,25 +448,58 @@ cmd_start() {
 
   export SILICAVM_PLATFORM="qcom-sm8750"
   export SILICAVM_UART_LOG="${uart_log}"
+  case "${guest_id}" in
+    sony-*) export SILICAVM_OEM="sony" ;;
+    *)      export SILICAVM_OEM="samsung" ;;
+  esac
+  if [ ! -f "${guest_dir}/identity.seed" ]; then
+    echo "1" > "${guest_dir}/identity.seed"
+  fi
+  export SILICAVM_SEED="$(cat "${guest_dir}/identity.seed" 2>/dev/null || echo 1)"
+
   if [ -f "${dtb_img}" ]; then
     export SILICAVM_STEALTH_DTB="${dtb_img}"
   else
     unset SILICAVM_STEALTH_DTB 2>/dev/null || true
   fi
+  if [ -f "${ufs_lun0}" ]; then
+    export SILICAVM_UFS_LUN0="${ufs_lun0}"
+  else
+    unset SILICAVM_UFS_LUN0 2>/dev/null || true
+  fi
 
-  "${CROSVM_BIN}" run \
+  local extra_params="bootconfig androidboot.hardware=qcom androidboot.force_normal_boot=1 androidboot.slot_suffix=_a androidboot.boot_devices=soc/1d84000.ufshc"
+  if [ -f "${avb_cmdline_file}" ]; then
+    extra_params="${extra_params} $(cat "${avb_cmdline_file}")"
+  fi
+
+  set -- \
     --hypervisor gunyah \
     --disable-sandbox \
+    --no-rng \
     --protected-vm-pseudo-unprotected \
     --prepare-lend-mthp-mode chunked \
     --socket "${CROSVM_SOCK}" \
     --mem "${auto_mem_mib}" \
     --cpus "${vcpus}" \
-    --dump-device-tree-blob "${emitted_dtb}" \
-    --serial "type=file,path=${log_file},hardware=serial,earlycon=true" \
-    "${kernel_img}" &
+    --dump-device-tree-blob "${emitted_dtb}"
+
+  if [ -n "${initrd_img}" ]; then
+    set -- "$@" --initrd "${initrd_img}"
+  fi
+
+  if [ "${bringup_console}" = "1" ]; then
+    export SILICAVM_BRINGUP_CONSOLE="1"
+    extra_params="earlycon=pl011,mmio32,0x6000 console=ttyAMA0,115200 loglevel=8 ignore_loglevel printk.devkmsg=on ${extra_params}"
+    set -- "$@" --serial "type=file,hardware=sbsa,num=1,path=${log_file}"
+  else
+    unset SILICAVM_BRINGUP_CONSOLE 2>/dev/null || true
+    set -- "$@" --serial "type=file,path=${log_file},hardware=serial,earlycon=true"
+  fi
+
+  "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" &
   echo "$!" > "${PID_FILE}"
-  echo "[OK] crosvm started (pid=$!, Auto-Max RAM=${auto_mem_mib} MiB, uart=${uart_log}, dtb=${emitted_dtb})"
+  echo "[OK] crosvm started (pid=$!, Auto-Max RAM=${auto_mem_mib} MiB, ufs=${ufs_lun0}, uart=${uart_log}, dtb=${emitted_dtb})"
 }
 
 SUBCMD="${1:-status}"
