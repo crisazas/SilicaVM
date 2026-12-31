@@ -1,0 +1,947 @@
+// SPDX-License-Identifier: GPL-3.0-only
+package org.androidemulator.app.ui
+
+import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
+import org.androidemulator.app.BuildConfig
+import org.androidemulator.app.R
+import org.androidemulator.app.model.GuestProfile
+import org.androidemulator.app.model.HostStatus
+import org.androidemulator.app.model.ReleaseUpdateInfo
+import org.androidemulator.app.model.ThermalProfile
+import org.androidemulator.app.model.UpdateUiState
+import org.androidemulator.app.runtime.RuntimeBridge
+import org.androidemulator.app.updater.GitHubUpdater
+import kotlin.math.roundToInt
+
+private const val PREFS_NAME = "android_emulator_prefs"
+private const val KEY_GITHUB_REPO = "github_repo"
+private const val KEY_AUTO_CHECK = "auto_check_updates"
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val bridge = remember { RuntimeBridge() }
+    val updater = remember { GitHubUpdater() }
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var hostStatus by remember { mutableStateOf(HostStatus()) }
+    var hostError by remember { mutableStateOf<String?>(null) }
+    var profiles by remember { mutableStateOf<List<GuestProfile>>(emptyList()) }
+    var selectedGuestId by remember { mutableStateOf("sony-xperia-1-vii-stock") }
+    var ramMb by remember { mutableFloatStateOf(6144f) }
+    var vcpus by remember { mutableIntStateOf(8) }
+    var thermal by remember { mutableStateOf(ThermalProfile.AUTO) }
+    var lastConsoleOutput by remember { mutableStateOf("") }
+    var isBusy by remember { mutableStateOf(false) }
+
+    var githubRepo by remember {
+        mutableStateOf(prefs.getString(KEY_GITHUB_REPO, BuildConfig.GITHUB_REPO) ?: BuildConfig.GITHUB_REPO)
+    }
+    var autoCheckUpdates by remember {
+        mutableStateOf(prefs.getBoolean(KEY_AUTO_CHECK, true))
+    }
+    var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    var bannerDismissed by remember { mutableStateOf(false) }
+
+    fun refreshAll() {
+        scope.launch {
+            isBusy = true
+            val (status, err) = bridge.fetchHostStatus()
+            hostStatus = status
+            hostError = err
+            profiles = bridge.fetchGuestProfiles()
+            if (profiles.none { it.id == selectedGuestId } && profiles.isNotEmpty()) {
+                selectedGuestId = profiles.first().id
+            }
+            if (status.memory.recommendedGuestMb > 0) {
+                ramMb = status.memory.recommendedGuestMb.toFloat()
+            }
+            isBusy = false
+        }
+    }
+
+    fun checkUpdates(silentIfUpToDate: Boolean) {
+        scope.launch {
+            updateState = UpdateUiState.Checking
+            val result = updater.checkLatestRelease(githubRepo, BuildConfig.VERSION_NAME)
+            result.onSuccess { info ->
+                if (info != null) {
+                    bannerDismissed = false
+                    updateState = UpdateUiState.Available(info)
+                } else {
+                    updateState = if (silentIfUpToDate) {
+                        UpdateUiState.Idle
+                    } else {
+                        UpdateUiState.UpToDate(BuildConfig.VERSION_NAME)
+                    }
+                }
+            }.onFailure { err ->
+                updateState = if (silentIfUpToDate) {
+                    UpdateUiState.Idle
+                } else {
+                    UpdateUiState.Error(err.message ?: "Network error")
+                }
+            }
+        }
+    }
+
+    fun performUpdate(info: ReleaseUpdateInfo) {
+        if (info.apkDownloadUrl == null) {
+            updateState = UpdateUiState.Error(
+                context.getString(R.string.update_no_apk_asset, info.tagName)
+            )
+            return
+        }
+        scope.launch {
+            updateState = UpdateUiState.Downloading(info, 0)
+            val res = updater.downloadAndVerifyApk(
+                context = context,
+                info = info,
+                onProgress = { pct -> updateState = UpdateUiState.Downloading(info, pct) },
+                onVerifying = { updateState = UpdateUiState.Verifying(info) },
+            )
+            res.onSuccess { apkFile ->
+                updateState = UpdateUiState.ReadyToInstall(info)
+                updater.launchInstaller(context, apkFile)
+            }.onFailure { err ->
+                val msg = if (err is SecurityException) {
+                    context.getString(R.string.update_sha_mismatch)
+                } else {
+                    err.message ?: "Download failed"
+                }
+                updateState = UpdateUiState.Error(msg)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshAll()
+        if (autoCheckUpdates) {
+            checkUpdates(silentIfUpToDate = true)
+        }
+    }
+
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        topBar = {
+            LargeTopAppBar(
+                title = {
+                    Column {
+                        Text(
+                            text = when (selectedTab) {
+                                0 -> stringResource(R.string.guests_header_title)
+                                1 -> stringResource(R.string.host_header_title)
+                                else -> stringResource(R.string.settings_header_title)
+                            }
+                        )
+                        Text(
+                            text = stringResource(R.string.app_subtitle),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { refreshAll() }, enabled = !isBusy) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = stringResource(R.string.action_refresh),
+                        )
+                    }
+                },
+                scrollBehavior = scrollBehavior,
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Rounded.Smartphone, contentDescription = null) },
+                    label = { Text(stringResource(R.string.nav_guests)) },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Rounded.Memory, contentDescription = null) },
+                    label = { Text(stringResource(R.string.nav_host)) },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                    label = { Text(stringResource(R.string.nav_settings)) },
+                )
+            }
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            if (isBusy) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+
+            UpdateBanner(
+                state = updateState,
+                dismissed = bannerDismissed,
+                onDismiss = { bannerDismissed = true },
+                onInstall = { performUpdate(it) },
+            )
+
+            when (selectedTab) {
+                0 -> GuestsTab(
+                    profiles = profiles,
+                    selectedGuestId = selectedGuestId,
+                    hostStatus = hostStatus,
+                    ramMb = ramMb,
+                    vcpus = vcpus,
+                    thermal = thermal,
+                    onSelectGuest = { selectedGuestId = it },
+                    onRamChange = { ramMb = it },
+                    onVcpusChange = { vcpus = it },
+                    onThermalChange = { thermal = it },
+                    onSmokeTest = {
+                        scope.launch {
+                            isBusy = true
+                            val res = bridge.runSmokeTest()
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            selectedTab = 2
+                            isBusy = false
+                        }
+                    },
+                    onLaunchOrStop = {
+                        scope.launch {
+                            isBusy = true
+                            val res = if (hostStatus.vmRunning) {
+                                bridge.stopGuest()
+                            } else {
+                                bridge.startGuest(selectedGuestId, ramMb.roundToInt(), vcpus, thermal)
+                            }
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            refreshAll()
+                        }
+                    },
+                )
+                1 -> HostTab(
+                    hostStatus = hostStatus,
+                    hostError = hostError,
+                    onLoadModules = {
+                        scope.launch {
+                            isBusy = true
+                            val res = bridge.loadGkiModules()
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            refreshAll()
+                        }
+                    },
+                )
+                else -> SettingsTab(
+                    githubRepo = githubRepo,
+                    autoCheckUpdates = autoCheckUpdates,
+                    updateState = updateState,
+                    lastConsoleOutput = lastConsoleOutput,
+                    onRepoChange = { githubRepo = it },
+                    onSaveRepo = {
+                        prefs.edit().putString(KEY_GITHUB_REPO, githubRepo.trim()).apply()
+                    },
+                    onAutoCheckChange = { enabled ->
+                        autoCheckUpdates = enabled
+                        prefs.edit().putBoolean(KEY_AUTO_CHECK, enabled).apply()
+                    },
+                    onCheckUpdates = { checkUpdates(silentIfUpToDate = false) },
+                    onPerformUpdate = { performUpdate(it) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateBanner(
+    state: UpdateUiState,
+    dismissed: Boolean,
+    onDismiss: () -> Unit,
+    onInstall: (ReleaseUpdateInfo) -> Unit,
+) {
+    val visible = !dismissed && (
+        state is UpdateUiState.Available ||
+            state is UpdateUiState.Downloading ||
+            state is UpdateUiState.Verifying ||
+            state is UpdateUiState.ReadyToInstall
+        )
+    AnimatedVisibility(visible = visible) {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+            ),
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                when (state) {
+                    is UpdateUiState.Available -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.SystemUpdate, contentDescription = null)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = stringResource(R.string.update_available_title, state.info.tagName),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.update_available_body, BuildConfig.VERSION_NAME),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onInstall(state.info) }) {
+                                Text(stringResource(R.string.action_update_now))
+                            }
+                            TextButton(onClick = onDismiss) {
+                                Text(stringResource(R.string.action_dismiss))
+                            }
+                        }
+                    }
+                    is UpdateUiState.Downloading -> {
+                        Text(
+                            text = stringResource(R.string.update_downloading, state.percent),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { state.percent / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    is UpdateUiState.Verifying -> {
+                        Text(
+                            text = stringResource(R.string.update_verifying_sha),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    is UpdateUiState.ReadyToInstall -> {
+                        Text(
+                            text = stringResource(R.string.update_ready_install),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                    }
+                    else -> {}
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GuestsTab(
+    profiles: List<GuestProfile>,
+    selectedGuestId: String,
+    hostStatus: HostStatus,
+    ramMb: Float,
+    vcpus: Int,
+    thermal: ThermalProfile,
+    onSelectGuest: (String) -> Unit,
+    onRamChange: (Float) -> Unit,
+    onVcpusChange: (Int) -> Unit,
+    onThermalChange: (ThermalProfile) -> Unit,
+    onSmokeTest: () -> Unit,
+    onLaunchOrStop: () -> Unit,
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text(
+                text = stringResource(R.string.guests_header_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        items(profiles, key = { it.id }) { profile ->
+            val selected = profile.id == selectedGuestId
+            Card(
+                onClick = { onSelectGuest(profile.id) },
+                shape = RoundedCornerShape(28.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (selected) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer
+                    }
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = profile.marketingName,
+                            style = MaterialTheme.typography.titleLarge,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = stringResource(
+                            R.string.guest_detail_line,
+                            profile.androidVersion,
+                            profile.model,
+                            profile.width,
+                            profile.height,
+                            profile.refreshHz,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.guest_strongbox_line,
+                            profile.strongboxMode,
+                            profile.gpuBackend,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (profile.status == "mvp-primary") {
+                            AssistChip(
+                                onClick = {},
+                                label = { Text(stringResource(R.string.guest_badge_mvp)) },
+                            )
+                        }
+                        AssistChip(
+                            onClick = {},
+                            label = {
+                                Text(
+                                    stringResource(
+                                        if (profile.sameSiliconGpu) R.string.guest_badge_same_silicon
+                                        else R.string.guest_badge_cross_gpu
+                                    )
+                                )
+                            },
+                        )
+                        if (profile.stockUntouched) {
+                            AssistChip(
+                                onClick = {},
+                                label = { Text(stringResource(R.string.guest_badge_stock)) },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(
+                            if (profile.firmwareLocked) R.string.guest_fw_verified
+                            else R.string.guest_fw_pending
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (profile.firmwareLocked) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(28.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = stringResource(R.string.guest_launch_config_title),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    val maxRam = hostStatus.memory.maxGuestMb.coerceAtLeast(4096).toFloat()
+                    Text(
+                        text = stringResource(R.string.guest_ram_label, ramMb.roundToInt()),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Slider(
+                        value = ramMb.coerceIn(2048f, maxRam),
+                        onValueChange = { raw ->
+                            val snapped = ((raw / 512f).roundToInt() * 512).toFloat()
+                            onRamChange(snapped)
+                        },
+                        valueRange = 2048f..maxRam,
+                    )
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.guest_vcpus_label, vcpus),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(4, 6, 8).forEach { count ->
+                            FilterChip(
+                                selected = vcpus == count,
+                                onClick = { onVcpusChange(count) },
+                                label = { Text("$count") },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.guest_thermal_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThermalProfile.entries.forEach { t ->
+                            val labelRes = when (t) {
+                                ThermalProfile.AUTO -> R.string.thermal_auto
+                                ThermalProfile.COOL -> R.string.thermal_cool
+                                ThermalProfile.MAX -> R.string.thermal_max
+                            }
+                            FilterChip(
+                                selected = thermal == t,
+                                onClick = { onThermalChange(t) },
+                                label = { Text(stringResource(labelRes)) },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = onLaunchOrStop,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(18.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (hostStatus.vmRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                stringResource(
+                                    if (hostStatus.vmRunning) R.string.action_stop_vm
+                                    else R.string.action_launch_vm
+                                )
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = onSmokeTest,
+                            shape = RoundedCornerShape(18.dp),
+                        ) {
+                            Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.action_smoke_test))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HostTab(
+    hostStatus: HostStatus,
+    hostError: String?,
+    onLoadModules: () -> Unit,
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text(
+                text = stringResource(R.string.host_header_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (!hostStatus.rootActive) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(24.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Rounded.Warning, contentDescription = null)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            text = hostError?.takeIf { it.isNotBlank() }
+                                ?: stringResource(R.string.host_no_root_warning, BuildConfig.STAGE_DIR),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.host_card_identity)) {
+                KeyValueRow(stringResource(R.string.host_row_model), "${hostStatus.model} (${hostStatus.device})")
+                KeyValueRow(stringResource(R.string.host_row_soc), hostStatus.soc)
+                KeyValueRow(stringResource(R.string.host_row_kernel), hostStatus.kernel)
+                KeyValueRow(stringResource(R.string.host_row_verified_boot), hostStatus.verifiedBoot)
+                KeyValueRow(stringResource(R.string.host_row_bootloader), hostStatus.bootloaderState)
+                KeyValueRow(
+                    stringResource(R.string.host_row_battery_temp),
+                    stringResource(R.string.host_battery_temp_value, hostStatus.batteryTempDeciC / 10.0),
+                )
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.host_card_subsystems)) {
+                KeyValueRow(
+                    stringResource(R.string.host_row_root),
+                    stringResource(if (hostStatus.rootActive) R.string.state_ready else R.string.state_missing),
+                )
+                KeyValueRow(
+                    stringResource(R.string.host_row_gunyah),
+                    stringResource(if (hostStatus.gunyahReady) R.string.state_ready else R.string.state_missing),
+                )
+                KeyValueRow(
+                    stringResource(R.string.host_row_kgsl),
+                    stringResource(if (hostStatus.kgslReady) R.string.state_ready else R.string.state_missing),
+                )
+                KeyValueRow(stringResource(R.string.host_row_crosvm), hostStatus.crosvmVersion)
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.host_card_modules)) {
+                KeyValueRow(
+                    "gh_hugepage_reserve",
+                    stringResource(if (hostStatus.modules.ghHugepageReserve) R.string.state_loaded else R.string.state_not_loaded),
+                )
+                KeyValueRow(
+                    "gunyah_host_share",
+                    stringResource(if (hostStatus.modules.gunyahHostShare) R.string.state_loaded else R.string.state_not_loaded),
+                )
+                KeyValueRow(
+                    "gh_unmovable",
+                    stringResource(if (hostStatus.modules.ghUnmovable) R.string.state_loaded else R.string.state_not_loaded),
+                )
+                KeyValueRow(
+                    "udmabuf (msm_prime)",
+                    stringResource(if (hostStatus.modules.udmabuf) R.string.state_loaded else R.string.state_not_loaded),
+                )
+                Spacer(Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = onLoadModules,
+                    enabled = hostStatus.rootActive,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Text(stringResource(R.string.action_load_modules))
+                }
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.host_card_memory)) {
+                val mem = hostStatus.memory
+                val ratio = if (mem.totalMb > 0) (mem.availableMb.toFloat() / mem.totalMb).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(
+                    progress = { ratio },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(10.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = stringResource(
+                        R.string.host_mem_summary,
+                        mem.availableMb,
+                        mem.totalMb,
+                        mem.hugepagePoolMb,
+                        mem.recommendedGuestMb,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.host_mem_tuning,
+                        mem.hostReserveMb,
+                        mem.coalesceMb,
+                        mem.parcelMb,
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(
+    githubRepo: String,
+    autoCheckUpdates: Boolean,
+    updateState: UpdateUiState,
+    lastConsoleOutput: String,
+    onRepoChange: (String) -> Unit,
+    onSaveRepo: () -> Unit,
+    onAutoCheckChange: (Boolean) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onPerformUpdate: (ReleaseUpdateInfo) -> Unit,
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text(
+                text = stringResource(R.string.settings_header_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.settings_updates_card)) {
+                Text(
+                    text = stringResource(
+                        R.string.settings_installed_version,
+                        BuildConfig.VERSION_NAME,
+                        BuildConfig.VERSION_CODE,
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = githubRepo,
+                    onValueChange = onRepoChange,
+                    label = { Text(stringResource(R.string.settings_repo_label)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_auto_check),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Switch(checked = autoCheckUpdates, onCheckedChange = onAutoCheckChange)
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        onSaveRepo()
+                        onCheckUpdates()
+                    }) {
+                        Text(stringResource(R.string.action_check_updates))
+                    }
+                    OutlinedButton(onClick = onSaveRepo) {
+                        Text(stringResource(R.string.action_save))
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                when (updateState) {
+                    UpdateUiState.Checking -> Text(stringResource(R.string.update_checking))
+                    is UpdateUiState.UpToDate -> Text(
+                        stringResource(R.string.update_up_to_date, updateState.currentVersion),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    is UpdateUiState.Available -> {
+                        Text(
+                            stringResource(R.string.update_available_title, updateState.info.tagName),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        FilledTonalButton(onClick = { onPerformUpdate(updateState.info) }) {
+                            Text(stringResource(R.string.action_update_now))
+                        }
+                    }
+                    is UpdateUiState.Error -> Text(
+                        stringResource(R.string.update_error, updateState.message),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    else -> {}
+                }
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.settings_language_card)) {
+                Text(
+                    text = stringResource(R.string.settings_language_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.settings_console_card)) {
+                Text(
+                    text = lastConsoleOutput.ifBlank { stringResource(R.string.settings_console_empty) },
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelemetryCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Card(
+        shape = RoundedCornerShape(28.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Text(text = title, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(10.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun KeyValueRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(12.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}

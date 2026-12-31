@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/core-bus",
+    "crates/stealth-fdt",
+    "crates/qcom-sm8750",
 ]
 
 [workspace.package]

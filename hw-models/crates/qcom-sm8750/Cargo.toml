@@ -1,0 +1,9 @@
+[package]
+name = "qcom-sm8750"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Phase-1 Snapdragon 8 Elite (SM8750) MMIO and SMC hardware models for stealth stock kernel boot."
+
+[dependencies]
+core-bus = { path = "../core-bus" }

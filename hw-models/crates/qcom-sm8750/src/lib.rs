@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Phase-1 Qualcomm Snapdragon 8 Elite (`SM8750`) MMIO and SMC device models.
+//!
+//! Shared across all `qcom-sm8750` guests (Sony Xperia 1 VII, Samsung Galaxy S25,
+//! Samsung Galaxy S25 Ultra, etc.).
+
+pub mod qsee_smc;
+pub mod rpmh;
+pub mod thermal;
+pub mod uart;
+pub mod ufs_ice;
+
+pub use qsee_smc::Sm8750QseeSmc;
+pub use rpmh::Sm8750RpmhStub;
+pub use thermal::Sm8750ThermalStub;
+pub use uart::Sm8750GeniUart;
+pub use ufs_ice::Sm8750UfsIceStub;

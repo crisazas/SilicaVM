@@ -5,3 +5,14 @@ version = 4
 [[package]]
 name = "core-bus"
 version = "0.1.0"
+
+[[package]]
+name = "qcom-sm8750"
+version = "0.1.0"
+dependencies = [
+ "core-bus",
+]
+
+[[package]]
+name = "stealth-fdt"
+version = "0.1.0"

@@ -1,0 +1,8 @@
+[package]
+name = "stealth-fdt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency FDT v17 parser, sanitizer, and stealth auditor stripping virtio/hypervisor traces."
+
+[dependencies]

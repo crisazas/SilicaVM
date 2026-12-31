@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!-- Base English localization. Add values-<lang>/strings.xml to support additional languages. -->
+<resources>
+    <string name="app_name">Android Emulator</string>
+    <string name="app_subtitle">Native EL1 Gunyah VMM</string>
+
+    <!-- Bottom Navigation -->
+    <string name="nav_guests">Guests</string>
+    <string name="nav_host">Host</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Common Actions & States -->
+    <string name="action_refresh">Refresh</string>
+    <string name="action_launch_vm">Launch VM</string>
+    <string name="action_stop_vm">Stop VM</string>
+    <string name="action_smoke_test">Smoke test</string>
+    <string name="action_load_modules">Load GKI modules</string>
+    <string name="action_check_updates">Check for updates</string>
+    <string name="action_update_now">Update now</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_save">Save</string>
+    <string name="state_ready">Ready</string>
+    <string name="state_missing">Missing</string>
+    <string name="state_loaded">Loaded</string>
+    <string name="state_not_loaded">Not loaded</string>
+    <string name="state_running">Running</string>
+    <string name="state_stopped">Stopped</string>
+    <string name="state_unknown">Unknown</string>
+
+    <!-- GitHub Releases Auto-Updater -->
+    <string name="update_available_title">Update available: %1$s</string>
+    <string name="update_available_body">A newer release is available on GitHub (installed: %1$s).</string>
+    <string name="update_checking">Checking GitHub Releases…</string>
+    <string name="update_up_to_date">You are up to date (%1$s).</string>
+    <string name="update_downloading">Downloading update (%1$d%%)…</string>
+    <string name="update_verifying_sha">Verifying SHA-256 checksum…</string>
+    <string name="update_sha_mismatch">SHA-256 verification failed. Installation aborted.</string>
+    <string name="update_ready_install">Update verified. Opening installer…</string>
+    <string name="update_no_apk_asset">Release found (%1$s), but no APK asset is attached yet.</string>
+    <string name="update_error">Update check failed: %1$s</string>
+
+    <!-- Guests Tab -->
+    <string name="guests_header_title">Emulated Devices</string>
+    <string name="guests_header_subtitle">Hardware-virtualized Android profiles over Gunyah EL1</string>
+    <string name="guest_badge_same_silicon">Same-Silicon GPU</string>
+    <string name="guest_badge_cross_gpu">Cross-GPU</string>
+    <string name="guest_badge_stock">Untouched Stock</string>
+    <string name="guest_badge_mvp">MVP Primary</string>
+    <string name="guest_fw_verified">Firmware SHA-256 verified</string>
+    <string name="guest_fw_pending">Firmware not staged yet</string>
+    <string name="guest_detail_line">Android %1$d • %2$s • %3$dx%4$d @ %5$d Hz</string>
+    <string name="guest_strongbox_line">StrongBox: %1$s • GPU: %2$s</string>
+    <string name="guest_launch_config_title">Launch Tuning</string>
+    <string name="guest_ram_label">Guest RAM: %1$d MiB</string>
+    <string name="guest_vcpus_label">vCPUs: %1$d</string>
+    <string name="guest_thermal_label">Thermal profile</string>
+    <string name="thermal_auto">Auto</string>
+    <string name="thermal_cool">Cool</string>
+    <string name="thermal_max">Max</string>
+
+    <!-- Host Tab -->
+    <string name="host_header_title">Host Telemetry</string>
+    <string name="host_header_subtitle">Live pre-flight check of Gunyah, KGSL, modules, and RAM pool</string>
+    <string name="host_card_identity">Device &amp; Integrity</string>
+    <string name="host_card_subsystems">Virtualization &amp; GPU</string>
+    <string name="host_card_modules">GKI Host Modules</string>
+    <string name="host_card_memory">Gunyah RAM Headroom</string>
+    <string name="host_row_model">Model</string>
+    <string name="host_row_soc">SoC</string>
+    <string name="host_row_kernel">Kernel</string>
+    <string name="host_row_verified_boot">Verified Boot</string>
+    <string name="host_row_bootloader">Bootloader</string>
+    <string name="host_row_root">Root (su / KernelSU)</string>
+    <string name="host_row_gunyah">/dev/gunyah</string>
+    <string name="host_row_kgsl">/dev/kgsl-3d0</string>
+    <string name="host_row_crosvm">crosvm VMM</string>
+    <string name="host_row_battery_temp">Battery temperature</string>
+    <string name="host_mem_summary">Available %1$d / %2$d MiB • 2 MiB pool %3$d MiB • Recommended guest %4$d MiB</string>
+    <string name="host_mem_tuning">Reserve %1$d MiB • Coalesce +%2$d MiB • Parcel %3$d MiB</string>
+    <string name="host_battery_temp_value">%1$.1f °C</string>
+    <string name="host_no_root_warning">Root access is inactive or runtime.sh is not staged under %1$s. Run scripts/stage.sh via ADB or activate temporary root.</string>
+
+    <!-- Settings Tab -->
+    <string name="settings_header_title">Settings &amp; Updates</string>
+    <string name="settings_header_subtitle">GitHub Releases self-updater, localization, and diagnostics</string>
+    <string name="settings_updates_card">GitHub Releases Updater</string>
+    <string name="settings_repo_label">GitHub repository (owner/repo)</string>
+    <string name="settings_installed_version">Installed version: %1$s (code %2$d)</string>
+    <string name="settings_auto_check">Check for updates on startup</string>
+    <string name="settings_language_card">Language</string>
+    <string name="settings_language_hint">All strings are externalized in Android resources (default: English). Additional locales can be added under res/values-&lt;code&gt;/strings.xml.</string>
+    <string name="settings_console_card">Last Command Output</string>
+    <string name="settings_console_empty">No runtime commands executed yet.</string>
+</resources>

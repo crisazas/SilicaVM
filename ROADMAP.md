@@ -17,15 +17,12 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 
 ## Phase 1 — Stealth Gunyah Bring-up & Headless Stock Kernel Boot
 ### Phase 1A — MVP #1: Sony Xperia 1 VII (`sony-xperia-1-vii-stock`)
-- [ ] Probe connected Galaxy S25 host (`SM-S931B`, `dfroot`/KernelSU) and validate `gh_hugepage_reserve` + `gunyah_host_share` + `udmabuf` loading + RAM harvesting pipeline.
+- [x] Probe connected Galaxy S25 host (`SM-S931B`, `dfroot`/KernelSU), stage `crosvm-android-arm64` + GKI 6.6 modules + clean-room `runtime.sh`, and pass live non-destructive Gunyah smoke test.
+- [x] Implement **Stealth FDT Builder & Auditor** (`hw-models/crates/stealth-fdt/`) with round-trip FDT v17 parsing/sanitization and zero-trace verification tests.
+- [x] Implement initial `hw-models/crates/qcom-sm8750/` MMIO & SMC Rust models (`GENI UART`, `RPMh RSC`, `QSEE/SCM`, `TSENS thermal`, `UFSHCI 4.0 + ICE`).
+- [x] Build and install **Material 3 Expressive** Android companion app (`android-app/`, i18n English base + GitHub Releases SHA-256 self-updater + live host telemetry) directly on Galaxy S25.
 - [ ] Unpack local Xperia 1 VII stock firmware (`boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, `super.img`), inspect its real `SM8750` DTB, and lock SHA-256 hashes in `firmware.lock`.
-- [ ] Implement the **Stealth FDT Builder** (`vmm/core/`) that strips all `virtio`/`crosvm` DT nodes and loads the authentic `SM8750` Device Tree layout.
-- [ ] Implement Phase-1 `hw-models/soc/qcom-sm8750/` MMIO + SMC stubs required for the **untouched Xperia 1 VII stock kernel** to reach `init` and `logcat` over emulated UART/ramconsole:
-  - GICv3 + ARM Generic Timer (`19.2 MHz` native `SM8750` frequency — zero scaling needed on same-silicon!).
-  - Essential `SCM` / `QSEE` SMC/HVC trap handlers.
-  - Clock/RPMh/regulator/interconnect stub MMIO models.
-  - Emulated **UFS + ICE (Inline Crypto Engine)** controller backed by local raw disk images (`super`, `userdata`, `metadata`, `vbmeta`, `vendor_boot`).
-  - Thermal zone stubs (`sysfs` thermal hierarchy).
+- [ ] Wire `qcom-sm8750` `MmioDevice`s + `stealth-fdt` directly into `crosvm`'s `aarch64` machine builder and boot the untouched Xperia 1 VII stock kernel to Android `init` / `logcat` over GENI UART.
 
 ### Phase 1B — MVP #2: Samsung Galaxy S25 (`samsung-s25-stock`) Delta
 - [ ] Reuse 100% of `qcom-sm8750` models from Phase 1A and add Samsung-specific stubs (Samsung hypervisor `UH`/`RKP`/`KDP` probes, `PROCA`/`FIVE`/`DEFEX` checks, Samsung thermal/TSP nodes).

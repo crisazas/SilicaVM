@@ -2,6 +2,11 @@
 out/
 build/
 target/
+android-app/.gradle/
+android-app/local.properties
+android-app/**/build/
+*.apk
+*.aab
 *.o
 *.a
 *.so
