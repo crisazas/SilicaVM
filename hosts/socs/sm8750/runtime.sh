@@ -374,13 +374,13 @@ start_thermal_watchdog_guard() {
       b_l1=43000; b_l2=46000; b_l3=48000; b_shut=50000
       ;;
     *)
-      # auto / balanced (tuned for Zero-Copy VBO): full native Oryon speed below 43C,
-      # smoothly stepping down only when battery actually warms up.
-      l0_p0=3532800; l0_p6=4473600; l0_gpu=1100
-      l1_p0=2918400; l1_p6=3513600; l1_gpu=832
+      # auto / balanced (S25 SM8750 sweet-spot tuned for Zero-Copy VBO + cool thermals):
+      # snappy Oryon clocks below 43.5C with smooth SIOP stepping if battery warms up.
+      l0_p0=2918400; l0_p6=3840000; l0_gpu=1050
+      l1_p0=2688000; l1_p6=3340800; l1_gpu=832
       l2_p0=2400000; l2_p6=2841600; l2_gpu=607
       l3_p0=1795200; l3_p6=2256000; l3_gpu=443
-      b_l1=43000; b_l2=45500; b_l3=48000; b_shut=50000
+      b_l1=43500; b_l2=46000; b_l3=48000; b_shut=50000
       ;;
   esac
 
@@ -608,14 +608,15 @@ harvest_max_ram_full() {
   [ -n "${stopped_svcs}" ] && printf '%s\n' "${stopped_svcs}" >> "${STOPPED_SVCS_FILE}"
   [ -n "${stopped_hals}" ] && printf '%s\n' "${stopped_hals}" >> "${STOPPED_HALS_FILE}"
 
-  # Switch policy0 to schedutil (500 us) so idle E/P cores drop straight to 556 MHz
-  # while keeping Prime policy6 responsive under the 4-level SIOP thermal guard.
-  for pol in /sys/devices/system/cpu/cpufreq/policy*; do
-    if grep -qw schedutil "${pol}/scaling_available_governors" 2>/dev/null; then
-      echo schedutil > "${pol}/scaling_governor" 2>/dev/null || true
-      echo 500 > "${pol}/schedutil/rate_limit_us" 2>/dev/null || true
-    fi
-  done
+  # Switch policy0 (6x Oryon-M) to schedutil (500 us) so idle cores drop straight to 556 MHz
+  # while keeping Prime policy6 (2x Oryon-L) on walt under the 4-level SIOP thermal guard.
+  if grep -qw schedutil /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null; then
+    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+    echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null || true
+  fi
+  if grep -qw walt /sys/devices/system/cpu/cpufreq/policy6/scaling_available_governors 2>/dev/null; then
+    echo walt > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null || true
+  fi
   start_thermal_watchdog_guard "${tprof}"
 
   # Snapshot original zram0 / RAM Plus state once, then reset zram0 to free UNMOVABLE slabs

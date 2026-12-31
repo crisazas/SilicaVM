@@ -57,10 +57,13 @@ use devices::IrqLevelEvent;
 use devices::Suspendable;
 use qcom_sm8750::build_sm8750_cmd_db_image;
 use qcom_sm8750::build_sm8750_smem_image;
+use qcom_sm8750::spawn_host_button_bridge;
 use qcom_sm8750::spawn_host_touch_bridge;
+use qcom_sm8750::wake_host_touchscreen;
 use qcom_sm8750::AtmelMxtTouch;
 use qcom_sm8750::GeniDmaOp;
 use qcom_sm8750::GlinkQrtrSensorHub;
+use qcom_sm8750::HostButton;
 use qcom_sm8750::Sm8750GeniI2c;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750Ipcc;
@@ -729,6 +732,35 @@ fn ensure_host_backlight_on() {
     let _ = std::fs::write(BL_PATH, format!("{target}\n"));
 }
 
+/// Apply a guest DCS `0x51` brightness level (`0..=4095`) directly onto the physical host
+/// `/sys/class/backlight/panel0-backlight/brightness` node (`0` blanks the OLED when guest sleeps;
+/// `1..=4095` scales smoothly across the comfortable non-HBM manual range `80..=6000`).
+fn apply_host_backlight_level(
+    guest_level: u32,
+    last_level: &mut Option<u32>,
+    last_nonzero: &mut u32,
+) {
+    const BL_PATH: &str = "/sys/class/backlight/panel0-backlight/brightness";
+    let clamped = guest_level.min(4095);
+    if *last_level == Some(clamped) {
+        return;
+    }
+    let was_off = *last_level == Some(0);
+    *last_level = Some(clamped);
+    if clamped == 0 {
+        let _ = std::fs::write(BL_PATH, "0\n");
+        return;
+    }
+    *last_nonzero = clamped;
+    let host_target = 80 + ((u64::from(clamped) * 5920) / 4095) as u32;
+    if was_off {
+        let _ = wake_host_touchscreen();
+        // Samsung SDE needs a changed value to emit `ss_brightness_dcs` after blanking.
+        let _ = std::fs::write(BL_PATH, format!("{}\n", host_target.saturating_sub(1)));
+    }
+    let _ = std::fs::write(BL_PATH, format!("{host_target}\n"));
+}
+
 type DisplayMailbox = Arc<(
     std::sync::Mutex<Option<(qcom_sm8750::CommittedFrame, qcom_sm8750::SmmuContextState)>>,
     Condvar,
@@ -747,6 +779,9 @@ struct MdssDisplayAdapter {
     last_seq: u64,
     last_cb_idx: Option<usize>,
     trace_budget: u32,
+    dsi_cmd_log_budget: u32,
+    last_guest_bl: Option<u32>,
+    last_nonzero_bl: u32,
     mailbox: Option<DisplayMailbox>,
 }
 
@@ -761,8 +796,8 @@ impl MdssDisplayAdapter {
         let irq_banks = inner.irq_state_handle();
 
         // Hardware 120 Hz VSYNC/TE ticker (`8333 us` period): delivers `INTF_TEAR_RD_PTR` /
-        // `INTF_VSYNC` / `PP_RD_PTR` IRQs whenever guest `msm_drm` has VSYNC enabled, eliminating
-        // the 100 ms `wait_for_vblank` / `wait_for_wr_ptr` timeouts that previously capped UI at 10 FPS.
+        // `INTF_VSYNC` / `PP_RD_PTR` IRQs whenever guest `msm_drm` has VSYNC enabled, and drops
+        // to low-power 50 ms polling when VSYNC is disabled so idle host CPU stays cool.
         if let Some(ref evt) = irq_evt {
             let vsync_banks = Arc::clone(&irq_banks);
             let vsync_evt = Arc::clone(evt);
@@ -770,8 +805,19 @@ impl MdssDisplayAdapter {
                 .name("silicavm-vsync".to_string())
                 .spawn(move || {
                     const PERIOD: std::time::Duration = std::time::Duration::from_micros(8333);
+                    const IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
                     let mut next_tick = Instant::now() + PERIOD;
                     loop {
+                        let vsync_armed = vsync_banks
+                            .lock()
+                            .ok()
+                            .map(|st| st.has_enabled_vsync())
+                            .unwrap_or(false);
+                        if !vsync_armed {
+                            std::thread::sleep(IDLE_POLL);
+                            next_tick = Instant::now() + PERIOD;
+                            continue;
+                        }
                         let now = Instant::now();
                         if next_tick > now {
                             std::thread::sleep(next_tick - now);
@@ -861,7 +907,100 @@ impl MdssDisplayAdapter {
             last_seq: 0,
             last_cb_idx: None,
             trace_budget: 16,
+            dsi_cmd_log_budget: 24,
+            last_guest_bl: None,
+            last_nonzero_bl: 2048,
             mailbox,
+        }
+    }
+
+    fn handle_dsi_dma_cmd(&mut self, dma_addr: u32, dma_len: u32) {
+        let len = (dma_len as usize).clamp(4, 64);
+        let pa = {
+            let iova = u64::from(dma_addr);
+            let smmu_pa = self.smmu.lock().ok().and_then(|st| {
+                st.translate_iova(self.last_cb_idx, iova, |p| read_guest_u64(&self.mem, p))
+                    .map(|(_, p)| p)
+            });
+            smmu_pa.or_else(|| (iova >= 0x8000_0000).then_some(iova))
+        };
+        let Some(pa) = pa else {
+            return;
+        };
+        let mut buf = [0u8; 64];
+        if self
+            .mem
+            .read_exact_at_addr(&mut buf[..len], GuestAddress(pa))
+            .is_err()
+        {
+            return;
+        }
+        let dt = buf[2] & 0x3f;
+        let mut parsed_bl: Option<u32> = None;
+        let mut dcs_op: Option<u8> = None;
+        match dt {
+            0x05 => {
+                // MIPI_DSI_DCS_SHORT_WRITE (0 params): 0x28 = Display Off, 0x29 = Display On
+                dcs_op = Some(buf[0]);
+                match buf[0] {
+                    0x28 | 0x10 => parsed_bl = Some(0),
+                    0x29 | 0x11 => {
+                        if self.last_guest_bl == Some(0) {
+                            parsed_bl = Some(self.last_nonzero_bl);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            0x15 => {
+                // MIPI_DSI_DCS_SHORT_WRITE_PARAM (1 param): [cmd, val, 0x15, flags]
+                dcs_op = Some(buf[0]);
+                if buf[0] == 0x51 {
+                    parsed_bl = Some((u32::from(buf[1]) * 4095) / 255);
+                }
+            }
+            0x39 => {
+                // MIPI_DSI_DCS_LONG_WRITE: [len_lo, len_hi, 0x39, flags, payload...]
+                let plen = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+                if plen >= 2 && 4 + plen <= len {
+                    dcs_op = Some(buf[4]);
+                    if buf[4] == 0x51 {
+                        if plen >= 3 {
+                            let v = ((u32::from(buf[5]) << 8) | u32::from(buf[6])).min(4095);
+                            parsed_bl = Some(v);
+                        } else {
+                            parsed_bl = Some((u32::from(buf[5]) * 4095) / 255);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(bl) = parsed_bl {
+            if self.dsi_cmd_log_budget > 0 {
+                self.dsi_cmd_log_budget -= 1;
+                base::info!(
+                    "[silicavm-backlight] DSI DMA dt={:#04x} dcs={:?} guest_bl={}/4095 (dma={:#x} pa={:#x} len={})",
+                    dt,
+                    dcs_op,
+                    bl,
+                    dma_addr,
+                    pa,
+                    len
+                );
+            }
+            apply_host_backlight_level(bl, &mut self.last_guest_bl, &mut self.last_nonzero_bl);
+        } else if self.dsi_cmd_log_budget > 0 && len <= 16 {
+            self.dsi_cmd_log_budget -= 1;
+            base::info!(
+                "[silicavm-dsi-cmd] dma={:#x} pa={:#x} len={} dt={:#04x} bytes={:02x?}",
+                dma_addr,
+                pa,
+                len,
+                dt,
+                &buf[..len.min(12)]
+            );
         }
     }
 
@@ -1218,6 +1357,9 @@ impl BusDevice for MdssDisplayAdapter {
         let val = read_le_value(data);
         self.inner
             .write(info.offset, width_from_len(data.len()), val);
+        if let Some((dma_addr, dma_len)) = self.inner.take_dsi_dma_cmd() {
+            self.handle_dsi_dma_cmd(dma_addr, dma_len);
+        }
         if self.inner.take_irq_pending() {
             if let Some(ref evt) = self.irq_evt {
                 let _ = evt.trigger();
@@ -2358,14 +2500,26 @@ pub fn register_platform_devices(
                 .map_err(|e| format!("failed to insert sm8750-mdss-sde: {e}"))?;
 
             // Register SM8750 TLMM pinctrl/GPIO controller (`qcom,sun-tlmm` @ 0x0f000000)
-            // with shared register state so host touchscreen events raise TLMM GPIO 13 IRQ.
-            let (tlmm_spi, tlmm_evt) =
+            // with shared register state so host touchscreen events raise TLMM GPIO 13 IRQ
+            // and physical host Power/Vol+/Vol- buttons drive active-low GPIOs 100/101/102.
+            let (tlmm_spi, tlmm_evt_raw) =
                 allocate_edge_spi(irq_chip, system_allocator, "sm8750-sun-tlmm")?;
             ALLOCATED_TLMM_SPI.store(tlmm_spi, Ordering::SeqCst);
-            let tlmm_dev = Arc::new(Mutex::new(ScratchMmioDevice::new(
-                "sm8750-sun-tlmm",
-                SM8750_SUN_TLMM_SIZE,
-            )));
+            let tlmm_evt = Arc::new(tlmm_evt_raw);
+            // SM8750 (`qcom,sun-tlmm` @ 0x0f00_0000) places GPIO 0 at REG_BASE = 0x0010_0000:
+            //   tile_base = 0x0010_0000 + pin * 0x1000
+            //   +0x04 = io_reg (bit 0 = input level), +0x0c = intr_status_reg (bit 0 = IRQ status).
+            const TLMM_SUN_REG_BASE: usize = 0x0010_0000;
+            const TLMM_GPIO13_INTR_STATUS_IDX: usize = (TLMM_SUN_REG_BASE + 13 * 0x1000 + 0x0c) / 4;
+            let mut tlmm_scratch = ScratchMmioDevice::new("sm8750-sun-tlmm", SM8750_SUN_TLMM_SIZE);
+            // Active-low gpio-keys (Power=100, Vol+=101, Vol-=102): idle/released = logic high (1).
+            for pin in [100usize, 101, 102] {
+                let io_idx = (TLMM_SUN_REG_BASE + pin * 0x1000 + 0x04) / 4;
+                if let Some(slot) = tlmm_scratch.regs.get_mut(io_idx) {
+                    *slot = 1;
+                }
+            }
+            let tlmm_dev = Arc::new(Mutex::new(tlmm_scratch));
             mmio_bus
                 .insert(
                     Arc::clone(&tlmm_dev) as Arc<Mutex<dyn BusDevice>>,
@@ -2373,6 +2527,62 @@ pub fn register_platform_devices(
                     SM8750_SUN_TLMM_SIZE,
                 )
                 .map_err(|e| format!("failed to insert sm8750-sun-tlmm: {e}"))?;
+
+            // Attach non-grabbing physical host Power / Vol+ / Vol- bridge -> `/soc/gpio_keys`
+            {
+                let tlmm_for_btns = Arc::clone(&tlmm_dev);
+                let evt_for_btns = Arc::clone(&tlmm_evt);
+                let btn_log_count = Arc::new(AtomicU32::new(0));
+                match spawn_host_button_bridge(move |btn, pressed| {
+                    let pin = match btn {
+                        HostButton::Power => 100usize,
+                        HostButton::VolumeUp => 101usize,
+                        HostButton::VolumeDown => 102usize,
+                    };
+                    let io_idx = (TLMM_SUN_REG_BASE + pin * 0x1000 + 0x04) / 4;
+                    let intr_idx = (TLMM_SUN_REG_BASE + pin * 0x1000 + 0x0c) / 4;
+                    {
+                        let mut tlmm = tlmm_for_btns.lock();
+                        if let Some(slot) = tlmm.regs.get_mut(io_idx) {
+                            // GPIO_ACTIVE_LOW: pressed = 0, released = 1
+                            if pressed {
+                                *slot &= !1;
+                            } else {
+                                *slot |= 1;
+                            }
+                        }
+                        if let Some(slot) = tlmm.regs.get_mut(intr_idx) {
+                            *slot |= 1;
+                        }
+                    }
+                    let _ = evt_for_btns.trigger();
+                    let n = btn_log_count.fetch_add(1, Ordering::Relaxed);
+                    if n < 24 {
+                        base::info!(
+                            "[silicavm-buttons] {:?} {} -> TLMM gpio{}",
+                            btn,
+                            if pressed { "DOWN" } else { "UP" },
+                            pin
+                        );
+                    }
+                }) {
+                    Ok(devs) => {
+                        let desc: Vec<String> = devs
+                            .into_iter()
+                            .map(|(p, n)| format!("{p} ({n})"))
+                            .collect();
+                        base::info!(
+                            "SilicaVM: attached host physical button bridge [{}] -> /soc/gpio_keys (TLMM gpios 100/101/102, spi={})",
+                            desc.join(", "),
+                            tlmm_spi
+                        );
+                    }
+                    Err(e) => base::warn!(
+                        "SilicaVM: host physical button bridge unavailable ({}); guest /soc/gpio_keys ready without host events",
+                        e
+                    ),
+                }
+            }
 
             // Register SM8750 QUPv3 wrapper (`0xac0000`) + GENI I2C0 (`0xa80000`) + native
             // `atmel,maxtouch@4a` touchscreen bridged from host `/dev/input/event*` (zero virtio-input).
@@ -2392,10 +2602,7 @@ pub fn register_platform_devices(
 
             let touch_model = Arc::new(std::sync::Mutex::new(AtmelMxtTouch::new(1080, 2340)));
             let tlmm_for_touch = Arc::clone(&tlmm_dev);
-            // SM8750 (`qcom,sun-tlmm` @ 0x0f00_0000) places GPIO 0 at REG_BASE = 0x0010_0000,
-            // so GPIO 13 INTR_STATUS (`sun_groups[13].intr_status_reg`) is 0x0010_0000 + 13*0x1000 + 0x0c.
-            const TLMM_SUN_REG_BASE: usize = 0x0010_0000;
-            const TLMM_GPIO13_INTR_STATUS_IDX: usize = (TLMM_SUN_REG_BASE + 13 * 0x1000 + 0x0c) / 4;
+            let evt_for_touch = Arc::clone(&tlmm_evt);
             match spawn_host_touch_bridge(Arc::clone(&touch_model), move || {
                 {
                     let mut tlmm = tlmm_for_touch.lock();
@@ -2403,7 +2610,7 @@ pub fn register_platform_devices(
                         *slot |= 1;
                     }
                 }
-                let _ = tlmm_evt.trigger();
+                let _ = evt_for_touch.trigger();
             }) {
                 Ok((dev_path, dev_name, hx, hy)) => base::info!(
                     "SilicaVM: attached host touchscreen bridge '{}' ({}, raw max {}x{}) -> QUPv3 I2C0 atmel,maxtouch@4a (i2c_spi={}, tlmm_gpio13_spi={})",

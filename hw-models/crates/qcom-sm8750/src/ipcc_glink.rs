@@ -10,8 +10,168 @@
 //! `SensorService` and `system_server` complete full boot cleanly.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use core_bus::{AccessWidth, MmioDevice, MmioRange};
+
+/// Live host battery/charger telemetry sampled from Linux `/sys/class/power_supply/*`
+/// and cached for ~1.5 s so rapid consecutive `qti_battery_charger` property queries
+/// avoid repeated sysfs open/read overhead.
+#[derive(Debug, Clone)]
+struct HostBatteryCache {
+    last_refresh: Option<Instant>,
+    status: u32,         // POWER_SUPPLY_STATUS_* (1=Charging, 2=Discharging, 3=Not charging, 4=Full)
+    health: u32,         // POWER_SUPPLY_HEALTH_* (1=Good, 2=Overheat, 3=Dead, 4=Overvoltage, 6=Cold)
+    present: u32,        // 1
+    capacity_100: u32,   // 0..=10000 (100 = 1.00%)
+    voltage_uv: u32,     // uV
+    current_ua: i32,     // uA
+    temp_centi_c: u32,   // hundredths of degC (`qti_battery_charger` divides by 10 -> tenths of degC)
+    charge_counter: u32, // uAh
+    charge_full: u32,    // uAh
+    usb_online: u32,     // 0 or 1
+    usb_adap_type: u32,  // 0=none, 1=SDP, 4=DCP
+    wls_online: u32,     // 0 or 1
+    host_available: bool,
+}
+
+impl Default for HostBatteryCache {
+    fn default() -> Self {
+        Self {
+            last_refresh: None,
+            status: 4,
+            health: 1,
+            present: 1,
+            capacity_100: 10_000,
+            voltage_uv: 4_200_000,
+            current_ua: 0,
+            temp_centi_c: 2800,
+            charge_counter: 5_000_000,
+            charge_full: 5_000_000,
+            usb_online: 1,
+            usb_adap_type: 4,
+            wls_online: 0,
+            host_available: false,
+        }
+    }
+}
+
+impl HostBatteryCache {
+    fn read_str(path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    }
+
+    fn read_i64(path: &str) -> Option<i64> {
+        Self::read_str(path)?.parse::<i64>().ok()
+    }
+
+    fn refresh_if_stale(&mut self) {
+        if let Some(t) = self.last_refresh {
+            if t.elapsed() < Duration::from_millis(1500) {
+                return;
+            }
+        }
+        self.last_refresh = Some(Instant::now());
+
+        let Some(cap) = Self::read_i64("/sys/class/power_supply/battery/capacity") else {
+            // Build host or container without battery sysfs: keep safe synthetic defaults.
+            return;
+        };
+        self.host_available = true;
+        self.capacity_100 = (cap.clamp(0, 100) as u32) * 100;
+
+        let usb_on = Self::read_i64("/sys/class/power_supply/usb/online").unwrap_or(0) > 0;
+        let ac_on = Self::read_i64("/sys/class/power_supply/ac/online").unwrap_or(0) > 0;
+        let wls_on = Self::read_i64("/sys/class/power_supply/wireless/online").unwrap_or(0) > 0;
+        self.usb_online = if usb_on || ac_on { 1 } else { 0 };
+        self.usb_adap_type = if ac_on {
+            4 // DCP
+        } else if usb_on {
+            1 // SDP
+        } else {
+            0
+        };
+        self.wls_online = if wls_on { 1 } else { 0 };
+
+        if let Some(st) = Self::read_str("/sys/class/power_supply/battery/status") {
+            self.status = match st.as_str() {
+                "Charging" => 1,
+                "Discharging" => 2,
+                "Not charging" => 3,
+                "Full" => 4,
+                _ => {
+                    if self.usb_online != 0 || self.wls_online != 0 {
+                        1
+                    } else {
+                        2
+                    }
+                }
+            };
+        }
+
+        if let Some(hl) = Self::read_str("/sys/class/power_supply/battery/health") {
+            self.health = match hl.as_str() {
+                "Good" => 1,
+                "Overheat" => 2,
+                "Dead" => 3,
+                "Over voltage" => 4,
+                "Cold" => 6,
+                _ => 1,
+            };
+        }
+
+        self.present = Self::read_i64("/sys/class/power_supply/battery/present")
+            .map(|v| if v != 0 { 1 } else { 0 })
+            .unwrap_or(1);
+
+        if let Some(v) = Self::read_i64("/sys/class/power_supply/battery/voltage_now") {
+            let v_pos = v.max(0) as u32;
+            self.voltage_uv = if v_pos > 0 && v_pos < 20_000 {
+                v_pos * 1000
+            } else if v_pos > 0 {
+                v_pos
+            } else {
+                4_200_000
+            };
+        }
+
+        if let Some(ua) = Self::read_i64("/sys/class/power_supply/battery/batt_current_ua_now") {
+            self.current_ua = ua.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        } else if let Some(c) = Self::read_i64("/sys/class/power_supply/battery/current_now") {
+            // Samsung `sec-battery` reports mA in `current_now`; convert to uA if magnitude < 20000.
+            let ua = if c.abs() < 20_000 { c * 1000 } else { c };
+            self.current_ua = ua.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        }
+
+        if let Some(t) = Self::read_i64("/sys/class/power_supply/battery/temp") {
+            // Linux power_supply `temp` is tenths of degC (e.g., 414 = 41.4C);
+            // `qti_battery_charger` divides BC_BATTERY_STATUS_GET prop 12 by 10.
+            self.temp_centi_c = (t.clamp(-200, 900) * 10) as u32;
+        }
+
+        if let Some(full) = Self::read_i64("/sys/class/power_supply/battery/charge_full") {
+            if full > 0 {
+                self.charge_full = if full <= 100_000 {
+                    (full as u32) * 1000
+                } else {
+                    full as u32
+                };
+            }
+        }
+        if let Some(cnt) = Self::read_i64("/sys/class/power_supply/battery/charge_counter") {
+            if cnt >= 0 {
+                self.charge_counter = if cnt <= 100_000 {
+                    (cnt as u32) * 1000
+                } else {
+                    cnt as u32
+                };
+            }
+        } else {
+            self.charge_counter =
+                ((u64::from(self.charge_full) * u64::from(self.capacity_100)) / 10_000) as u32;
+        }
+    }
+}
 
 pub const SM8750_IPCC_BASE: u64 = 0x0040_6000;
 pub const SM8750_IPCC_SIZE: u64 = 0x0000_1000;
@@ -412,6 +572,7 @@ pub struct GlinkQrtrSensorHub {
     next_ind_txn: u16,
     next_mem_map_handle: u32,
     moisture_detection_en: u32,
+    host_batt: HostBatteryCache,
     qrtr_hello_sent: bool,
     qmi_traces: Vec<String>,
     pub total_qmi_reqs: u64,
@@ -452,6 +613,7 @@ impl GlinkQrtrSensorHub {
             next_ind_txn: 1,
             next_mem_map_handle: 0x1000_0001,
             moisture_detection_en: 0,
+            host_batt: HostBatteryCache::default(),
             qrtr_hello_sent: false,
             qmi_traces: Vec::new(),
             total_qmi_reqs: 0,
@@ -883,6 +1045,12 @@ impl GlinkQrtrSensorHub {
         rsp.extend_from_slice(&opcode.to_le_bytes());
 
         if owner == PMIC_GLINK_MSG_OWNER_BC && msg_type == MSG_TYPE_REQ_RESP {
+            if matches!(
+                opcode,
+                BC_BATTERY_STATUS_GET | BC_USB_STATUS_GET | BC_WLS_STATUS_GET
+            ) {
+                self.host_batt.refresh_if_stale();
+            }
             match opcode {
                 BC_BATTERY_STATUS_GET if pkt.len() >= 20 => {
                     let prop_id = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
@@ -894,18 +1062,21 @@ impl GlinkQrtrSensorHub {
                         model[..name.len()].copy_from_slice(name);
                         rsp.extend_from_slice(&model);
                     } else {
+                        let b = &self.host_batt;
                         let val: u32 = match prop_id {
-                            0 => 4,             // BATT_STATUS = FULL
-                            1 => 1,             // BATT_HEALTH = GOOD
-                            2 => 1,             // BATT_PRESENT = 1
-                            4 => 10_000,        // BATT_CAPACITY = 100.00%
-                            5 => 100,           // BATT_SOH = 100%
-                            6 | 7 => 4_200_000, // BATT_VOLT_OCV / NOW = 4.2V
-                            8 => 4_400_000,     // BATT_VOLT_MAX = 4.4V
-                            11 => 12,           // BATT_CHG_CTRL_LIM_MAX
-                            12 => 2800,         // BATT_TEMP = 28.0C (driver / 10)
-                            13 => 2,            // BATT_TECHNOLOGY = LION
-                            14 | 16 | 17 => 5_000_000, // CHG_COUNTER / FULL_DESIGN / FULL (uAh)
+                            0 => b.status,
+                            1 => b.health,
+                            2 => b.present,
+                            4 => b.capacity_100,
+                            5 => 100, // BATT_SOH = 100%
+                            6 | 7 => b.voltage_uv,
+                            8 => 4_450_000, // BATT_VOLT_MAX = 4.45V
+                            9 => b.current_ua as u32,
+                            11 => 12, // BATT_CHG_CTRL_LIM_MAX
+                            12 => b.temp_centi_c,
+                            13 => 2, // BATT_TECHNOLOGY = LION
+                            14 => b.charge_counter,
+                            16 | 17 => b.charge_full,
                             _ => 0,
                         };
                         rsp.extend_from_slice(&prop_id.to_le_bytes());
@@ -915,15 +1086,16 @@ impl GlinkQrtrSensorHub {
                 }
                 BC_USB_STATUS_GET if pkt.len() >= 20 => {
                     let prop_id = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
+                    let b = &self.host_batt;
                     let val: u32 = match prop_id {
-                        0 => 1,             // USB_ONLINE = 1
-                        1 | 2 => 5_000_000, // USB_VOLT_NOW / MAX = 5V
-                        3 => 500_000,       // USB_CURR_NOW = 500mA
-                        4 => 3_000_000,     // USB_CURR_MAX = 3A
-                        7 => 4,             // USB_ADAP_TYPE = DCP
+                        0 => b.usb_online,
+                        1 | 2 => if b.usb_online != 0 { 5_000_000 } else { 0 },
+                        3 => if b.usb_online != 0 { 500_000 } else { 0 },
+                        4 => if b.usb_online != 0 { 3_000_000 } else { 0 },
+                        7 => b.usb_adap_type,
                         8 => self.moisture_detection_en,
-                        9 => 0,             // MOISTURE_DETECTION_STATUS = dry
-                        10 => 280,          // USB_TEMP = 28.0C
+                        9 => 0, // MOISTURE_DETECTION_STATUS = dry
+                        10 => b.temp_centi_c / 10,
                         _ => 0,
                     };
                     rsp.extend_from_slice(&prop_id.to_le_bytes());
@@ -932,8 +1104,14 @@ impl GlinkQrtrSensorHub {
                 }
                 BC_WLS_STATUS_GET if pkt.len() >= 20 => {
                     let prop_id = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
+                    let b = &self.host_batt;
+                    let val: u32 = match prop_id {
+                        0 => b.wls_online,
+                        1 | 2 => if b.wls_online != 0 { 9_000_000 } else { 0 },
+                        _ => 0,
+                    };
                     rsp.extend_from_slice(&prop_id.to_le_bytes());
-                    rsp.extend_from_slice(&0u32.to_le_bytes());
+                    rsp.extend_from_slice(&val.to_le_bytes());
                     rsp.extend_from_slice(&0u32.to_le_bytes());
                 }
                 BC_BATTERY_STATUS_SET | BC_USB_STATUS_SET | BC_WLS_STATUS_SET

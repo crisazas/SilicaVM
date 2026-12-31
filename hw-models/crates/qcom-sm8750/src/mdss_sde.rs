@@ -75,6 +75,8 @@ const INTF_FRAME_COUNT: u64 = 0x0b4;
 const DSI0_CTRL_BASE: u64 = 0x94000;
 const DSI_HW_VERSION: u64 = 0x000;
 const DSI_STATUS: u64 = 0x00c;
+const DSI_DMA_CMD_OFFSET: u64 = 0x048;
+const DSI_DMA_CMD_LENGTH: u64 = 0x04c;
 const DSI_CMD_MODE_DMA_SW_TRIGGER: u64 = 0x090;
 const DSI_INT_CTRL: u64 = 0x110;
 const MDSS_INTR_MDP_BIT: u32 = 1 << 0;
@@ -150,6 +152,15 @@ pub struct MdssIrqBankState {
 impl MdssIrqBankState {
     pub fn has_pending_mdp(&self) -> bool {
         self.status.values().any(|&v| v != 0)
+    }
+
+    pub fn has_enabled_vsync(&self) -> bool {
+        self.en.iter().any(|(&en_reg, &en_mask)| {
+            en_mask != 0
+                && classify_mdp_intr_reg(en_reg)
+                    .map(|(_, _, _, vsync_mask)| (en_mask & vsync_mask) != 0)
+                    .unwrap_or(false)
+        })
     }
 
     pub fn enabled_summary(&self) -> Vec<(u64, u32)> {
@@ -236,6 +247,7 @@ pub struct Sm8750MdssSde {
     dsi_int_ctrl: u32,
     irq_pending: bool,
     ctl_kickoff_pending: bool,
+    pending_dsi_dma: Option<(u32, u32)>,
     irq_banks: Arc<Mutex<MdssIrqBankState>>,
     last_frame: Arc<Mutex<CommittedFrame>>,
 }
@@ -253,9 +265,14 @@ impl Sm8750MdssSde {
             dsi_int_ctrl: 0,
             irq_pending: false,
             ctl_kickoff_pending: false,
+            pending_dsi_dma: None,
             irq_banks: Arc::new(Mutex::new(MdssIrqBankState::default())),
             last_frame: Arc::new(Mutex::new(CommittedFrame::default())),
         }
+    }
+
+    pub fn take_dsi_dma_cmd(&mut self) -> Option<(u32, u32)> {
+        self.pending_dsi_dma.take()
     }
 
     pub fn irq_state_handle(&self) -> Arc<Mutex<MdssIrqBankState>> {
@@ -436,8 +453,23 @@ impl MmioDevice for Sm8750MdssSde {
             }
         }
 
-        // DSI0 command-mode DMA trigger: complete immediately and raise CMD_MODE_DMA_DONE IRQ
+        // DSI0 command-mode DMA trigger: capture DMA payload descriptor (for DCS 0x51 backlight
+        // sync), complete immediately, and raise CMD_MODE_DMA_DONE IRQ.
         if reg == DSI0_CTRL_BASE + DSI_CMD_MODE_DMA_SW_TRIGGER && v != 0 {
+            let dma_addr = self
+                .regs
+                .get(&(DSI0_CTRL_BASE + DSI_DMA_CMD_OFFSET))
+                .copied()
+                .unwrap_or(0);
+            let dma_len = self
+                .regs
+                .get(&(DSI0_CTRL_BASE + DSI_DMA_CMD_LENGTH))
+                .copied()
+                .unwrap_or(0)
+                & 0x00ff_ffff;
+            if dma_addr != 0 && dma_len >= 4 {
+                self.pending_dsi_dma = Some((dma_addr, dma_len));
+            }
             self.dsi_int_ctrl |= 0x0000_0001; // CMD_MODE_DMA_DONE_STAT
             let cur = self.regs.get(&REG_MDSS_HW_INTR_STATUS).copied().unwrap_or(0);
             self.regs.insert(REG_MDSS_HW_INTR_STATUS, cur | MDSS_INTR_DSI0_BIT);

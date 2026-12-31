@@ -1073,6 +1073,32 @@ impl FdtBlob {
             soc.children.push(tlmm);
         }
 
+        // Native SM8750 `/soc/gpio_keys` mapped to TLMM GPIOs 100/101/102 (active-low) so
+        // physical host Power, Volume Up, and Volume Down buttons inject into Android
+        // `InputReader` cleanly with zero `virtio-input` traces.
+        if soc.child("gpio_keys").is_none() {
+            let mut gkeys = FdtNode::new("gpio_keys");
+            gkeys.set_prop_str("compatible", "gpio-keys");
+            gkeys.set_prop_str("label", "gpio-keys");
+            gkeys.set_prop_str("status", "okay");
+            for (node_name, label, gpio_pin, key_code) in [
+                ("key_power", "Power", 100u32, 116u32),
+                ("key_vol_up", "Volume Up", 101u32, 115u32),
+                ("key_vol_down", "Volume Down", 102u32, 114u32),
+            ] {
+                let mut key = FdtNode::new(node_name);
+                key.set_prop_str("label", label);
+                key.set_prop_u32_cells("gpios", &[PHANDLE_SUN_TLMM, gpio_pin, 1]); // GPIO_ACTIVE_LOW
+                key.set_prop_u32_cells("linux,code", &[key_code]);
+                key.set_prop_u32_cells("linux,input-type", &[1]); // EV_KEY
+                key.set_prop_u32_cells("debounce-interval", &[0]);
+                key.properties
+                    .insert("wakeup-source".to_string(), Vec::new());
+                gkeys.children.push(key);
+            }
+            soc.children.push(gkeys);
+        }
+
         if soc.child("qcom,dsi-display-primary").is_none() {
             let mut disp = FdtNode::new("qcom,dsi-display-primary");
             disp.set_prop_str("compatible", "qcom,dsi-display");
