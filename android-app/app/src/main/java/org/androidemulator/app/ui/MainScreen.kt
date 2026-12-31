@@ -47,7 +47,6 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -55,7 +54,6 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,11 +73,11 @@ import org.androidemulator.app.R
 import org.androidemulator.app.model.GuestProfile
 import org.androidemulator.app.model.HostStatus
 import org.androidemulator.app.model.ReleaseUpdateInfo
+import org.androidemulator.app.model.ReturnMode
 import org.androidemulator.app.model.ThermalProfile
 import org.androidemulator.app.model.UpdateUiState
 import org.androidemulator.app.runtime.RuntimeBridge
 import org.androidemulator.app.updater.GitHubUpdater
-import kotlin.math.roundToInt
 
 private const val PREFS_NAME = "android_emulator_prefs"
 private const val KEY_GITHUB_REPO = "github_repo"
@@ -99,9 +97,9 @@ fun MainScreen() {
     var hostError by remember { mutableStateOf<String?>(null) }
     var profiles by remember { mutableStateOf<List<GuestProfile>>(emptyList()) }
     var selectedGuestId by remember { mutableStateOf("sony-xperia-1-vii-stock") }
-    var ramMb by remember { mutableFloatStateOf(6144f) }
     var vcpus by remember { mutableIntStateOf(8) }
     var thermal by remember { mutableStateOf(ThermalProfile.AUTO) }
+    var returnMode by remember { mutableStateOf(ReturnMode.REBOOT) }
     var lastConsoleOutput by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
 
@@ -123,9 +121,6 @@ fun MainScreen() {
             profiles = bridge.fetchGuestProfiles()
             if (profiles.none { it.id == selectedGuestId } && profiles.isNotEmpty()) {
                 selectedGuestId = profiles.first().id
-            }
-            if (status.memory.recommendedGuestMb > 0) {
-                ramMb = status.memory.recommendedGuestMb.toFloat()
             }
             isBusy = false
         }
@@ -269,13 +264,13 @@ fun MainScreen() {
                     profiles = profiles,
                     selectedGuestId = selectedGuestId,
                     hostStatus = hostStatus,
-                    ramMb = ramMb,
                     vcpus = vcpus,
                     thermal = thermal,
+                    returnMode = returnMode,
                     onSelectGuest = { selectedGuestId = it },
-                    onRamChange = { ramMb = it },
                     onVcpusChange = { vcpus = it },
                     onThermalChange = { thermal = it },
+                    onReturnModeChange = { returnMode = it },
                     onSmokeTest = {
                         scope.launch {
                             isBusy = true
@@ -293,7 +288,7 @@ fun MainScreen() {
                             val res = if (hostStatus.vmRunning) {
                                 bridge.stopGuest()
                             } else {
-                                bridge.startGuest(selectedGuestId, ramMb.roundToInt(), vcpus, thermal)
+                                bridge.startGuest(selectedGuestId, vcpus, thermal, returnMode)
                             }
                             lastConsoleOutput = listOf(res.stdout, res.stderr)
                                 .filter { it.isNotBlank() }
@@ -309,6 +304,16 @@ fun MainScreen() {
                         scope.launch {
                             isBusy = true
                             val res = bridge.loadGkiModules()
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            refreshAll()
+                        }
+                    },
+                    onInstallKsuHugepage = {
+                        scope.launch {
+                            isBusy = true
+                            val res = bridge.installKsuHugepageModule()
                             lastConsoleOutput = listOf(res.stdout, res.stderr)
                                 .filter { it.isNotBlank() }
                                 .joinToString("\n")
@@ -425,13 +430,13 @@ private fun GuestsTab(
     profiles: List<GuestProfile>,
     selectedGuestId: String,
     hostStatus: HostStatus,
-    ramMb: Float,
     vcpus: Int,
     thermal: ThermalProfile,
+    returnMode: ReturnMode,
     onSelectGuest: (String) -> Unit,
-    onRamChange: (Float) -> Unit,
     onVcpusChange: (Int) -> Unit,
     onThermalChange: (ThermalProfile) -> Unit,
+    onReturnModeChange: (ReturnMode) -> Unit,
     onSmokeTest: () -> Unit,
     onLaunchOrStop: () -> Unit,
 ) {
@@ -564,23 +569,47 @@ private fun GuestsTab(
                         text = stringResource(R.string.guest_launch_config_title),
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
 
-                    val maxRam = hostStatus.memory.maxGuestMb.coerceAtLeast(4096).toFloat()
-                    Text(
-                        text = stringResource(R.string.guest_ram_label, ramMb.roundToInt()),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                    Slider(
-                        value = ramMb.coerceIn(2048f, maxRam),
-                        onValueChange = { raw ->
-                            val snapped = ((raw / 512f).roundToInt() * 512).toFloat()
-                            onRamChange(snapped)
-                        },
-                        valueRange = 2048f..maxRam,
-                    )
+                    // Auto-Max Gunyah RAM policy (no manual slider: always harvests max contiguous RAM)
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text(
+                                text = stringResource(
+                                    R.string.guest_ram_auto_title,
+                                    hostStatus.memory.maxGuestMb,
+                                ),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(
+                                    R.string.guest_ram_auto_body,
+                                    hostStatus.memory.hostReserveMb,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
 
-                    Spacer(Modifier.height(8.dp))
+                    if (hostStatus.rootActive && !hostStatus.ksuHugepageInstalled) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            text = stringResource(R.string.guest_ksu_missing_warning),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = stringResource(R.string.guest_vcpus_label, vcpus),
                         style = MaterialTheme.typography.labelLarge,
@@ -610,6 +639,26 @@ private fun GuestsTab(
                             FilterChip(
                                 selected = thermal == t,
                                 onClick = { onThermalChange(t) },
+                                label = { Text(stringResource(labelRes)) },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.guest_return_mode_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReturnMode.entries.forEach { rm ->
+                            val labelRes = when (rm) {
+                                ReturnMode.REBOOT -> R.string.return_reboot
+                                ReturnMode.SOFT_REBOOT -> R.string.return_soft_reboot
+                                ReturnMode.FAST -> R.string.return_fast
+                            }
+                            FilterChip(
+                                selected = returnMode == rm,
+                                onClick = { onReturnModeChange(rm) },
                                 label = { Text(stringResource(labelRes)) },
                             )
                         }
@@ -653,11 +702,13 @@ private fun GuestsTab(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HostTab(
     hostStatus: HostStatus,
     hostError: String?,
     onLoadModules: () -> Unit,
+    onInstallKsuHugepage: () -> Unit,
 ) {
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -731,6 +782,10 @@ private fun HostTab(
         item {
             TelemetryCard(title = stringResource(R.string.host_card_modules)) {
                 KeyValueRow(
+                    stringResource(R.string.host_row_ksu_hugepage),
+                    stringResource(if (hostStatus.ksuHugepageInstalled) R.string.state_installed else R.string.state_not_installed),
+                )
+                KeyValueRow(
                     "gh_hugepage_reserve",
                     stringResource(if (hostStatus.modules.ghHugepageReserve) R.string.state_loaded else R.string.state_not_loaded),
                 )
@@ -747,12 +802,26 @@ private fun HostTab(
                     stringResource(if (hostStatus.modules.udmabuf) R.string.state_loaded else R.string.state_not_loaded),
                 )
                 Spacer(Modifier.height(10.dp))
-                FilledTonalButton(
-                    onClick = onLoadModules,
-                    enabled = hostStatus.rootActive,
-                    shape = RoundedCornerShape(16.dp),
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(stringResource(R.string.action_load_modules))
+                    FilledTonalButton(
+                        onClick = onLoadModules,
+                        enabled = hostStatus.rootActive,
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text(stringResource(R.string.action_load_modules))
+                    }
+                    if (!hostStatus.ksuHugepageInstalled && hostStatus.ksuHugepageStaged) {
+                        OutlinedButton(
+                            onClick = onInstallKsuHugepage,
+                            enabled = hostStatus.rootActive,
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Text(stringResource(R.string.action_install_ksu_hugepage))
+                        }
+                    }
                 }
             }
         }
@@ -774,7 +843,7 @@ private fun HostTab(
                         mem.availableMb,
                         mem.totalMb,
                         mem.hugepagePoolMb,
-                        mem.recommendedGuestMb,
+                        mem.maxGuestMb,
                     ),
                     style = MaterialTheme.typography.bodyMedium,
                 )

@@ -171,6 +171,10 @@ if [[ -d "${MODS_DIR}" ]]; then
     [[ -f "${ko}" ]] || continue
     "${ADB[@]}" push "${ko}" "${STAGE_DIR}/mods/$(basename "${ko}")" >/dev/null
   done
+  if [[ -d "${MODS_DIR}/gh-hugepage-reserve-ksu" ]]; then
+    "${ADB[@]}" shell "mkdir -p ${STAGE_DIR}/ksu/gh-hugepage-reserve"
+    "${ADB[@]}" push "${MODS_DIR}/gh-hugepage-reserve-ksu/." "${STAGE_DIR}/ksu/gh-hugepage-reserve/" >/dev/null
+  fi
 fi
 
 # Push unpacked kernel/DTB if present locally under out/unpacked/<guest_id>/

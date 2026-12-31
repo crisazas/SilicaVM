@@ -13,7 +13,7 @@ data class HostMemory(
     val availableMb: Int = 0,
     val cmaTotalMb: Int = 0,
     val hugepagePoolMb: Int = 0,
-    val recommendedGuestMb: Int = 4096,
+    val autoGuestMb: Int = 0,
     val maxGuestMb: Int = 9216,
     val hostReserveMb: Int = 1792,
     val coalesceMb: Int = 1024,
@@ -35,6 +35,8 @@ data class HostStatus(
     val crosvmStaged: Boolean = false,
     val crosvmVersion: String = "not-staged",
     val vmRunning: Boolean = false,
+    val ksuHugepageInstalled: Boolean = false,
+    val ksuHugepageStaged: Boolean = false,
     val modules: HostModules = HostModules(),
     val memory: HostMemory = HostMemory(),
     val batteryTempDeciC: Int = 0,
@@ -64,6 +66,12 @@ enum class ThermalProfile(val cliValue: String) {
     AUTO("auto"),
     COOL("cool"),
     MAX("max"),
+}
+
+enum class ReturnMode(val cliValue: String) {
+    REBOOT("reboot"),
+    SOFT_REBOOT("soft-reboot"),
+    FAST("fast"),
 }
 
 data class ReleaseUpdateInfo(

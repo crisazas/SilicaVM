@@ -1,48 +1,55 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# Clean-room on-device runtime & pre-flight controller for Qualcomm SM8750 (Gunyah).
+# Clean-room on-device runtime & Auto-Max RAM harvester for Qualcomm SM8750 (Gunyah).
 # Shared by both CLI (`scripts/run.sh`) and the Material 3 Expressive Android app.
 #
+# Guest RAM is ALWAYS computed automatically to maximize safe contiguous Gunyah memory
+# (full One UI stop + zram0 slab reset + gh_hugepage_reserve Stage 1/2 sweeps +
+# 10 GiB RAM-only temp zram0 + 512 MiB Gunyah coalesced parcels respecting HOST_RESERVE_MB).
+#
 # Subcommands:
-#   status [--json]           Read-only telemetry (root, /dev/gunyah, modules, RAM/CMA/hugepages, profiles)
-#   load-mods                 Load staged GKI 6.6 Gunyah modules (non-destructive)
-#   ram-plan [--max-mem MiB]  Compute safe Gunyah guest RAM allocation using host_reserve + coalesce rules
-#   smoke-test                Verify staged crosvm binary, /dev/gunyah access, and GKI modules (non-destructive)
-#   start --guest <id> [...]  Full VM launch (harvests RAM, starts crosvm over /dev/gunyah, manages return)
-#   stop                      Cleanly stop running crosvm instance
+#   status [--json]             Read-only telemetry (root, Gunyah, KSU hugepage module, RAM/CMA)
+#   install-ksu-hugepage        Install staged gh-hugepage-reserve into /data/adb/modules/
+#   load-mods                   Load staged GKI 6.6 Gunyah modules (non-destructive)
+#   smoke-test                  Verify staged crosvm binary, /dev/gunyah, and modules (non-destructive)
+#   start --guest <id> [...]    Full VM launch with Auto-Max RAM harvest & thermal guard
+#   stop                        Cleanly stop running crosvm instance
 
 set -eu
+export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:${PATH}"
 
 STAGE_DIR="${STAGE_DIR:-/data/local/tmp/android-emulator}"
 MODS_DIR="${STAGE_DIR}/mods"
+KSU_STAGE_DIR="${STAGE_DIR}/ksu/gh-hugepage-reserve"
+KSU_MOD_DIR="/data/adb/modules/gh-hugepage-reserve"
+HP_PARAM="/sys/module/gh_hugepage_reserve/parameters"
 PROFILES_DIR="${STAGE_DIR}/profiles"
 LOGS_DIR="${STAGE_DIR}/logs"
 CROSVM_BIN="${STAGE_DIR}/crosvm-android-arm64"
+CROSVM_SOCK="${STAGE_DIR}/crosvm.sock"
 PID_FILE="${STAGE_DIR}/crosvm.pid"
+GUARD_PID_FILE="${STAGE_DIR}/guard.pid"
 
-HOST_RESERVE_MB="${HOST_RESERVE_MB:-1792}"
-COALESCE_MB="${COALESCE_MB:-1024}"
+# Auto-Max Gunyah RAM policy (proven on 12 GiB Galaxy S25 / SM8750)
+MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"        # 9.0 GiB ceiling
+HOST_RESERVE_MB="${HOST_RESERVE_MB:-1792}" # min non-CMA host RAM reserved for Adreno KGSL + VPU + Wi-Fi
+COALESCE_MB="${COALESCE_MB:-1024}"        # max extra MiB above 2 MiB pool via 512 MiB parcels
 PARCEL_MB="${PARCEL_MB:-512}"
-MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"
-TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}"
+TEMP_ZRAM_BYTES="${TEMP_ZRAM_BYTES:-10737418240}" # 10 GiB RAM-only zram0 (0 UFS writeback)
+ZRAM_DEV="/dev/block/zram0"
 
 meminfo_kb() {
   awk -v k="$1:" '$1 == k { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0
 }
 
-pool_avail_2mb() {
-  if [ -r /sys/module/gh_hugepage_reserve/parameters/refill_stat ]; then
-    awk '{
-      for (i = 1; i <= NF; i++) {
-        if (index($i, "pool_avail=") == 1) {
-          sub("pool_avail=", "", $i);
-          print $i;
-          exit;
-        }
-      }
-    }' /sys/module/gh_hugepage_reserve/parameters/refill_stat 2>/dev/null || echo 0
+pool_avail_pages() {
+  local a1=0 a2=0
+  [ -r "${HP_PARAM}/pool_avail" ] && a1="$(cat "${HP_PARAM}/pool_avail" 2>/dev/null || echo 0)"
+  [ -r "${HP_PARAM}/pool_avail_cma_able" ] && a2="$(cat "${HP_PARAM}/pool_avail_cma_able" 2>/dev/null || echo 0)"
+  if [ "${a2}" -gt "${a1}" ] 2>/dev/null; then
+    echo "${a2}"
   else
-    echo 0
+    echo "${a1}"
   fi
 }
 
@@ -60,42 +67,30 @@ is_vm_running() {
   return 1
 }
 
-compute_ram_plan() {
-  local mem_total_kb mem_avail_kb cma_total_kb cma_free_kb pool_chunks pool_mb
-  local non_cma_avail_mb max_safe_mb recommended_mb
-  mem_total_kb="$(meminfo_kb MemTotal)"
-  mem_avail_kb="$(meminfo_kb MemAvailable)"
-  cma_total_kb="$(meminfo_kb CmaTotal)"
+compute_auto_ram_mib() {
+  local pool_pages pool_mb avail_kb cma_free_kb non_cma_mb safe_tail eff_coalesce mem_mb
+  pool_pages="$(pool_avail_pages)"
+  pool_mb=$((pool_pages * 2))
+  avail_kb="$(meminfo_kb MemAvailable)"
   cma_free_kb="$(meminfo_kb CmaFree)"
-  pool_chunks="$(pool_avail_2mb)"
-  pool_mb=$((pool_chunks * 2))
+  non_cma_mb=$(((avail_kb - cma_free_kb) / 1024))
+  [ "${non_cma_mb}" -lt 0 ] && non_cma_mb=0
 
-  non_cma_avail_mb=$(((mem_avail_kb - cma_free_kb) / 1024))
-  [ "${non_cma_avail_mb}" -lt 0 ] && non_cma_avail_mb=0
-
-  # Reserve HOST_RESERVE_MB of non-CMA RAM for Adreno KGSL, msm_vidc, Wi-Fi, and kernel
-  max_safe_mb=$(( (mem_total_kb / 1024) - HOST_RESERVE_MB ))
-  [ "${max_safe_mb}" -gt "${MAX_MEM_MIB}" ] && max_safe_mb="${MAX_MEM_MIB}"
+  safe_tail=$((non_cma_mb - HOST_RESERVE_MB))
+  [ "${safe_tail}" -lt 0 ] && safe_tail=0
+  eff_coalesce="${COALESCE_MB}"
+  [ "${eff_coalesce}" -gt "${safe_tail}" ] && eff_coalesce="${safe_tail}"
 
   if [ "${pool_mb}" -gt 0 ]; then
-    recommended_mb=$((pool_mb + COALESCE_MB))
-    [ "${recommended_mb}" -gt "${max_safe_mb}" ] && recommended_mb="${max_safe_mb}"
+    # Reserve 32 MiB of 2 MiB folios for pre-boot / framebuffer / GPU pool regions
+    mem_mb=$(( ((pool_mb + eff_coalesce - 32) / 32) * 32 ))
   else
-    recommended_mb=$((non_cma_avail_mb - HOST_RESERVE_MB))
-    [ "${recommended_mb}" -lt 2048 ] && recommended_mb=2048
-    [ "${recommended_mb}" -gt "${max_safe_mb}" ] && recommended_mb="${max_safe_mb}"
+    # Estimate before One UI stop & hugepage harvest (display preview only)
+    mem_mb=$(( ((non_cma_mb - HOST_RESERVE_MB) / 32) * 32 ))
   fi
-  # Align down to parcel granularity (512 MiB)
-  recommended_mb=$(( (recommended_mb / PARCEL_MB) * PARCEL_MB ))
-  [ "${recommended_mb}" -lt 512 ] && recommended_mb=512
-
-  printf '%s %s %s %s %s %s\n' \
-    "$((mem_total_kb / 1024))" \
-    "$((mem_avail_kb / 1024))" \
-    "$((cma_total_kb / 1024))" \
-    "${pool_mb}" \
-    "${recommended_mb}" \
-    "${max_safe_mb}"
+  [ "${mem_mb}" -gt "${MAX_MEM_MIB}" ] && mem_mb="${MAX_MEM_MIB}"
+  [ "${mem_mb}" -lt 2048 ] && mem_mb=2048
+  echo "${mem_mb}"
 }
 
 cmd_status() {
@@ -114,6 +109,7 @@ cmd_status() {
 
   local has_root="false" has_gunyah="false" has_kgsl="false" has_crosvm="false" vm_running="false"
   local m_hp="false" m_share="false" m_unmov="false" m_udma="false"
+  local ksu_hp_installed="false" ksu_hp_staged="false"
   [ "$(id -u)" -eq 0 ] && has_root="true"
   [ -c /dev/gunyah ] && has_gunyah="true"
   [ -c /dev/kgsl-3d0 ] && has_kgsl="true"
@@ -123,6 +119,8 @@ cmd_status() {
   mod_loaded gunyah_host_share && m_share="true"
   mod_loaded gh_unmovable && m_unmov="true"
   mod_loaded udmabuf && m_udma="true"
+  [ -f "${KSU_MOD_DIR}/gh_hugepage_reserve.ko" ] && [ -f "${KSU_MOD_DIR}/load.sh" ] && ksu_hp_installed="true"
+  [ -f "${KSU_STAGE_DIR}/gh_hugepage_reserve.ko" ] && ksu_hp_staged="true"
 
   local crosvm_ver="not-staged"
   if [ -x "${CROSVM_BIN}" ]; then
@@ -130,12 +128,14 @@ cmd_status() {
   fi
 
   local batt_temp_mc=0
-  if [ -r /sys/class/power_supply/battery/temp ]; then
-    batt_temp_mc="$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
-  fi
+  [ -r /sys/class/power_supply/battery/temp ] && batt_temp_mc="$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)"
 
-  set -- $(compute_ram_plan)
-  local mem_total_mb="$1" mem_avail_mb="$2" cma_total_mb="$3" pool_mb="$4" rec_mb="$5" max_mb="$6"
+  local mem_total_mb mem_avail_mb cma_total_mb pool_mb auto_mb
+  mem_total_mb=$(( $(meminfo_kb MemTotal) / 1024 ))
+  mem_avail_mb=$(( $(meminfo_kb MemAvailable) / 1024 ))
+  cma_total_mb=$(( $(meminfo_kb CmaTotal) / 1024 ))
+  pool_mb=$(( $(pool_avail_pages) * 2 ))
+  auto_mb="$(compute_auto_ram_mib)"
 
   if [ "${json}" -eq 1 ]; then
     printf '{\n'
@@ -153,6 +153,8 @@ cmd_status() {
     printf '  "crosvm_staged": %s,\n' "${has_crosvm}"
     printf '  "crosvm_version": "%s",\n' "${crosvm_ver}"
     printf '  "vm_running": %s,\n' "${vm_running}"
+    printf '  "ksu_hugepage_installed": %s,\n' "${ksu_hp_installed}"
+    printf '  "ksu_hugepage_staged": %s,\n' "${ksu_hp_staged}"
     printf '  "modules": {\n'
     printf '    "gh_hugepage_reserve": %s,\n' "${m_hp}"
     printf '    "gunyah_host_share": %s,\n' "${m_share}"
@@ -164,8 +166,8 @@ cmd_status() {
     printf '    "available_mb": %s,\n' "${mem_avail_mb}"
     printf '    "cma_total_mb": %s,\n' "${cma_total_mb}"
     printf '    "hugepage_pool_mb": %s,\n' "${pool_mb}"
-    printf '    "recommended_guest_mb": %s,\n' "${rec_mb}"
-    printf '    "max_guest_mb": %s,\n' "${max_mb}"
+    printf '    "auto_guest_mb": %s,\n' "${auto_mb}"
+    printf '    "max_guest_mb": %s,\n' "${MAX_MEM_MIB}"
     printf '    "host_reserve_mb": %s,\n' "${HOST_RESERVE_MB}"
     printf '    "coalesce_mb": %s,\n' "${COALESCE_MB}"
     printf '    "parcel_mb": %s\n' "${PARCEL_MB}"
@@ -178,9 +180,22 @@ cmd_status() {
     echo "Security   : verified_boot=${vb_state} bootloader=${bl_state} root=${has_root}"
     echo "Nodes      : /dev/gunyah=${has_gunyah} /dev/kgsl-3d0=${has_kgsl}"
     echo "VMM        : crosvm_staged=${has_crosvm} (${crosvm_ver}) vm_running=${vm_running}"
+    echo "KSU Module : gh-hugepage-reserve installed=${ksu_hp_installed} staged=${ksu_hp_staged}"
     echo "Modules    : hugepage=${m_hp} host_share=${m_share} unmovable=${m_unmov} udmabuf=${m_udma}"
-    echo "Memory     : total=${mem_total_mb} MiB avail=${mem_avail_mb} MiB pool=${pool_mb} MiB rec_guest=${rec_mb} MiB"
+    echo "Memory     : total=${mem_total_mb} MiB avail=${mem_avail_mb} MiB pool=${pool_mb} MiB auto_max=${auto_mb} MiB (cap=${MAX_MEM_MIB} MiB)"
   fi
+}
+
+cmd_install_ksu_hugepage() {
+  [ "$(id -u)" -eq 0 ] || { echo "[ERROR] root is required" >&2; exit 1; }
+  [ -d "${KSU_STAGE_DIR}" ] || { echo "[ERROR] KSU hugepage package not staged at ${KSU_STAGE_DIR}" >&2; exit 1; }
+  mkdir -p "${KSU_MOD_DIR}"
+  cp -a "${KSU_STAGE_DIR}/." "${KSU_MOD_DIR}/"
+  chmod 0755 "${KSU_MOD_DIR}"/*.sh "${KSU_MOD_DIR}/kapi_check" 2>/dev/null || true
+  chmod 0644 "${KSU_MOD_DIR}/gh_hugepage_reserve.ko" "${KSU_MOD_DIR}/module.prop" "${KSU_MOD_DIR}/settings.prop" 2>/dev/null || true
+  rm -f "${KSU_MOD_DIR}/disable" "${KSU_MOD_DIR}/remove" "${KSU_MOD_DIR}/crash" "${KSU_MOD_DIR}/stamp"
+  sync
+  echo "[OK] Installed KernelSU module to ${KSU_MOD_DIR}"
 }
 
 cmd_load_mods() {
@@ -204,9 +219,11 @@ cmd_load_mods() {
     fi
   done
   if mod_loaded gh_hugepage_reserve; then
-    echo "[OK] module already loaded: gh_hugepage_reserve (pool=$(( $(pool_avail_2mb) * 2 )) MiB)"
-  elif [ -f "${MODS_DIR}/gh_hugepage_reserve.ko" ]; then
-    echo "[INFO] gh_hugepage_reserve.ko staged (recommended to load via KernelSU module on boot for maximum contiguous 2 MiB pool)"
+    echo "[OK] module already loaded: gh_hugepage_reserve (pool=$(( $(pool_avail_pages) * 2 )) MiB)"
+  elif [ -f "${KSU_MOD_DIR}/load.sh" ]; then
+    echo "[INFO] gh-hugepage-reserve KSU module installed; will load automatically after One UI stop during full RAM harvest."
+  else
+    echo "[WARN] gh-hugepage-reserve KernelSU module is NOT installed yet. Run 'install-ksu-hugepage' for maximum contiguous Gunyah RAM."
   fi
 }
 
@@ -228,29 +245,166 @@ cmd_smoke_test() {
   echo "[OK] SM8750 pre-flight smoke test passed (non-destructive)."
 }
 
+# Full One UI stop + zram0 UNMOVABLE slab reset + 2-stage gh_hugepage_reserve harvest
+# so the guest ALWAYS receives the maximum safe contiguous RAM on 12 GiB SM8750 hosts.
+harvest_max_ram_full() {
+  echo "==> [Auto-Max RAM] Stopping One UI framework cleanly (zygote -> surfaceflinger -> unused HALs)..."
+  setprop persist.sys.disable_rescue true 2>/dev/null || true
+  setprop sys.rescue_boot_count 0 2>/dev/null || true
+  setprop crashrecovery.rescue_boot_count 0 2>/dev/null || true
+
+  # Snapshot zygote children before stopping zygote cleanly (prevents surfaceflinger onrestart race)
+  local zygote_pids child_pids
+  zygote_pids="$(pidof zygote64 zygote zygote_secondary webview_zygote 2>/dev/null || true)"
+  child_pids=""
+  if [ -n "${zygote_pids}" ]; then
+    child_pids="$(ps -A -o PID,PPID,NAME | awk -v zp=" ${zygote_pids} " '
+      NR==1 { next }
+      $3 ~ /(crosvm|adbd|ksud|magisk|kernelsu)/ { next }
+      index(zp, " " $2 " ") > 0 { printf "%s ", $1 }
+    ')"
+  fi
+
+  setprop ctl.stop zygote 2>/dev/null || true
+  setprop ctl.stop zygote_secondary 2>/dev/null || true
+  sleep 1
+  setprop ctl.stop surfaceflinger 2>/dev/null || true
+  [ -n "${child_pids}" ] && kill -9 ${child_pids} 2>/dev/null || true
+
+  # Disarm Samsung bootchecker & softdog watchdog
+  for bc in bootchecker bootchecker-bootc bugreportm; do
+    setprop ctl.stop "${bc}" 2>/dev/null || true
+  done
+  kill -9 $(pidof bootchecker 2>/dev/null || true) 2>/dev/null || true
+  setprop dev.platform_bootcomplete 1 2>/dev/null || true
+  echo "zygote_kwl" > /sys/power/wake_unlock 2>/dev/null || true
+  [ -c /dev/watchdog ] && printf V > /dev/watchdog 2>/dev/null || true
+  [ -c /dev/softdog ] && printf V > /dev/softdog 2>/dev/null || true
+  setprop persist.vendor.softdog off 2>/dev/null || true
+
+  # Stop unused framework services and vendor HALs
+  for s in cameraserver audioserver media mediaextractor mediametrics media.swcodec update_engine statsd traced perfmond perfservice perfsdkserver; do
+    [ "$(getprop init.svc.${s} 2>/dev/null)" = "running" ] && setprop ctl.stop "${s}" 2>/dev/null || true
+  done
+  local hal_pat='media[.-]c2|media[.-]codec|biometrics[.-]face|biometrics[.-]fingerprint|fingerprint-default|sensors[.-]hal[.-]multihal|qti\.hardware\.perf|perf2-hal|perf-hal|vendor\.perfservice|audio-hal|audiohalservice|secaudiohal|vendor\.samsung\.hardware\.thermal|camera[.-]provider'
+  for s in $(getprop | sed -n 's/^\[init\.svc\.\([^]]*\)\]: \[running\]$/\1/p' | grep -E "${hal_pat}" || true); do
+    setprop ctl.stop "${s}" 2>/dev/null || true
+  done
+
+  # Switch policy0 to schedutil (500 us) so idle E-cores drop to 556 MHz instead of WALT 2.7 GHz floor
+  if grep -qw schedutil /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null; then
+    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
+    echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null || true
+  fi
+
+  # Reset zram0 to free UNMOVABLE zsmalloc slabs & detach any RAM Plus UFS backing_dev
+  if [ -b "${ZRAM_DEV}" ]; then
+    swapoff "${ZRAM_DEV}" 2>/dev/null || true
+    echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+  fi
+
+  # Aggressive cache flush + compaction
+  echo 1000 > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+  echo 1 > /proc/sys/vm/compact_unevictable_allowed 2>/dev/null || true
+  echo 100 > /proc/sys/vm/extfrag_threshold 2>/dev/null || true
+  sync
+  for _c in 1 2; do
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+    sleep 0.5
+  done
+
+  # Load gh_hugepage_reserve AFTER One UI is down (maximum unfragmented physical RAM)
+  if [ ! -d "${HP_PARAM}" ] && [ -f "${KSU_MOD_DIR}/load.sh" ]; then
+    rm -f "${KSU_MOD_DIR}/disable" "${KSU_MOD_DIR}/crash" "${KSU_MOD_DIR}/stamp"
+    GH_BOOT=0 sh "${KSU_MOD_DIR}/load.sh" || true
+  fi
+
+  # Stage 1 + Stage 2 hugepage sweeps with temporary 10 GiB RAM-only zram0
+  if [ -d "${HP_PARAM}" ]; then
+    local target_pages pool_max
+    target_pages=$(( (MAX_MEM_MIB + 128) / 2 ))
+    pool_max="$(cat "${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4972)"
+    [ "${target_pages}" -gt "${pool_max}" ] 2>/dev/null && target_pages="${pool_max}"
+
+    echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
+    echo 64 > "${HP_PARAM}/acquire_mem_floor_mb" 2>/dev/null || true
+    echo 64 > "${HP_PARAM}/cma_reservoir_floor_mb" 2>/dev/null || true
+    echo 64 > "${HP_PARAM}/cma_bypass_floor_mb" 2>/dev/null || true
+    echo 1 > "${HP_PARAM}/acquire_drop_slab" 2>/dev/null || true
+    echo 1 > "${HP_PARAM}/moveable_to_cma_gfp_cma_hook" 2>/dev/null || true
+    echo "${pool_max}" > "${HP_PARAM}/pool_want_with_cma" 2>/dev/null || true
+    echo "${target_pages}" > "${HP_PARAM}/pool_want" 2>/dev/null || true
+    echo 1 > "${HP_PARAM}/reconcile" 2>/dev/null || true
+    sleep 1
+
+    # Stage 1 sweeps (no swap active)
+    for pass in 1 2 3; do
+      [ "$(pool_avail_pages)" -ge "${target_pages}" ] 2>/dev/null && break
+      echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+      echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+      echo 3 > "${HP_PARAM}/acquire" 2>/dev/null || echo 2 > "${HP_PARAM}/acquire" 2>/dev/null || true
+      w=0
+      while [ "${w}" -lt 25 ]; do
+        case "$(cat "${HP_PARAM}/refill_stat" 2>/dev/null || true)" in *acquire_active=0*) break ;; esac
+        w=$((w + 1)); sleep 1
+      done
+    done
+
+    # Stage 2: clean 10 GiB RAM-only zram0 + cgroup reclaim + final sweeps
+    if [ -b "${ZRAM_DEV}" ]; then
+      echo lzo-rle > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+      echo "${TEMP_ZRAM_BYTES}" > /sys/block/zram0/disksize 2>/dev/null || true
+      mkswap "${ZRAM_DEV}" >/dev/null 2>&1 && swapon "${ZRAM_DEV}" 2>/dev/null || true
+    fi
+    echo 200 > /proc/sys/vm/swappiness 2>/dev/null || true
+    [ -w /sys/fs/cgroup/memory.reclaim ] && timeout 4 sh -c 'echo 536870912 > /sys/fs/cgroup/memory.reclaim' 2>/dev/null || true
+
+    for mode in 3 2 1; do
+      [ "$(pool_avail_pages)" -ge "${target_pages}" ] 2>/dev/null && break
+      echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+      echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true
+      echo "${mode}" > "${HP_PARAM}/acquire" 2>/dev/null || true
+      w=0
+      while [ "${w}" -lt 20 ]; do
+        case "$(cat "${HP_PARAM}/refill_stat" 2>/dev/null || true)" in *acquire_active=0*) break ;; esac
+        w=$((w + 1)); sleep 1
+      done
+    done
+  fi
+}
+
 cmd_stop() {
+  if [ -S "${CROSVM_SOCK}" ]; then
+    timeout 4 "${CROSVM_BIN}" stop "${CROSVM_SOCK}" >/dev/null 2>&1 || true
+  fi
   if is_vm_running; then
     pid="$(cat "${PID_FILE}")"
     echo "==> Stopping crosvm (pid=${pid})..."
     kill -TERM "${pid}" 2>/dev/null || true
     sleep 1
     [ -d "/proc/${pid}" ] && kill -KILL "${pid}" 2>/dev/null || true
-    rm -f "${PID_FILE}"
+    rm -f "${PID_FILE}" "${CROSVM_SOCK}"
     echo "[OK] crosvm stopped."
   else
     echo "[INFO] No running VM found."
   fi
+  if [ -f "${GUARD_PID_FILE}" ]; then
+    gpid="$(cat "${GUARD_PID_FILE}" 2>/dev/null || true)"
+    [ -n "${gpid}" ] && kill -9 "${gpid}" 2>/dev/null || true
+    rm -f "${GUARD_PID_FILE}"
+  fi
 }
 
 cmd_start() {
-  local guest_id="" mem_mib=0 vcpus=8 thermal="auto" mode="headless"
+  local guest_id="" vcpus=8 thermal="auto" switch_mode="full" return_mode="reboot"
   while [ $# -gt 0 ]; do
     case "$1" in
       --guest) guest_id="$2"; shift 2 ;;
-      --mem) mem_mib="$2"; shift 2 ;;
       --cpus) vcpus="$2"; shift 2 ;;
       --thermal) thermal="$2"; shift 2 ;;
-      --mode) mode="$2"; shift 2 ;;
+      --mode) switch_mode="$2"; shift 2 ;;
+      --return-mode) return_mode="$2"; shift 2 ;;
       *) echo "[ERROR] Unknown start option: $1" >&2; exit 2 ;;
     esac
   done
@@ -261,48 +415,50 @@ cmd_start() {
   local dtb_img="${guest_dir}/stealth.dtb"
   if [ ! -f "${kernel_img}" ]; then
     echo "[ERROR] Guest kernel not staged at ${kernel_img}." >&2
-    echo "        Extract OEM firmware with scripts/inspect-firmware.py and stage it first." >&2
+    echo "        Extract OEM firmware with scripts/inspect-firmware.py and run scripts/stage.sh first." >&2
     exit 3
   fi
 
   mkdir -p "${LOGS_DIR}"
   cmd_load_mods
 
-  if [ "${mem_mib}" -eq 0 ]; then
-    set -- $(compute_ram_plan)
-    mem_mib="$5"
+  if [ "${switch_mode}" = "full" ]; then
+    harvest_max_ram_full
   fi
 
-  echo "==> Launching ${guest_id} over /dev/gunyah (mode=${mode}, mem=${mem_mib} MiB, cpus=${vcpus}, thermal=${thermal})..."
+  local auto_mem_mib
+  auto_mem_mib="$(compute_auto_ram_mib)"
+
+  echo "==> Launching ${guest_id} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, return=${return_mode})..."
   local log_file="${LOGS_DIR}/${guest_id}-latest.log"
   local dtb_args=""
   [ -f "${dtb_img}" ] && dtb_args="--device-tree-overlay ${dtb_img}"
 
-  # Clean Gunyah launch skeleton (Phase 1A headless serial + native SM8750 MMIO expansion)
   "${CROSVM_BIN}" run \
     --hypervisor gunyah \
     --protected-vm-pseudo-unprotected \
-    --mem "${mem_mib}" \
+    --socket "${CROSVM_SOCK}" \
+    --mem "${auto_mem_mib}" \
     --cpus "${vcpus}" \
     --serial "type=file,path=${log_file},hardware=serial,earlycon=true" \
     ${dtb_args} \
     "${kernel_img}" &
   echo "$!" > "${PID_FILE}"
-  echo "[OK] crosvm started (pid=$!, log=${log_file})"
+  echo "[OK] crosvm started (pid=$!, Auto-Max RAM=${auto_mem_mib} MiB, log=${log_file})"
 }
 
 SUBCMD="${1:-status}"
 shift || true
 
 case "${SUBCMD}" in
-  status)     cmd_status "$@" ;;
-  load-mods)  cmd_load_mods "$@" ;;
-  ram-plan)   compute_ram_plan ;;
-  smoke-test) cmd_smoke_test "$@" ;;
-  start)      cmd_start "$@" ;;
-  stop)       cmd_stop "$@" ;;
+  status)               cmd_status "$@" ;;
+  install-ksu-hugepage) cmd_install_ksu_hugepage "$@" ;;
+  load-mods)            cmd_load_mods "$@" ;;
+  smoke-test)           cmd_smoke_test "$@" ;;
+  start)                cmd_start "$@" ;;
+  stop)                 cmd_stop "$@" ;;
   *)
-    echo "Usage: $0 {status [--json]|load-mods|ram-plan|smoke-test|start --guest <id>|stop}" >&2
+    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|start --guest <id>|stop}" >&2
     exit 2
     ;;
 esac

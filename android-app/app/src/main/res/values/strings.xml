@@ -16,6 +16,7 @@
     <string name="action_stop_vm">Stop VM</string>
     <string name="action_smoke_test">Smoke test</string>
     <string name="action_load_modules">Load GKI modules</string>
+    <string name="action_install_ksu_hugepage">Install KSU hugepage module</string>
     <string name="action_check_updates">Check for updates</string>
     <string name="action_update_now">Update now</string>
     <string name="action_dismiss">Dismiss</string>
@@ -24,6 +25,8 @@
     <string name="state_missing">Missing</string>
     <string name="state_loaded">Loaded</string>
     <string name="state_not_loaded">Not loaded</string>
+    <string name="state_installed">Installed</string>
+    <string name="state_not_installed">Not installed</string>
     <string name="state_running">Running</string>
     <string name="state_stopped">Stopped</string>
     <string name="state_unknown">Unknown</string>
@@ -51,10 +54,16 @@
     <string name="guest_fw_pending">Firmware not staged yet</string>
     <string name="guest_detail_line">Android %1$d • %2$s • %3$dx%4$d @ %5$d Hz</string>
     <string name="guest_strongbox_line">StrongBox: %1$s • GPU: %2$s</string>
-    <string name="guest_launch_config_title">Launch Tuning</string>
-    <string name="guest_ram_label">Guest RAM: %1$d MiB</string>
+    <string name="guest_launch_config_title">Launch Options</string>
+    <string name="guest_ram_auto_title">Auto-Max Gunyah RAM (up to %1$d MiB)</string>
+    <string name="guest_ram_auto_body">Full One UI stop, zram0 slab reset, and 2 MiB hugepage harvest maximize contiguous guest RAM automatically while keeping %1$d MiB non-CMA free for Adreno KGSL and host I/O.</string>
+    <string name="guest_ksu_missing_warning">KernelSU module gh-hugepage-reserve is required for maximum contiguous Gunyah RAM. Install it from the Host tab before launching.</string>
     <string name="guest_vcpus_label">vCPUs: %1$d</string>
     <string name="guest_thermal_label">Thermal profile</string>
+    <string name="guest_return_mode_label">Return to host</string>
+    <string name="return_reboot">Clean reboot</string>
+    <string name="return_soft_reboot">Soft reboot</string>
+    <string name="return_fast">Fast in-place</string>
     <string name="thermal_auto">Auto</string>
     <string name="thermal_cool">Cool</string>
     <string name="thermal_max">Max</string>
@@ -75,8 +84,9 @@
     <string name="host_row_gunyah">/dev/gunyah</string>
     <string name="host_row_kgsl">/dev/kgsl-3d0</string>
     <string name="host_row_crosvm">crosvm VMM</string>
+    <string name="host_row_ksu_hugepage">KSU module (gh-hugepage-reserve)</string>
     <string name="host_row_battery_temp">Battery temperature</string>
-    <string name="host_mem_summary">Available %1$d / %2$d MiB • 2 MiB pool %3$d MiB • Recommended guest %4$d MiB</string>
+    <string name="host_mem_summary">Available %1$d / %2$d MiB • 2 MiB pool %3$d MiB • Auto-Max ceiling %4$d MiB</string>
     <string name="host_mem_tuning">Reserve %1$d MiB • Coalesce +%2$d MiB • Parcel %3$d MiB</string>
     <string name="host_battery_temp_value">%1$.1f °C</string>
     <string name="host_no_root_warning">Root access is inactive or runtime.sh is not staged under %1$s. Run scripts/stage.sh via ADB or activate temporary root.</string>

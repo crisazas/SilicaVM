@@ -8,6 +8,7 @@ import org.androidemulator.app.model.GuestProfile
 import org.androidemulator.app.model.HostMemory
 import org.androidemulator.app.model.HostModules
 import org.androidemulator.app.model.HostStatus
+import org.androidemulator.app.model.ReturnMode
 import org.androidemulator.app.model.ThermalProfile
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -58,6 +59,8 @@ class RuntimeBridge(
                 crosvmStaged = root.optBoolean("crosvm_staged", false),
                 crosvmVersion = root.optString("crosvm_version", "not-staged"),
                 vmRunning = root.optBoolean("vm_running", false),
+                ksuHugepageInstalled = root.optBoolean("ksu_hugepage_installed", false),
+                ksuHugepageStaged = root.optBoolean("ksu_hugepage_staged", false),
                 modules = HostModules(
                     ghHugepageReserve = mods.optBoolean("gh_hugepage_reserve", false),
                     gunyahHostShare = mods.optBoolean("gunyah_host_share", false),
@@ -69,7 +72,7 @@ class RuntimeBridge(
                     availableMb = mem.optInt("available_mb", 0),
                     cmaTotalMb = mem.optInt("cma_total_mb", 0),
                     hugepagePoolMb = mem.optInt("hugepage_pool_mb", 0),
-                    recommendedGuestMb = mem.optInt("recommended_guest_mb", 4096),
+                    autoGuestMb = mem.optInt("auto_guest_mb", mem.optInt("recommended_guest_mb", 0)),
                     maxGuestMb = mem.optInt("max_guest_mb", 9216),
                     hostReserveMb = mem.optInt("host_reserve_mb", 1792),
                     coalesceMb = mem.optInt("coalesce_mb", 1024),
@@ -127,13 +130,15 @@ class RuntimeBridge(
 
     suspend fun loadGkiModules(): CommandResult = execSu("$stageDir/runtime.sh load-mods")
 
+    suspend fun installKsuHugepageModule(): CommandResult = execSu("$stageDir/runtime.sh install-ksu-hugepage")
+
     suspend fun startGuest(
         guestId: String,
-        ramMb: Int,
         vcpus: Int,
         thermal: ThermalProfile,
+        returnMode: ReturnMode,
     ): CommandResult = execSu(
-        "$stageDir/runtime.sh start --guest $guestId --mem $ramMb --cpus $vcpus --thermal ${thermal.cliValue}"
+        "$stageDir/runtime.sh start --guest $guestId --cpus $vcpus --thermal ${thermal.cliValue} --mode full --return-mode ${returnMode.cliValue}"
     )
 
     suspend fun stopGuest(): CommandResult = execSu("$stageDir/runtime.sh stop")
