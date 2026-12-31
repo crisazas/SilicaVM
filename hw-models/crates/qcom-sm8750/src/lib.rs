@@ -5,18 +5,23 @@
 //! Shared across all `qcom-sm8750` guests (Sony Xperia 1 VII, Samsung Galaxy S25,
 //! Samsung Galaxy S25 Ultra, etc.).
 
+pub mod cmd_db;
 pub mod keymint_ta;
+pub mod llcc;
 pub mod mink_qtee;
 pub mod qsee_smc;
 pub mod rpmh;
 pub mod smem;
+pub mod smmu_v500;
 pub mod tcsr_mutex;
 pub mod thermal;
 pub mod uart;
 pub mod ufs_ice;
 pub mod ufs_phy;
 
+pub use cmd_db::{build_sm8750_cmd_db_image, SM8750_CMD_DB_GUEST_ADDR, SM8750_CMD_DB_SIZE};
 pub use keymint_ta::Sm8750KeyMintTa;
+pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
 pub use mink_qtee::{MinkInvokeTrace, Sm8750MinkQtee};
 pub use qsee_smc::{
     IceSlotState, ShmBridgeEntry, Sm8750QseeSmc, Sm8750SmcMailboxBank, Sm8750SmcMailboxMmio,
@@ -24,6 +29,10 @@ pub use qsee_smc::{
 };
 pub use rpmh::Sm8750RpmhStub;
 pub use smem::{build_sm8750_smem_image, SM8750_SMEM_GUEST_ADDR, SM8750_SMEM_SIZE};
+pub use smmu_v500::{
+    Sm8750SmmuV500, SmmuContextState, SmmuSharedState, SMMU_NUM_CONTEXT_BANKS,
+    SM8750_APPS_SMMU_BASE, SM8750_APPS_SMMU_SIZE, SM8750_KGSL_SMMU_BASE, SM8750_KGSL_SMMU_SIZE,
+};
 pub use tcsr_mutex::{Sm8750TcsrMutex, SM8750_TCSR_MUTEX_BASE, SM8750_TCSR_MUTEX_SIZE};
 pub use thermal::Sm8750ThermalStub;
 pub use uart::Sm8750GeniUart;

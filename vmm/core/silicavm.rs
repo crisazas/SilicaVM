@@ -40,15 +40,23 @@ use devices::IrqChip;
 use devices::IrqEventSource;
 use devices::IrqLevelEvent;
 use devices::Suspendable;
+use qcom_sm8750::build_sm8750_cmd_db_image;
 use qcom_sm8750::build_sm8750_smem_image;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750IceEngine;
+use qcom_sm8750::Sm8750Llcc;
 use qcom_sm8750::Sm8750RpmhStub;
+use qcom_sm8750::Sm8750SmmuV500;
 use qcom_sm8750::Sm8750TcsrMutex;
 use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
 use qcom_sm8750::Sm8750UfsPhyStub;
 use qcom_sm8750::GENI_SMC_MAILBOX_OFFSET;
+use qcom_sm8750::SM8750_CMD_DB_GUEST_ADDR;
+use qcom_sm8750::SM8750_KGSL_SMMU_BASE;
+use qcom_sm8750::SM8750_KGSL_SMMU_SIZE;
+use qcom_sm8750::SM8750_LLCC_BASES;
+use qcom_sm8750::SM8750_LLCC_WINDOW_SIZE;
 use qcom_sm8750::SM8750_SMEM_GUEST_ADDR;
 use qcom_sm8750::SM8750_TCSR_MUTEX_BASE;
 use qcom_sm8750::UfsLun;
@@ -89,6 +97,11 @@ const UFSHCI_REG_UTMRLDBR: u64 = 0x78;
 
 static ALLOCATED_UFS_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_UART_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_KGSL_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_GMU_HFI_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_GMU_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_SMMU_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_SMMU_CTX_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMC_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Default ARM64 GKI 6.6 (39-bit VA) `FIX_EARLYCON_MEM_BASE` constant virtual address.
@@ -857,12 +870,64 @@ pub fn register_platform_devices(
                 ),
             }
 
+            // Populate Qualcomm Command DB (`qcom,cmd-db`) for RPMh ARC/BCM tables
+            let cmd_db_img = build_sm8750_cmd_db_image();
+            match mem.write_all_at_addr(&cmd_db_img, GuestAddress(SM8750_CMD_DB_GUEST_ADDR)) {
+                Ok(()) => base::info!(
+                    "SilicaVM: populated cmd-db v1 at guest PA {:#x} ({} KiB)",
+                    SM8750_CMD_DB_GUEST_ADDR,
+                    cmd_db_img.len() / 1024
+                ),
+                Err(e) => base::warn!(
+                    "SilicaVM: could not write cmd-db at {:#x}: {}",
+                    SM8750_CMD_DB_GUEST_ADDR,
+                    e
+                ),
+            }
+
+            // Register SM8750 LLCC v6 bank/broadcast MMIO windows (`qcom,sun-llcc`)
+            for (i, &llcc_base) in SM8750_LLCC_BASES.iter().enumerate() {
+                let llcc = Sm8750Llcc::new(llcc_base, SM8750_LLCC_WINDOW_SIZE);
+                let r = llcc.mmio_range();
+                mmio_bus
+                    .insert(Arc::new(Mutex::new(MmioDeviceAdapter::new(llcc))), r.base, r.size)
+                    .map_err(|e| format!("failed to insert sm8750-llcc[{i}]: {e}"))?;
+            }
+
+            // Register SM8750 KGSL QSMMU-v500 (`kgsl-smmu@3da0000`)
+            let (smmu_spi, _smmu_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "sm8750-kgsl-smmu-global")?;
+            ALLOCATED_SMMU_SPI.store(smmu_spi, Ordering::SeqCst);
+            let (smmu_ctx_spi, _smmu_ctx_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "sm8750-kgsl-smmu-ctx")?;
+            ALLOCATED_SMMU_CTX_SPI.store(smmu_ctx_spi, Ordering::SeqCst);
+            let kgsl_smmu =
+                Sm8750SmmuV500::new("kgsl-smmu", SM8750_KGSL_SMMU_BASE, SM8750_KGSL_SMMU_SIZE);
+            let smmu_range = kgsl_smmu.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(kgsl_smmu))),
+                    smmu_range.base,
+                    smmu_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-kgsl-smmu: {e}"))?;
+
             // Install Gunyah in-RAM __arm_smccc_smc -> GENI MMIO mailbox trampoline
             // (keeps 100% of UFS disk / AVB 2.0 / dm-verity / SELinux untouched stock).
             match install_gunyah_smc_bridge(mem) {
                 Ok(active) => SMC_BRIDGE_ACTIVE.store(active, Ordering::SeqCst),
                 Err(e) => base::warn!("SilicaVM: Gunyah SMC bridge disabled: {e}"),
             }
+
+            let (kgsl_spi, _kgsl_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "adreno-830-kgsl")?;
+            ALLOCATED_KGSL_SPI.store(kgsl_spi, Ordering::SeqCst);
+            let (gmu_hfi_spi, _gmu_hfi_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "adreno-830-gmu-hfi")?;
+            ALLOCATED_GMU_HFI_SPI.store(gmu_hfi_spi, Ordering::SeqCst);
+            let (gmu_spi, _gmu_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "adreno-830-gmu")?;
+            ALLOCATED_GMU_SPI.store(gmu_spi, Ordering::SeqCst);
 
             let mut gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
             match HostKgslDevice::open() {
@@ -947,9 +1012,19 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
     if platform == "qcom-sm8750" {
         let ufs_spi = ALLOCATED_UFS_SPI.load(Ordering::SeqCst);
         let uart_spi = ALLOCATED_UART_SPI.load(Ordering::SeqCst);
-        blob.inject_qcom_sm8750_nodes_with_irqs(
+        let kgsl_spi = ALLOCATED_KGSL_SPI.load(Ordering::SeqCst);
+        let gmu_hfi_spi = ALLOCATED_GMU_HFI_SPI.load(Ordering::SeqCst);
+        let gmu_spi = ALLOCATED_GMU_SPI.load(Ordering::SeqCst);
+        let smmu_spi = ALLOCATED_SMMU_SPI.load(Ordering::SeqCst);
+        let smmu_ctx_spi = ALLOCATED_SMMU_CTX_SPI.load(Ordering::SeqCst);
+        blob.inject_qcom_sm8750_nodes_with_all_irqs(
             (ufs_spi != u32::MAX).then_some(ufs_spi),
             (uart_spi != u32::MAX).then_some(uart_spi),
+            (kgsl_spi != u32::MAX).then_some(kgsl_spi),
+            (gmu_hfi_spi != u32::MAX).then_some(gmu_hfi_spi),
+            (gmu_spi != u32::MAX).then_some(gmu_spi),
+            (smmu_spi != u32::MAX).then_some(smmu_spi),
+            (smmu_ctx_spi != u32::MAX).then_some(smmu_ctx_spi),
         );
         if SMC_BRIDGE_ACTIVE.load(Ordering::SeqCst) {
             blob.inject_qcom_sm8750_firmware_scm();

@@ -386,6 +386,22 @@ impl FdtBlob {
     /// for UFSHCI 4.0 (`ufs_spi`) and GENI UART (`uart_spi`) so stock Linux drivers
     /// receive real hardware Gunyah doorbell interrupts.
     pub fn inject_qcom_sm8750_nodes_with_irqs(&mut self, ufs_spi: Option<u32>, uart_spi: Option<u32>) {
+        self.inject_qcom_sm8750_nodes_with_all_irqs(ufs_spi, uart_spi, None, None, None, None, None);
+    }
+
+    /// Inject SM8750 device nodes with dynamically allocated Gunyah GICv3 SPI lines
+    /// for UFS, GENI UART, Adreno 830 KGSL, GMU HFI, GMU, and QSMMU-v500 (global + context).
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_qcom_sm8750_nodes_with_all_irqs(
+        &mut self,
+        ufs_spi: Option<u32>,
+        uart_spi: Option<u32>,
+        kgsl_spi: Option<u32>,
+        gmu_hfi_spi: Option<u32>,
+        gmu_spi: Option<u32>,
+        smmu_global_spi: Option<u32>,
+        smmu_ctx_spi: Option<u32>,
+    ) {
         const PHANDLE_DEBUG_KINFO_MEM: u32 = 0x5000;
         const PHANDLE_UFS_CLK: u32 = 0x5001;
         const PHANDLE_UFS_REG_0P9: u32 = 0x5002;
@@ -399,6 +415,8 @@ impl FdtBlob {
         const PHANDLE_QSEECOM_TA_MEM: u32 = 0x500a;
         const PHANDLE_DISPLAY_MEM: u32 = 0x500b;
         const PHANDLE_QCOM_SCM: u32 = 0x500c;
+        const PHANDLE_GLOBAL_SYNC_MEM: u32 = 0x500d;
+        const PHANDLE_KGSL_SMMU: u32 = 0x500e;
 
         if self
             .root
@@ -434,6 +452,22 @@ impl FdtBlob {
                 smem.set_prop_u32_cells("hwlocks", &[PHANDLE_TCSR_MUTEX, 3]);
                 smem.properties.insert("no-map".to_string(), Vec::new());
                 resv.children.push(smem);
+            }
+            // Global sync shared memory backing `ipclite.ko` -> `synx-driver.ko` -> `msm_kgsl.ko` / `msm_drm.ko`
+            if resv.child("global_sync_region@8e200000").is_none() {
+                let mut gsync = FdtNode::new("global_sync_region@8e200000");
+                gsync.set_prop_u64_cells("reg", &[0x8e20_0000, 0x0010_0000]);
+                gsync.properties.insert("no-map".to_string(), Vec::new());
+                gsync.set_prop_u32_cells("phandle", &[PHANDLE_GLOBAL_SYNC_MEM]);
+                resv.children.push(gsync);
+            }
+            // Qualcomm Command DB (`qcom,cmd-db`) serving RPMh ARC/BCM tables to `msm_kgsl.ko` / `msm_drm.ko`
+            if resv.child("aop_cmd_db_region@8e300000").is_none() {
+                let mut cmddb = FdtNode::new("aop_cmd_db_region@8e300000");
+                cmddb.set_prop_str("compatible", "qcom,cmd-db");
+                cmddb.set_prop_u64_cells("reg", &[0x8e30_0000, 0x0002_0000]);
+                cmddb.properties.insert("no-map".to_string(), Vec::new());
+                resv.children.push(cmddb);
             }
             // Reusable shared-dma-pool CMA regions backing `/dev/dma_heap/qcom,{qseecom,qseecom-ta,display}`
             for (name, size_bytes, ph) in [
@@ -636,14 +670,182 @@ impl FdtBlob {
                 "compatible".to_string(),
                 b"qcom,adreno-gpu-gen8-0-1\0qcom,kgsl-3d0\0".to_vec(),
             );
-            gpu.set_prop_u64_cells("reg", &[0x03d0_0000, 0x40000]);
-            gpu.set_prop_str("reg-names", "kgsl_3d0_reg_memory");
+            gpu.set_prop_u64_cells(
+                "reg",
+                &[
+                    0x03d0_0000, 0x40000,
+                    0x03d5_0000, 0x10000,
+                    0x03d6_1000, 0x3000,
+                    0x03d9_e000, 0x2000,
+                ],
+            );
+            gpu.properties.insert(
+                "reg-names".to_string(),
+                b"kgsl_3d0_reg_memory\0rscc\0cx_dbgc\0cx_misc\0".to_vec(),
+            );
+            if let Some(spi) = kgsl_spi {
+                // Level-high (4) matches Gunyah's bell-XX level doorbell type
+                gpu.set_prop_u32_cells("interrupts", &[0, spi, 4]);
+                gpu.set_prop_str("interrupt-names", "kgsl_3d0_irq");
+            }
+            gpu.properties.insert(
+                "clock-names".to_string(),
+                b"gcc_gpu_memnoc_gfx\0gpu_cc_ahb\0apb_pclk\0".to_vec(),
+            );
+            gpu.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 3]);
             gpu.set_prop_u32_cells("qcom,chipid", &[0x4405_0001]);
             gpu.set_prop_str("qcom,gpu-model", "Adreno830v2");
             gpu.set_prop_u32_cells("qcom,ubwc-mode", &[5]);
             gpu.set_prop_u32_cells("qcom,min-access-length", &[0x20]);
+            gpu.set_prop_u32_cells("qcom,bus-table-ddr", &[0, 0xbebc2, 0x50a524]);
+            gpu.set_prop_u32_cells("qcom,bus-table-cnoc", &[0, 0x64]);
             gpu.set_prop_str("status", "okay");
+
+            // Power levels required by `adreno_pwrlevels_probe`
+            let mut bins = FdtNode::new("qcom,gpu-pwrlevel-bins");
+            bins.set_prop_str("compatible", "qcom,gpu-pwrlevels-bins");
+            bins.set_prop_u32_cells("#address-cells", &[1]);
+            bins.set_prop_u32_cells("#size-cells", &[0]);
+            let mut bin0 = FdtNode::new("qcom,gpu-pwrlevels-0");
+            bin0.set_prop_u32_cells("qcom,speed-bin", &[0]);
+            bin0.set_prop_u32_cells("qcom,initial-pwrlevel", &[0]);
+            bin0.set_prop_u32_cells("#address-cells", &[1]);
+            bin0.set_prop_u32_cells("#size-cells", &[0]);
+            for (idx, freq, lvl, bus) in [
+                (0u32, 1_100_000_000u32, 0x1a0u32, 2u32),
+                (1u32, 550_000_000u32, 0x100u32, 1u32),
+            ] {
+                let mut pl = FdtNode::new(format!("qcom,gpu-pwrlevel@{idx}"));
+                pl.set_prop_u32_cells("reg", &[idx]);
+                pl.set_prop_u32_cells("qcom,gpu-freq", &[freq]);
+                pl.set_prop_u32_cells("qcom,level", &[lvl]);
+                pl.set_prop_u32_cells("qcom,bus-freq", &[bus]);
+                pl.set_prop_u32_cells("qcom,bus-min", &[bus]);
+                pl.set_prop_u32_cells("qcom,bus-max", &[bus]);
+                bin0.children.push(pl);
+            }
+            bins.children.push(bin0);
+            gpu.children.push(bins);
             soc.children.push(gpu);
+        }
+
+        if soc.child("system-cache-controller@24800000").is_none() {
+            let mut llcc = FdtNode::new("system-cache-controller@24800000");
+            llcc.set_prop_str("compatible", "qcom,sun-llcc");
+            llcc.set_prop_u64_cells(
+                "reg",
+                &[
+                    0x2480_0000, 0x20_0000,
+                    0x2580_0000, 0x20_0000,
+                    0x24c0_0000, 0x20_0000,
+                    0x25c0_0000, 0x20_0000,
+                    0x2680_0000, 0x20_0000,
+                    0x26c0_0000, 0x20_0000,
+                ],
+            );
+            llcc.properties.insert(
+                "reg-names".to_string(),
+                b"llcc0_base\0llcc1_base\0llcc2_base\0llcc3_base\0llcc_broadcast_or_base\0llcc_broadcast_and_base\0"
+                    .to_vec(),
+            );
+            llcc.properties
+                .insert("cap-based-alloc-and-pwr-collapse".to_string(), Vec::new());
+            llcc.set_prop_str("status", "okay");
+            soc.children.push(llcc);
+        }
+
+        if soc.child("dma_dev").is_none() {
+            let mut dmadev = FdtNode::new("dma_dev");
+            dmadev.set_prop_str("compatible", "qcom,iommu-dma");
+            dmadev.set_prop_u32_cells("memory-region", &[PHANDLE_DISPLAY_MEM]);
+            dmadev.set_prop_str("status", "okay");
+            soc.children.push(dmadev);
+        }
+
+        if soc.child("kgsl-smmu@3da0000").is_none() {
+            let mut ksmmu = FdtNode::new("kgsl-smmu@3da0000");
+            ksmmu.properties.insert(
+                "compatible".to_string(),
+                b"qcom,qsmmu-v500\0qcom,adreno-smmu\0".to_vec(),
+            );
+            ksmmu.set_prop_u64_cells("reg", &[0x03da_0000, 0x40000]);
+            ksmmu.set_prop_u32_cells("#iommu-cells", &[2]);
+            ksmmu.set_prop_u32_cells("#global-interrupts", &[1]);
+            ksmmu.properties
+                .insert("qcom,use-3-lvl-tables".to_string(), Vec::new());
+            ksmmu.properties
+                .insert("dma-coherent".to_string(), Vec::new());
+            // 1 global IRQ (`IRQF_SHARED`) + 8 context bank IRQs (`IRQF_ONESHOT | IRQF_SHARED`)
+            if let (Some(g_spi), Some(c_spi)) = (smmu_global_spi, smmu_ctx_spi) {
+                let mut irqs = Vec::with_capacity(9 * 3);
+                irqs.extend_from_slice(&[0u32, g_spi, 1]);
+                for _ in 0..8 {
+                    irqs.extend_from_slice(&[0u32, c_spi, 1]);
+                }
+                ksmmu.set_prop_u32_cells("interrupts", &irqs);
+            }
+            ksmmu.set_prop_u32_cells("phandle", &[PHANDLE_KGSL_SMMU]);
+            ksmmu.set_prop_str("status", "okay");
+            soc.children.push(ksmmu);
+        }
+
+        if soc.child("qcom,gmu@3d37000").is_none() {
+            let mut gmu = FdtNode::new("qcom,gmu@3d37000");
+            gmu.set_prop_str("compatible", "qcom,gen8-gmu");
+            gmu.set_prop_u64_cells("reg", &[0x03d3_7000, 0x68000, 0x03d4_0000, 0x10000]);
+            gmu.properties
+                .insert("reg-names".to_string(), b"gmu\0gmu_ao_blk_dec0\0".to_vec());
+            if let (Some(hfi_spi), Some(g_spi)) = (gmu_hfi_spi, gmu_spi) {
+                // Level-high (4) matches Gunyah's bell-XX level doorbell type
+                gmu.set_prop_u32_cells("interrupts", &[0, hfi_spi, 4, 0, g_spi, 4]);
+                gmu.properties
+                    .insert("interrupt-names".to_string(), b"hfi\0gmu\0".to_vec());
+            }
+            gmu.properties.insert(
+                "clock-names".to_string(),
+                b"gmu_clk\0cxo_clk\0axi_clk\0memnoc_clk\0ahb_clk\0hub_clk\0".to_vec(),
+            );
+            gmu.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 6]);
+            gmu.set_prop_u32_cells("vddcx-supply", &[PHANDLE_UFS_REG_0P9]);
+            gmu.set_prop_u32_cells("vdd-supply", &[PHANDLE_UFS_REG_0P9]);
+            gmu.set_prop_u32_cells("iommus", &[PHANDLE_KGSL_SMMU, 5, 0]);
+            gmu.set_prop_u32_cells("qcom,gmu-freq-table", &[0x1dcd_6500, 0x40, 0x26be_3680, 0x80]);
+            gmu.set_prop_u32_cells("qcom,gmu-perf-ddr-bw", &[0x5caf6a]);
+            gmu.set_prop_str("qcom,iommu-dma", "disabled");
+            gmu.set_prop_str("status", "okay");
+            soc.children.push(gmu);
+        }
+
+        if soc.child("qcom,kgsl-iommu@3da0000").is_none() {
+            let mut smmu = FdtNode::new("qcom,kgsl-iommu@3da0000");
+            smmu.set_prop_str("compatible", "qcom,kgsl-smmu-v2");
+            smmu.set_prop_u64_cells("reg", &[0x03da_0000, 0x40000]);
+            smmu.set_prop_str("status", "okay");
+            for (sid, cb_name) in [(0u32, "gfx3d_user"), (1u32, "gfx3d_lpac"), (2u32, "gfx3d_secure")]
+            {
+                let mut cb = FdtNode::new(cb_name);
+                cb.set_prop_str("compatible", "qcom,smmu-kgsl-cb");
+                cb.set_prop_u32_cells("iommus", &[PHANDLE_KGSL_SMMU, sid, 0]);
+                cb.set_prop_str("qcom,iommu-dma", "disabled");
+                smmu.children.push(cb);
+            }
+            soc.children.push(smmu);
+        }
+
+        if soc.child("ipclite").is_none() {
+            let mut ipc = FdtNode::new("ipclite");
+            ipc.set_prop_str("compatible", "qcom,ipclite");
+            ipc.set_prop_u32_cells("memory-region", &[PHANDLE_GLOBAL_SYNC_MEM]);
+            ipc.set_prop_u32_cells("hwlocks", &[PHANDLE_TCSR_MUTEX, 11]);
+            ipc.set_prop_u32_cells("#address-cells", &[1]);
+            ipc.set_prop_u32_cells("#size-cells", &[1]);
+            ipc.set_prop_u32_cells("major_version", &[1]);
+            ipc.set_prop_u32_cells("minor_version", &[0]);
+            ipc.set_prop_u32_cells("feature_mask_low", &[3]);
+            ipc.set_prop_u32_cells("feature_mask_high", &[0]);
+            ipc.properties.insert("ranges".to_string(), Vec::new());
+            ipc.set_prop_str("status", "okay");
+            soc.children.push(ipc);
         }
 
         if soc.child("qcom,msm-imem@14680000").is_none() {

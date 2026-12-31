@@ -13,8 +13,10 @@ use crate::pm4::ShadowGpuVaTable;
 use crate::uapi::ADRENO_830V2_CHIP_ID;
 
 /// Default Adreno 830 MMIO base address on Snapdragon 8 Elite (SM8750).
+/// Covers GPU (`0x3d00000`), GMU (`0x3d37000`), RSCC (`0x3d50000`), CX_DBGC (`0x3d61000`),
+/// and CX_MISC (`0x3d9e000`), leaving `0x3da0000..0x3de0000` exclusively to `Sm8750SmmuV500`.
 pub const SM8750_KGSL_MMIO_BASE: u64 = 0x03d0_0000;
-pub const SM8750_KGSL_MMIO_SIZE: u64 = 0x10_0000;
+pub const SM8750_KGSL_MMIO_SIZE: u64 = 0x0a_0000;
 
 // Key RBBM / CP / GMU register offsets (byte offsets = dword_reg * 4)
 const REG_RBBM_CHIP_ID: u64 = 0x0004 * 4;
