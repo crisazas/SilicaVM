@@ -37,14 +37,15 @@ use devices::BusDevice;
 use devices::CrosvmDeviceId;
 use devices::DeviceId;
 use devices::IrqChip;
+use devices::IrqEdgeEvent;
 use devices::IrqEventSource;
-use devices::IrqLevelEvent;
 use devices::Suspendable;
 use qcom_sm8750::build_sm8750_cmd_db_image;
 use qcom_sm8750::build_sm8750_smem_image;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750IceEngine;
 use qcom_sm8750::Sm8750Llcc;
+use qcom_sm8750::Sm8750MdssSde;
 use qcom_sm8750::Sm8750RpmhStub;
 use qcom_sm8750::Sm8750SmmuV500;
 use qcom_sm8750::Sm8750TcsrMutex;
@@ -52,11 +53,15 @@ use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
 use qcom_sm8750::Sm8750UfsPhyStub;
 use qcom_sm8750::GENI_SMC_MAILBOX_OFFSET;
+use qcom_sm8750::SM8750_APPS_SMMU_BASE;
+use qcom_sm8750::SM8750_APPS_SMMU_SIZE;
 use qcom_sm8750::SM8750_CMD_DB_GUEST_ADDR;
 use qcom_sm8750::SM8750_KGSL_SMMU_BASE;
 use qcom_sm8750::SM8750_KGSL_SMMU_SIZE;
 use qcom_sm8750::SM8750_LLCC_BASES;
 use qcom_sm8750::SM8750_LLCC_WINDOW_SIZE;
+use qcom_sm8750::SM8750_MDSS_BASE;
+use qcom_sm8750::SM8750_MDSS_SIZE;
 use qcom_sm8750::SM8750_SMEM_GUEST_ADDR;
 use qcom_sm8750::SM8750_TCSR_MUTEX_BASE;
 use qcom_sm8750::UfsLun;
@@ -89,6 +94,8 @@ const SM8750_UFS_AUX_BASE: u64 = 0x01d8_8000;
 const SM8750_UFS_AUX_SIZE: u64 = 0x0001_f000;
 const SM8750_MSM_IMEM_BASE: u64 = 0x1468_0000;
 const SM8750_MSM_IMEM_SIZE: u64 = 0x1000;
+const SM8750_SUN_TLMM_BASE: u64 = 0x0f00_0000;
+const SM8750_SUN_TLMM_SIZE: u64 = 0x0020_2000;
 
 /// Offset of `UTRLDBR` (UTP Transfer Request List Door Bell Register) in UFSHCI.
 const UFSHCI_REG_UTRLDBR: u64 = 0x58;
@@ -102,6 +109,10 @@ static ALLOCATED_GMU_HFI_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_GMU_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_SMMU_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_SMMU_CTX_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_APPS_SMMU_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_APPS_SMMU_CTX_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_MDSS_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_TLMM_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMC_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Default ARM64 GKI 6.6 (39-bit VA) `FIX_EARLYCON_MEM_BASE` constant virtual address.
@@ -356,12 +367,12 @@ struct GeniUartAdapter {
     mem: GuestMemory,
     log_file: Option<File>,
     line_buf: Vec<u8>,
-    irq_evt: Option<IrqLevelEvent>,
+    irq_evt: Option<IrqEdgeEvent>,
     smc_log_budget: u32,
 }
 
 impl GeniUartAdapter {
-    fn new(base: u64, mem: GuestMemory, irq_evt: Option<IrqLevelEvent>) -> Self {
+    fn new(base: u64, mem: GuestMemory, irq_evt: Option<IrqEdgeEvent>) -> Self {
         let log_file = std::env::var("SILICAVM_UART_LOG").ok().and_then(|path| {
             OpenOptions::new()
                 .create(true)
@@ -496,12 +507,12 @@ impl Suspendable for GeniUartAdapter {
 struct UfsDeviceAdapter {
     inner: Sm8750UfsIceStub,
     mem: GuestMemory,
-    irq_evt: Option<IrqLevelEvent>,
+    irq_evt: Option<IrqEdgeEvent>,
     trace_budget: u32,
 }
 
 impl UfsDeviceAdapter {
-    fn new(inner: Sm8750UfsIceStub, mem: GuestMemory, irq_evt: Option<IrqLevelEvent>) -> Self {
+    fn new(inner: Sm8750UfsIceStub, mem: GuestMemory, irq_evt: Option<IrqEdgeEvent>) -> Self {
         Self {
             inner,
             mem,
@@ -664,16 +675,16 @@ pub fn active_platform() -> Option<String> {
 }
 
 /// Minimum GICv3 SPI index allocated to SilicaVM native platform devices.
-/// Skipping low SPIs (`0..47`) prevents IRQ-type collisions with Gunyah RM's
-/// auto-generated `rm-rpc` / `gh_dbl` edge-triggered doorbells when stock OEM
-/// kernels load `gh_dbl.ko` / `gh_rm_drv.ko` in parallel with `ufs-qcom.ko`.
-const MIN_SILICAVM_SPI: u32 = 48;
+/// Starting at 32 skips `crosvm`'s built-in low SPIs (`0..31`) while staying
+/// well below SPI 58 (`hwirq-90`), where Gunyah RM assigns its edge-triggered
+/// `rm-rpc` / `gh_msgq` interrupts.
+const MIN_SILICAVM_SPI: u32 = 32;
 
-fn allocate_level_spi(
+fn allocate_edge_spi(
     irq_chip: &mut dyn IrqChip,
     system_allocator: &mut SystemAllocator,
     label: &str,
-) -> Result<(u32, IrqLevelEvent), String> {
+) -> Result<(u32, IrqEdgeEvent), String> {
     let mut spi = system_allocator
         .allocate_irq()
         .ok_or_else(|| format!("silicavm: failed to allocate GICv3 SPI for {label}"))?;
@@ -682,16 +693,16 @@ fn allocate_level_spi(
             .allocate_irq()
             .ok_or_else(|| format!("silicavm: failed to allocate high GICv3 SPI for {label}"))?;
     }
-    let evt = IrqLevelEvent::new()
-        .map_err(|e| format!("silicavm: failed to create IrqLevelEvent for {label}: {e}"))?;
+    let evt = IrqEdgeEvent::new()
+        .map_err(|e| format!("silicavm: failed to create IrqEdgeEvent for {label}: {e}"))?;
     let source = IrqEventSource {
         device_id: CrosvmDeviceId::MbiFrame.into(),
         queue_id: 0,
         device_name: label.to_string(),
     };
     irq_chip
-        .register_level_irq_event(spi, &evt, source)
-        .map_err(|e| format!("silicavm: failed to register level SPI {spi} for {label}: {e}"))?;
+        .register_edge_irq_event(spi, &evt, source)
+        .map_err(|e| format!("silicavm: failed to register edge SPI {spi} for {label}: {e}"))?;
     Ok((spi, evt))
 }
 
@@ -710,7 +721,7 @@ pub fn register_platform_devices(
     match platform.as_str() {
         "qcom-sm8750" => {
             let (uart_spi, uart_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "sm8750-geni-uart")?;
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-geni-uart")?;
             ALLOCATED_UART_SPI.store(uart_spi, Ordering::SeqCst);
 
             let uart = GeniUartAdapter::new(SM8750_GENI_UART_BASE, mem.clone(), Some(uart_evt));
@@ -760,7 +771,7 @@ pub fn register_platform_devices(
                 .map_err(|e| format!("failed to insert sm8750-ufs-phy: {e}"))?;
 
             let (ufs_spi, ufs_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "sm8750-ufs-ice")?;
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-ufs-ice")?;
             ALLOCATED_UFS_SPI.store(ufs_spi, Ordering::SeqCst);
 
             let mut ufs = Sm8750UfsIceStub::new(SM8750_UFSHC_BASE);
@@ -896,10 +907,10 @@ pub fn register_platform_devices(
 
             // Register SM8750 KGSL QSMMU-v500 (`kgsl-smmu@3da0000`)
             let (smmu_spi, _smmu_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "sm8750-kgsl-smmu-global")?;
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-kgsl-smmu-global")?;
             ALLOCATED_SMMU_SPI.store(smmu_spi, Ordering::SeqCst);
             let (smmu_ctx_spi, _smmu_ctx_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "sm8750-kgsl-smmu-ctx")?;
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-kgsl-smmu-ctx")?;
             ALLOCATED_SMMU_CTX_SPI.store(smmu_ctx_spi, Ordering::SeqCst);
             let kgsl_smmu =
                 Sm8750SmmuV500::new("kgsl-smmu", SM8750_KGSL_SMMU_BASE, SM8750_KGSL_SMMU_SIZE);
@@ -912,6 +923,53 @@ pub fn register_platform_devices(
                 )
                 .map_err(|e| format!("failed to insert sm8750-kgsl-smmu: {e}"))?;
 
+            // Register SM8750 APPS QSMMU-v500 (`apps-smmu@15000000`) for MDSS SDE display
+            let (apps_smmu_spi, _apps_smmu_evt) =
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-apps-smmu-global")?;
+            ALLOCATED_APPS_SMMU_SPI.store(apps_smmu_spi, Ordering::SeqCst);
+            let (apps_smmu_ctx_spi, _apps_smmu_ctx_evt) =
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-apps-smmu-ctx")?;
+            ALLOCATED_APPS_SMMU_CTX_SPI.store(apps_smmu_ctx_spi, Ordering::SeqCst);
+            let apps_smmu =
+                Sm8750SmmuV500::new("apps-smmu", SM8750_APPS_SMMU_BASE, SM8750_APPS_SMMU_SIZE);
+            let apps_smmu_range = apps_smmu.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(apps_smmu))),
+                    apps_smmu_range.base,
+                    apps_smmu_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-apps-smmu: {e}"))?;
+
+            // Register SM8750 MDSS DPU v12.0 + DSI v2.9 + 3nm PHY/PLL (`qcom,mdss_mdp@ae00000`)
+            let (mdss_spi, _mdss_evt) =
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-mdss-sde")?;
+            ALLOCATED_MDSS_SPI.store(mdss_spi, Ordering::SeqCst);
+            let mdss = Sm8750MdssSde::new(SM8750_MDSS_BASE, SM8750_MDSS_SIZE);
+            let mdss_range = mdss.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(mdss))),
+                    mdss_range.base,
+                    mdss_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-mdss-sde: {e}"))?;
+
+            // Register SM8750 TLMM pinctrl/GPIO controller (`qcom,sun-tlmm` @ 0x0f000000)
+            let (tlmm_spi, _tlmm_evt) =
+                allocate_edge_spi(irq_chip, system_allocator, "sm8750-sun-tlmm")?;
+            ALLOCATED_TLMM_SPI.store(tlmm_spi, Ordering::SeqCst);
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(ScratchMmioDevice::new(
+                        "sm8750-sun-tlmm",
+                        SM8750_SUN_TLMM_SIZE,
+                    ))),
+                    SM8750_SUN_TLMM_BASE,
+                    SM8750_SUN_TLMM_SIZE,
+                )
+                .map_err(|e| format!("failed to insert sm8750-sun-tlmm: {e}"))?;
+
             // Install Gunyah in-RAM __arm_smccc_smc -> GENI MMIO mailbox trampoline
             // (keeps 100% of UFS disk / AVB 2.0 / dm-verity / SELinux untouched stock).
             match install_gunyah_smc_bridge(mem) {
@@ -920,13 +978,13 @@ pub fn register_platform_devices(
             }
 
             let (kgsl_spi, _kgsl_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "adreno-830-kgsl")?;
+                allocate_edge_spi(irq_chip, system_allocator, "adreno-830-kgsl")?;
             ALLOCATED_KGSL_SPI.store(kgsl_spi, Ordering::SeqCst);
             let (gmu_hfi_spi, _gmu_hfi_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "adreno-830-gmu-hfi")?;
+                allocate_edge_spi(irq_chip, system_allocator, "adreno-830-gmu-hfi")?;
             ALLOCATED_GMU_HFI_SPI.store(gmu_hfi_spi, Ordering::SeqCst);
             let (gmu_spi, _gmu_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "adreno-830-gmu")?;
+                allocate_edge_spi(irq_chip, system_allocator, "adreno-830-gmu")?;
             ALLOCATED_GMU_SPI.store(gmu_spi, Ordering::SeqCst);
 
             let mut gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
@@ -961,7 +1019,8 @@ pub fn register_platform_devices(
             base::info!(
                 "SilicaVM ({}): registered qcom-sm8750 native MMIO devices \
                  (GENI UART {:#x} spi={}, RPMh {:#x}, TSENS0 {:#x}, TSENS1 {:#x}, \
-                  UFS-PHY {:#x}, UFSHCI {:#x} spi={}, Adreno830 {:#x})",
+                  UFS-PHY {:#x}, UFSHCI {:#x} spi={}, MDSS {:#x} spi={}, \
+                  Adreno830 {:#x} spi={} gmu_hfi={} gmu={})",
                 String::from_utf8_lossy(SILICAVM_BUILD_SIGNATURE).trim_end_matches('\0'),
                 uart_range.base,
                 uart_spi,
@@ -971,7 +1030,12 @@ pub fn register_platform_devices(
                 ufs_phy_range.base,
                 ufs_range.base,
                 ufs_spi,
-                gpu_range.base
+                mdss_range.base,
+                mdss_spi,
+                gpu_range.base,
+                kgsl_spi,
+                gmu_hfi_spi,
+                gmu_spi
             );
             Ok(())
         }
@@ -1017,6 +1081,10 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
         let gmu_spi = ALLOCATED_GMU_SPI.load(Ordering::SeqCst);
         let smmu_spi = ALLOCATED_SMMU_SPI.load(Ordering::SeqCst);
         let smmu_ctx_spi = ALLOCATED_SMMU_CTX_SPI.load(Ordering::SeqCst);
+        let apps_smmu_spi = ALLOCATED_APPS_SMMU_SPI.load(Ordering::SeqCst);
+        let apps_smmu_ctx_spi = ALLOCATED_APPS_SMMU_CTX_SPI.load(Ordering::SeqCst);
+        let mdss_spi = ALLOCATED_MDSS_SPI.load(Ordering::SeqCst);
+        let tlmm_spi = ALLOCATED_TLMM_SPI.load(Ordering::SeqCst);
         blob.inject_qcom_sm8750_nodes_with_all_irqs(
             (ufs_spi != u32::MAX).then_some(ufs_spi),
             (uart_spi != u32::MAX).then_some(uart_spi),
@@ -1025,6 +1093,10 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
             (gmu_spi != u32::MAX).then_some(gmu_spi),
             (smmu_spi != u32::MAX).then_some(smmu_spi),
             (smmu_ctx_spi != u32::MAX).then_some(smmu_ctx_spi),
+            (apps_smmu_spi != u32::MAX).then_some(apps_smmu_spi),
+            (apps_smmu_ctx_spi != u32::MAX).then_some(apps_smmu_ctx_spi),
+            (mdss_spi != u32::MAX).then_some(mdss_spi),
+            (tlmm_spi != u32::MAX).then_some(tlmm_spi),
         );
         if SMC_BRIDGE_ACTIVE.load(Ordering::SeqCst) {
             blob.inject_qcom_sm8750_firmware_scm();
@@ -1052,6 +1124,10 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
             );
             cfg.serial_number = ident.serial_number;
         }
+    }
+    if platform == "qcom-sm8750" {
+        cfg.extra_bootargs
+            .push("msm_drm.dsi_display0=qcom,mdss_dsi_sim_video:".to_string());
     }
     if platform == "qcom-sm8750" && (!cfg.keep_bringup_console || SMC_BRIDGE_ACTIVE.load(Ordering::SeqCst)) {
         cfg.extra_bootargs

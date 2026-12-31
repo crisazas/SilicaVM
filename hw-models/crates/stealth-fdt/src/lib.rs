@@ -386,11 +386,13 @@ impl FdtBlob {
     /// for UFSHCI 4.0 (`ufs_spi`) and GENI UART (`uart_spi`) so stock Linux drivers
     /// receive real hardware Gunyah doorbell interrupts.
     pub fn inject_qcom_sm8750_nodes_with_irqs(&mut self, ufs_spi: Option<u32>, uart_spi: Option<u32>) {
-        self.inject_qcom_sm8750_nodes_with_all_irqs(ufs_spi, uart_spi, None, None, None, None, None);
+        self.inject_qcom_sm8750_nodes_with_all_irqs(
+            ufs_spi, uart_spi, None, None, None, None, None, None, None, None, None,
+        );
     }
 
     /// Inject SM8750 device nodes with dynamically allocated Gunyah GICv3 SPI lines
-    /// for UFS, GENI UART, Adreno 830 KGSL, GMU HFI, GMU, and QSMMU-v500 (global + context).
+    /// for UFS, GENI UART, Adreno 830 KGSL, GMU HFI/GMU, KGSL SMMU, APPS SMMU, MDSS SDE, and TLMM.
     #[allow(clippy::too_many_arguments)]
     pub fn inject_qcom_sm8750_nodes_with_all_irqs(
         &mut self,
@@ -401,6 +403,10 @@ impl FdtBlob {
         gmu_spi: Option<u32>,
         smmu_global_spi: Option<u32>,
         smmu_ctx_spi: Option<u32>,
+        apps_smmu_global_spi: Option<u32>,
+        apps_smmu_ctx_spi: Option<u32>,
+        mdss_spi: Option<u32>,
+        tlmm_spi: Option<u32>,
     ) {
         const PHANDLE_DEBUG_KINFO_MEM: u32 = 0x5000;
         const PHANDLE_UFS_CLK: u32 = 0x5001;
@@ -417,6 +423,17 @@ impl FdtBlob {
         const PHANDLE_QCOM_SCM: u32 = 0x500c;
         const PHANDLE_GLOBAL_SYNC_MEM: u32 = 0x500d;
         const PHANDLE_KGSL_SMMU: u32 = 0x500e;
+        const PHANDLE_APPS_SMMU: u32 = 0x500f;
+        const PHANDLE_MDSS_MDP: u32 = 0x5010;
+        const PHANDLE_DSI_CTRL0: u32 = 0x5011;
+        const PHANDLE_DSI_PHY0: u32 = 0x5012;
+        const PHANDLE_DSI_SIM_PANEL: u32 = 0x5013;
+        const PHANDLE_DSI_DISPLAY0: u32 = 0x5014;
+        const PHANDLE_SDE_SMMU_UNSEC: u32 = 0x5015;
+        const PHANDLE_DSI_SIM_PWR_SUPPLY: u32 = 0x5016;
+        const PHANDLE_SUN_TLMM: u32 = 0x5017;
+        const PHANDLE_PINCTRL_DSI_ACTIVE: u32 = 0x5018;
+        const PHANDLE_PINCTRL_DSI_SUSPEND: u32 = 0x5019;
 
         if self
             .root
@@ -684,8 +701,8 @@ impl FdtBlob {
                 b"kgsl_3d0_reg_memory\0rscc\0cx_dbgc\0cx_misc\0".to_vec(),
             );
             if let Some(spi) = kgsl_spi {
-                // Level-high (4) matches Gunyah's bell-XX level doorbell type
-                gpu.set_prop_u32_cells("interrupts", &[0, spi, 4]);
+                // Edge-rising (1) matches Gunyah's native doorbell IRQ type
+                gpu.set_prop_u32_cells("interrupts", &[0, spi, 1]);
                 gpu.set_prop_str("interrupt-names", "kgsl_3d0_irq");
             }
             gpu.properties.insert(
@@ -776,6 +793,7 @@ impl FdtBlob {
             ksmmu.properties
                 .insert("dma-coherent".to_string(), Vec::new());
             // 1 global IRQ (`IRQF_SHARED`) + 8 context bank IRQs (`IRQF_ONESHOT | IRQF_SHARED`)
+            // Edge-rising (1) matches Gunyah's native doorbell IRQ type
             if let (Some(g_spi), Some(c_spi)) = (smmu_global_spi, smmu_ctx_spi) {
                 let mut irqs = Vec::with_capacity(9 * 3);
                 irqs.extend_from_slice(&[0u32, g_spi, 1]);
@@ -796,8 +814,8 @@ impl FdtBlob {
             gmu.properties
                 .insert("reg-names".to_string(), b"gmu\0gmu_ao_blk_dec0\0".to_vec());
             if let (Some(hfi_spi), Some(g_spi)) = (gmu_hfi_spi, gmu_spi) {
-                // Level-high (4) matches Gunyah's bell-XX level doorbell type
-                gmu.set_prop_u32_cells("interrupts", &[0, hfi_spi, 4, 0, g_spi, 4]);
+                // Edge-rising (1) matches Gunyah's native doorbell IRQ type
+                gmu.set_prop_u32_cells("interrupts", &[0, hfi_spi, 1, 0, g_spi, 1]);
                 gmu.properties
                     .insert("interrupt-names".to_string(), b"hfi\0gmu\0".to_vec());
             }
@@ -830,6 +848,402 @@ impl FdtBlob {
                 smmu.children.push(cb);
             }
             soc.children.push(smmu);
+        }
+
+        if soc.child("apps-smmu@15000000").is_none() {
+            let mut asmmu = FdtNode::new("apps-smmu@15000000");
+            asmmu.set_prop_str("compatible", "qcom,qsmmu-v500");
+            asmmu.set_prop_u64_cells("reg", &[0x1500_0000, 0x40000]);
+            asmmu.set_prop_u32_cells("#iommu-cells", &[2]);
+            asmmu.set_prop_u32_cells("#global-interrupts", &[1]);
+            asmmu
+                .properties
+                .insert("qcom,use-3-lvl-tables".to_string(), Vec::new());
+            asmmu
+                .properties
+                .insert("dma-coherent".to_string(), Vec::new());
+            if let (Some(g_spi), Some(c_spi)) = (apps_smmu_global_spi, apps_smmu_ctx_spi) {
+                let mut irqs = Vec::with_capacity(9 * 3);
+                irqs.extend_from_slice(&[0u32, g_spi, 1]);
+                for _ in 0..8 {
+                    irqs.extend_from_slice(&[0u32, c_spi, 1]);
+                }
+                asmmu.set_prop_u32_cells("interrupts", &irqs);
+            }
+            asmmu.set_prop_u32_cells("phandle", &[PHANDLE_APPS_SMMU]);
+            asmmu.set_prop_str("status", "okay");
+            soc.children.push(asmmu);
+        }
+
+        if soc.child("qcom,smmu_sde_unsec_cb").is_none() {
+            let mut cb = FdtNode::new("qcom,smmu_sde_unsec_cb");
+            cb.set_prop_str("compatible", "qcom,smmu_sde_unsec");
+            cb.set_prop_u32_cells("iommus", &[PHANDLE_APPS_SMMU, 0x800, 0x02]);
+            cb.set_prop_u32_cells("memory-region", &[PHANDLE_DISPLAY_MEM]);
+            cb.set_prop_str("clock-names", "mdp_core_clk");
+            cb.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            cb.properties.insert("dma-coherent".to_string(), Vec::new());
+            cb.set_prop_str("qcom,iommu-faults", "non-fatal");
+            cb.set_prop_u32_cells("phandle", &[PHANDLE_SDE_SMMU_UNSEC]);
+            cb.set_prop_str("status", "okay");
+            soc.children.push(cb);
+        }
+
+        if soc.child("qcom,mdss_dsi_phy0@ae95500").is_none() {
+            let mut phy = FdtNode::new("qcom,mdss_dsi_phy0@ae95500");
+            phy.set_prop_str("compatible", "qcom,dsi-phy-v7.2");
+            phy.set_prop_str("label", "dsi-phy-0");
+            phy.set_prop_u32_cells("cell-index", &[0]);
+            phy.set_prop_u32_cells("#clock-cells", &[1]);
+            phy.set_prop_u64_cells(
+                "reg",
+                &[0x0ae9_5000, 0xa00, 0x0ae9_5500, 0x400, 0x0ae9_4200, 0xa0],
+            );
+            phy.properties.insert(
+                "reg-names".to_string(),
+                b"dsi_phy\0pll_base\0dyn_refresh_base\0".to_vec(),
+            );
+            phy.set_prop_str("pll-label", "dsi_pll_3nm");
+            phy.set_prop_u32_cells("vdda-0p9-supply", &[PHANDLE_UFS_REG_0P9]);
+            phy.set_prop_u32_cells("gdsc-supply", &[PHANDLE_UFS_REG_0P9]);
+            phy.properties.insert(
+                "qcom,platform-regulator-settings".to_string(),
+                vec![0x1d, 0x1d, 0x1d, 0x1d, 0x1d],
+            );
+            phy.set_prop_u32_cells(
+                "qcom,platform-lane-config",
+                &[0x0a0a, 0x0a0a, 0x0a0a, 0x0a0a, 0x8a8a],
+            );
+            phy.properties.insert(
+                "qcom,platform-strength-ctrl".to_string(),
+                vec![0x55, 0x03, 0x55, 0x03, 0x55, 0x03, 0x55, 0x03, 0x55, 0x00],
+            );
+            phy.set_prop_u32_cells("phandle", &[PHANDLE_DSI_PHY0]);
+            phy.set_prop_str("status", "okay");
+
+            let mut supplies = FdtNode::new("qcom,phy-supply-entries");
+            supplies.set_prop_u32_cells("#address-cells", &[1]);
+            supplies.set_prop_u32_cells("#size-cells", &[0]);
+            let mut s0 = FdtNode::new("qcom,phy-supply-entry@0");
+            s0.set_prop_u32_cells("reg", &[0]);
+            s0.set_prop_str("qcom,supply-name", "vdda-0p9");
+            s0.set_prop_u32_cells("qcom,supply-min-voltage", &[900_000]);
+            s0.set_prop_u32_cells("qcom,supply-max-voltage", &[900_000]);
+            s0.set_prop_u32_cells("qcom,supply-enable-load", &[98_000]);
+            s0.set_prop_u32_cells("qcom,supply-disable-load", &[96]);
+            supplies.children.push(s0);
+            phy.children.push(supplies);
+            soc.children.push(phy);
+        }
+
+        if soc.child("qcom,mdss_dsi_ctrl0@ae94000").is_none() {
+            let mut ctrl = FdtNode::new("qcom,mdss_dsi_ctrl0@ae94000");
+            ctrl.set_prop_str("compatible", "qcom,dsi-ctrl-hw-v2.9");
+            ctrl.set_prop_str("label", "dsi-ctrl-0");
+            ctrl.set_prop_u32_cells("cell-index", &[0]);
+            ctrl.set_prop_u32_cells("frame-threshold-time-us", &[0x320]);
+            ctrl.set_prop_u64_cells(
+                "reg",
+                &[0x0ae9_4000, 0x1000, 0x0af0_f000, 0x04, 0x0ae3_6000, 0x300],
+            );
+            ctrl.properties.insert(
+                "reg-names".to_string(),
+                b"dsi_ctrl\0disp_cc_base\0mdp_intf_base\0".to_vec(),
+            );
+            ctrl.set_prop_u32_cells("interrupt-parent", &[PHANDLE_MDSS_MDP]);
+            ctrl.set_prop_u32_cells("interrupts", &[4, 0]);
+            ctrl.set_prop_u32_cells("vdda-1p2-supply", &[PHANDLE_UFS_REG_1P2]);
+            ctrl.properties.insert(
+                "clock-names".to_string(),
+                b"byte_clk\0byte_clk_rcg\0byte_intf_clk\0pixel_clk\0pixel_clk_rcg\0esync_clk\0osc_clk\0esc_clk\0xo\0".to_vec(),
+            );
+            ctrl.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 9]);
+            ctrl.set_prop_u32_cells("phandle", &[PHANDLE_DSI_CTRL0]);
+            ctrl.set_prop_str("status", "okay");
+
+            let mut supplies = FdtNode::new("qcom,ctrl-supply-entries");
+            supplies.set_prop_u32_cells("#address-cells", &[1]);
+            supplies.set_prop_u32_cells("#size-cells", &[0]);
+            let mut s0 = FdtNode::new("qcom,ctrl-supply-entry@0");
+            s0.set_prop_u32_cells("reg", &[0]);
+            s0.set_prop_str("qcom,supply-name", "vdda-1p2");
+            s0.set_prop_u32_cells("qcom,supply-min-voltage", &[1_200_000]);
+            s0.set_prop_u32_cells("qcom,supply-max-voltage", &[1_200_000]);
+            s0.set_prop_u32_cells("qcom,supply-enable-load", &[16_600]);
+            s0.set_prop_u32_cells("qcom,supply-disable-load", &[0]);
+            supplies.children.push(s0);
+            ctrl.children.push(supplies);
+            soc.children.push(ctrl);
+        }
+
+        if soc.child("dsi_panel_pwr_supply_sim").is_none() {
+            let mut pwr = FdtNode::new("dsi_panel_pwr_supply_sim");
+            pwr.set_prop_u32_cells("phandle", &[PHANDLE_DSI_SIM_PWR_SUPPLY]);
+            pwr.set_prop_u32_cells("#address-cells", &[1]);
+            pwr.set_prop_u32_cells("#size-cells", &[0]);
+            let mut s0 = FdtNode::new("qcom,panel-supply-entry@0");
+            s0.set_prop_u32_cells("reg", &[0]);
+            s0.set_prop_str("qcom,supply-name", "dummy");
+            s0.set_prop_u32_cells("qcom,supply-min-voltage", &[1_800_000]);
+            s0.set_prop_u32_cells("qcom,supply-max-voltage", &[1_800_000]);
+            s0.set_prop_u32_cells("qcom,supply-enable-load", &[220_000]);
+            s0.set_prop_u32_cells("qcom,supply-disable-load", &[8_000]);
+            pwr.children.push(s0);
+            soc.children.push(pwr);
+        }
+
+        if soc.child("pinctrl@f000000").is_none() {
+            let mut tlmm = FdtNode::new("pinctrl@f000000");
+            tlmm.set_prop_str("compatible", "qcom,sun-tlmm");
+            tlmm.set_prop_u64_cells("reg", &[0x0f00_0000, 0x20_2000]);
+            if let Some(spi) = tlmm_spi {
+                tlmm.set_prop_u32_cells("interrupts", &[0, spi, 1]);
+            }
+            tlmm.properties
+                .insert("gpio-controller".to_string(), Vec::new());
+            tlmm.set_prop_u32_cells("#gpio-cells", &[2]);
+            tlmm.properties
+                .insert("interrupt-controller".to_string(), Vec::new());
+            tlmm.set_prop_u32_cells("#interrupt-cells", &[2]);
+            tlmm.set_prop_u32_cells("phandle", &[PHANDLE_SUN_TLMM]);
+            tlmm.set_prop_str("status", "okay");
+
+            for (name, ph, pull_down) in [
+                ("sde_dsi_active", PHANDLE_PINCTRL_DSI_ACTIVE, false),
+                ("sde_dsi_suspend", PHANDLE_PINCTRL_DSI_SUSPEND, true),
+            ] {
+                let mut state = FdtNode::new(name);
+                state.set_prop_u32_cells("phandle", &[ph]);
+                let mut mux = FdtNode::new("mux");
+                mux.set_prop_str("pins", "gpio98");
+                mux.set_prop_str("function", "gpio");
+                state.children.push(mux);
+                let mut cfg = FdtNode::new("config");
+                cfg.set_prop_str("pins", "gpio98");
+                cfg.set_prop_u32_cells("drive-strength", &[if pull_down { 2 } else { 8 }]);
+                if pull_down {
+                    cfg.properties.insert("bias-pull-down".to_string(), Vec::new());
+                } else {
+                    cfg.properties.insert("bias-disable".to_string(), Vec::new());
+                }
+                state.children.push(cfg);
+                tlmm.children.push(state);
+            }
+            soc.children.push(tlmm);
+        }
+
+        if soc.child("qcom,dsi-display-primary").is_none() {
+            let mut disp = FdtNode::new("qcom,dsi-display-primary");
+            disp.set_prop_str("compatible", "qcom,dsi-display");
+            disp.set_prop_str("label", "primary");
+            disp.set_prop_u32_cells("qcom,mdp", &[PHANDLE_MDSS_MDP]);
+            disp.set_prop_u32_cells("qcom,dsi-ctrl", &[PHANDLE_DSI_CTRL0]);
+            disp.set_prop_u32_cells("qcom,dsi-phy", &[PHANDLE_DSI_PHY0]);
+            disp.set_prop_u32_cells("qcom,dsi-default-panel", &[PHANDLE_DSI_SIM_PANEL]);
+            disp.set_prop_u32_cells("qcom,panel-te-source", &[0]);
+            disp.set_prop_u32_cells("dummy-supply", &[PHANDLE_UFS_REG_1P8]);
+            disp.properties.insert(
+                "pinctrl-names".to_string(),
+                b"panel_active\0panel_suspend\0".to_vec(),
+            );
+            disp.set_prop_u32_cells("pinctrl-0", &[PHANDLE_PINCTRL_DSI_ACTIVE]);
+            disp.set_prop_u32_cells("pinctrl-1", &[PHANDLE_PINCTRL_DSI_SUSPEND]);
+            disp.properties.insert(
+                "clock-names".to_string(),
+                b"pll_byte_clk0\0pll_dsi_clk0\0mdp_core_clk\0".to_vec(),
+            );
+            disp.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 3]);
+            disp.set_prop_u32_cells("phandle", &[PHANDLE_DSI_DISPLAY0]);
+            disp.set_prop_str("status", "okay");
+            soc.children.push(disp);
+        }
+
+        if soc.child("qcom,mdss_mdp@ae00000").is_none() {
+            let mut mdp = FdtNode::new("qcom,mdss_mdp@ae00000");
+            mdp.set_prop_str("compatible", "qcom,sde-kms");
+            mdp.set_prop_u64_cells(
+                "reg",
+                &[
+                    0x0ae0_0000, 0x93800,
+                    0x0aeb_0000, 0x2008,
+                    0x0af8_0000, 0x7000,
+                ],
+            );
+            mdp.properties.insert(
+                "reg-names".to_string(),
+                b"mdp_phys\0vbif_phys\0regdma_phys\0".to_vec(),
+            );
+            if let Some(spi) = mdss_spi {
+                mdp.set_prop_u32_cells("interrupts", &[0, spi, 1]);
+            }
+            mdp.properties
+                .insert("interrupt-controller".to_string(), Vec::new());
+            mdp.set_prop_u32_cells("#interrupt-cells", &[1]);
+            mdp.properties.insert(
+                "clock-names".to_string(),
+                b"gcc_bus\0iface_clk\0core_clk\0vsync_clk\0lut_clk\0".to_vec(),
+            );
+            mdp.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 5]);
+            mdp.set_prop_u32_cells(
+                "clock-rate",
+                &[0, 0, 575_000_000, 19_200_000, 575_000_000],
+            );
+            mdp.set_prop_u32_cells(
+                "clock-max-rate",
+                &[0, 0, 575_000_000, 19_200_000, 575_000_000],
+            );
+            mdp.set_prop_u32_cells("mmcx-supply", &[PHANDLE_UFS_REG_0P9]);
+            mdp.set_prop_u32_cells("connectors", &[PHANDLE_DSI_DISPLAY0, PHANDLE_SDE_SMMU_UNSEC]);
+            // Minimal authentic SM8750 DPU v12 hardware catalog (2 SSPPs, 1 LM, 1 PP, 1 CTL, INTF0=dp + INTF1=dsi, 1 VBIF)
+            mdp.set_prop_u32_cells("qcom,sde-off", &[0x1000]);
+            mdp.set_prop_u32_cells("qcom,sde-len", &[0x488]);
+            mdp.set_prop_u32_cells("qcom,sde-ctl-off", &[0x16000]);
+            mdp.set_prop_u32_cells("qcom,sde-ctl-size", &[0x1000]);
+            mdp.set_prop_str("qcom,sde-ctl-display-pref", "primary");
+            mdp.set_prop_u32_cells("qcom,sde-mixer-off", &[0x45000]);
+            mdp.set_prop_u32_cells("qcom,sde-mixer-size", &[0x400]);
+            mdp.set_prop_u32_cells("qcom,sde-mixer-blendstages", &[11]);
+            mdp.set_prop_u32_cells("qcom,sde-mixer-linewidth", &[0xa00]);
+            mdp.set_prop_str("qcom,sde-mixer-display-pref", "primary");
+            mdp.set_prop_str("qcom,sde-mixer-dcwb-pref", "none");
+            mdp.set_prop_u32_cells("qcom,sde-mixer-pair-mask", &[0]);
+            mdp.set_prop_u32_cells(
+                "qcom,sde-mixer-blend-op-off",
+                &[0x40, 0x70, 0xa0, 0xd0, 0x100, 0x130, 0x160, 0x190, 0x1c0, 0x1f0, 0x220],
+            );
+            mdp.set_prop_u32_cells("qcom,sde-pp-off", &[0x6a000]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-size", &[0x2c]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-slave", &[0]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-cwb", &[0]);
+            mdp.set_prop_u32_cells("qcom,sde-pp-merge-3d-id", &[0]);
+            mdp.set_prop_u32_cells("qcom,sde-merge-3d-off", &[0x4f000]);
+            mdp.set_prop_u32_cells("qcom,sde-merge-3d-size", &[0x1c]);
+            mdp.set_prop_u32_cells("qcom,sde-dspp-top-off", &[0x1300]);
+            mdp.set_prop_u32_cells("qcom,sde-dspp-top-size", &[0x8c]);
+            mdp.set_prop_u32_cells("qcom,sde-dspp-off", &[0x55000]);
+            mdp.set_prop_u32_cells("qcom,sde-dspp-size", &[0x1800]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-off", &[0x5000, 0x25000]);
+            mdp.properties
+                .insert("qcom,sde-sspp-type".to_string(), b"vig\0dma\0".to_vec());
+            mdp.set_prop_u32_cells("qcom,sde-sspp-src-size", &[0x344]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-linewidth", &[0x1400]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-xin-id", &[0, 1]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-excl-rect", &[1, 1]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-smart-dma-priority", &[1, 2]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-clk-ctrl", &[0x4330, 0, 0x24330, 0]);
+            mdp.set_prop_u32_cells("qcom,sde-sspp-clk-status", &[0x4334, 0, 0x24334, 0]);
+            mdp.set_prop_u32_cells("qcom,sde-max-per-pipe-bw-kbps", &[0x44aa20, 0x44aa20]);
+            mdp.set_prop_u32_cells("qcom,sde-max-per-pipe-bw-high-kbps", &[0x56f9a0, 0x56f9a0]);
+            mdp.set_prop_u32_cells("qcom,sde-max-bw-low-kbps", &[0x120_6420]);
+            mdp.set_prop_u32_cells("qcom,sde-max-bw-high-kbps", &[0x1b2_e020]);
+            mdp.set_prop_u32_cells("qcom,sde-min-core-ib-kbps", &[0x26_25a0]);
+            mdp.set_prop_u32_cells("qcom,sde-dram-channels", &[4]);
+            mdp.set_prop_u32_cells("qcom,sde-ubwc-version", &[0x5000_0001]);
+            mdp.set_prop_u32_cells("qcom,sde-ubwc-swizzle", &[6]);
+            mdp.set_prop_u32_cells("qcom,sde-ubwc-static", &[1]);
+            mdp.set_prop_u32_cells("qcom,sde-highest-bank-bit", &[8, 3, 7, 2]);
+            mdp.set_prop_u32_cells("qcom,sde-intf-off", &[0x35000, 0x36000]);
+            mdp.set_prop_u32_cells("qcom,sde-intf-size", &[0x4bc]);
+            mdp.properties
+                .insert("qcom,sde-intf-type".to_string(), b"dp\0dsi\0".to_vec());
+            mdp.set_prop_u32_cells("qcom,sde-intf-tear-irq-off", &[0, 0x36800]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-off", &[0]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-size", &[0x1074]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-id", &[0]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-memtype-0", &[3; 8]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-memtype-1", &[3; 8]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-default-ot-rd-limit", &[0x28]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-default-ot-wr-limit", &[0x20]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-qos-rt-remap", &[4, 4, 5, 5, 5, 5, 5, 6, 4, 4, 5, 5, 5, 5, 5, 6]);
+            mdp.set_prop_u32_cells("qcom,sde-vbif-qos-nrt-remap", &[3; 16]);
+            mdp.set_prop_u32_cells("qcom,sde-cdp-setting", &[1, 1, 1, 0]);
+            mdp.set_prop_u32_cells("qcom,sde-dither-version", &[0x20000]);
+            mdp.set_prop_u32_cells("qcom,sde-dither-size", &[0x20]);
+            mdp.set_prop_u32_cells("qcom,sde-dither-off", &[0xe0]);
+            mdp.set_prop_u32_cells("phandle", &[PHANDLE_MDSS_MDP]);
+            mdp.set_prop_str("status", "okay");
+
+            // Required by `sde_sspp_parse_dt` to initialize SSPP names and `clk_ctrl` IDs
+            let mut vig_blocks = FdtNode::new("qcom,sde-sspp-vig-blocks");
+            let mut vcm0 = FdtNode::new("vcm@0");
+            vcm0.set_prop_u32_cells("cell-index", &[0]);
+            vig_blocks.children.push(vcm0);
+            mdp.children.push(vig_blocks);
+
+            let mut dma_blocks = FdtNode::new("qcom,sde-sspp-dma-blocks");
+            let mut dgm0 = FdtNode::new("dgm@0");
+            dgm0.set_prop_u32_cells("cell-index", &[0]);
+            dma_blocks.children.push(dgm0);
+            mdp.children.push(dma_blocks);
+
+            // Simulated 1080x2340@120Hz video-mode DSI panel (exact pixel match to S25 & Xperia 1 VII)
+            let mut panel = FdtNode::new("qcom,mdss_dsi_sim_video");
+            panel.set_prop_u32_cells("phandle", &[PHANDLE_DSI_SIM_PANEL]);
+            panel.set_prop_u32_cells("qcom,panel-supply-entries", &[PHANDLE_DSI_SIM_PWR_SUPPLY]);
+            panel.set_prop_str("qcom,mdss-dsi-panel-name", "Sony Xperia FHD+ 120Hz OLED");
+            panel.set_prop_str("qcom,mdss-dsi-panel-type", "dsi_video_mode");
+            panel.set_prop_u32_cells("qcom,dsi-ctrl-num", &[0]);
+            panel.set_prop_u32_cells("qcom,dsi-phy-num", &[0]);
+            panel.set_prop_u32_cells("qcom,mdss-dsi-virtual-channel-id", &[0]);
+            panel.set_prop_u32_cells("qcom,mdss-dsi-stream", &[0]);
+            panel.set_prop_u32_cells("qcom,mdss-dsi-bpp", &[24]);
+            panel.set_prop_str("qcom,mdss-dsi-traffic-mode", "non_burst_sync_event");
+            panel.set_prop_str("qcom,mdss-dsi-dma-trigger", "trigger_sw");
+            panel.set_prop_str("qcom,mdss-dsi-mdp-trigger", "none");
+            panel.set_prop_u32_cells("qcom,mdss-dsi-reset-sequence", &[1, 0, 0, 0, 1, 0]);
+            panel.properties.insert("qcom,mdss-dsi-bllp-power-mode".to_string(), Vec::new());
+            panel.properties.insert("qcom,mdss-dsi-bllp-eof-power-mode".to_string(), Vec::new());
+            panel.set_prop_u32_cells("qcom,mdss-dsi-t-clk-pre", &[0x1b]);
+            panel.set_prop_u32_cells("qcom,mdss-dsi-t-clk-post", &[0x04]);
+            panel.properties.insert("qcom,mdss-dsi-lane-0-state".to_string(), Vec::new());
+            panel.properties.insert("qcom,mdss-dsi-lane-1-state".to_string(), Vec::new());
+            panel.properties.insert("qcom,mdss-dsi-lane-2-state".to_string(), Vec::new());
+            panel.properties.insert("qcom,mdss-dsi-lane-3-state".to_string(), Vec::new());
+            panel.properties.insert("qcom,panel-ack-disabled".to_string(), Vec::new());
+            panel.properties.insert(
+                "qcom,dsi-select-clocks".to_string(),
+                b"pll_byte_clk0\0pll_dsi_clk0\0".to_vec(),
+            );
+            panel.set_prop_str("qcom,mdss-dsi-bl-pmic-control-type", "bl_ctrl_dcs");
+            panel.set_prop_u32_cells("qcom,mdss-dsi-bl-min-level", &[1]);
+            panel.set_prop_u32_cells("qcom,mdss-dsi-bl-max-level", &[4095]);
+
+            let mut timings = FdtNode::new("qcom,mdss-dsi-display-timings");
+            let mut t0 = FdtNode::new("timing@0");
+            t0.set_prop_u32_cells("qcom,mdss-dsi-panel-width", &[1080]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-panel-height", &[2340]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-panel-framerate", &[120]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-h-front-porch", &[8]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-h-back-porch", &[8]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-h-pulse-width", &[8]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-h-sync-skew", &[0]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-v-back-porch", &[6]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-v-front-porch", &[6]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-v-pulse-width", &[2]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-h-left-border", &[0]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-h-right-border", &[0]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-v-top-border", &[0]);
+            t0.set_prop_u32_cells("qcom,mdss-dsi-v-bottom-border", &[0]);
+            t0.set_prop_u32_cells("qcom,display-topology", &[1, 0, 1]);
+            t0.set_prop_u32_cells("qcom,default-topology-index", &[0]);
+            t0.set_prop_str("qcom,mdss-dsi-on-command-state", "dsi_lp_mode");
+            t0.set_prop_str("qcom,mdss-dsi-off-command-state", "dsi_lp_mode");
+            t0.properties.insert(
+                "qcom,mdss-dsi-on-command".to_string(),
+                vec![0x32, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00],
+            );
+            t0.properties.insert(
+                "qcom,mdss-dsi-off-command".to_string(),
+                vec![0x22, 0x01, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00],
+            );
+            t0.properties.insert(
+                "qcom,mdss-dsi-panel-phy-timings".to_string(),
+                vec![0x00, 0x24, 0x0a, 0x0a, 0x1a, 0x24, 0x0a, 0x0a, 0x09, 0x02, 0x04, 0x00, 0x1e, 0x0f],
+            );
+            timings.children.push(t0);
+            panel.children.push(timings);
+            mdp.children.push(panel);
+            soc.children.push(mdp);
         }
 
         if soc.child("ipclite").is_none() {

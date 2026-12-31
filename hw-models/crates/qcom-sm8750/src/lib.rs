@@ -8,6 +8,7 @@
 pub mod cmd_db;
 pub mod keymint_ta;
 pub mod llcc;
+pub mod mdss_sde;
 pub mod mink_qtee;
 pub mod qsee_smc;
 pub mod rpmh;
@@ -22,6 +23,10 @@ pub mod ufs_phy;
 pub use cmd_db::{build_sm8750_cmd_db_image, SM8750_CMD_DB_GUEST_ADDR, SM8750_CMD_DB_SIZE};
 pub use keymint_ta::Sm8750KeyMintTa;
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
+pub use mdss_sde::{
+    CommittedFrame, Sm8750MdssSde, SM8750_DPU_HW_VERSION, SM8750_DSI_CTRL_HW_VERSION,
+    SM8750_MDSS_BASE, SM8750_MDSS_SIZE,
+};
 pub use mink_qtee::{MinkInvokeTrace, Sm8750MinkQtee};
 pub use qsee_smc::{
     IceSlotState, ShmBridgeEntry, Sm8750QseeSmc, Sm8750SmcMailboxBank, Sm8750SmcMailboxMmio,
