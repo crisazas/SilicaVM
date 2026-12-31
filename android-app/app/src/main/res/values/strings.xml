@@ -6,7 +6,8 @@
     <string name="app_subtitle">Native EL1 Same-Silicon VMM</string>
 
     <!-- Bottom Navigation -->
-    <string name="nav_guests">Guests</string>
+    <string name="nav_containers">Containers</string>
+    <string name="nav_images">Images</string>
     <string name="nav_host">Host</string>
     <string name="nav_settings">Settings</string>
 
@@ -21,6 +22,12 @@
     <string name="action_update_now">Update now</string>
     <string name="action_dismiss">Dismiss</string>
     <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_create">Create</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_resize">Resize</string>
+    <string name="action_reset">Factory reset</string>
+    <string name="action_install">Install</string>
     <string name="state_ready">Ready</string>
     <string name="state_missing">Missing</string>
     <string name="state_loaded">Loaded</string>
@@ -43,17 +50,30 @@
     <string name="update_no_apk_asset">Release found (%1$s), but no APK asset is attached yet.</string>
     <string name="update_error">Update check failed: %1$s</string>
 
-    <!-- Guests Tab -->
-    <string name="guests_header_title">Virtual Devices</string>
-    <string name="guests_header_subtitle">Native EL1 hardware-virtualized Android guests</string>
-    <string name="guest_badge_same_silicon">Same-Silicon GPU</string>
-    <string name="guest_badge_cross_gpu">Cross-GPU</string>
-    <string name="guest_badge_stock">Untouched Stock</string>
-    <string name="guest_badge_mvp">MVP Primary</string>
-    <string name="guest_fw_verified">Firmware SHA-256 verified</string>
-    <string name="guest_fw_pending">Firmware not staged yet</string>
-    <string name="guest_detail_line">Android %1$d • %2$s • %3$dx%4$d @ %5$d Hz</string>
-    <string name="guest_strongbox_line">StrongBox: %1$s • GPU: %2$s</string>
+    <!-- Containers Tab -->
+    <string name="containers_header_title">Containers</string>
+    <string name="containers_header_subtitle">Isolated SilicaCoW instances sharing read-only OEM base images</string>
+    <string name="containers_empty_title">No VM containers yet</string>
+    <string name="containers_empty_body">Install an OEM firmware base image in the Images tab, then create one or more isolated containers with independent storage and identities.</string>
+    <string name="action_new_container">New container</string>
+    <string name="container_detail_line">%1$s • Android %2$d • %3$dx%4$d @ %5$d Hz</string>
+    <string name="container_storage_line">Storage: %1$s used on disk / %2$d GB allocated</string>
+    <string name="container_serial_chip">SN: %1$s</string>
+    <string name="container_oem_chip">OEM: %1$s</string>
+    <string name="container_strongbox_chip">SB: %1$s</string>
+    <string name="container_dialog_new_title">Create VM Container</string>
+    <string name="container_name_label">Container name</string>
+    <string name="container_name_placeholder">e.g. Xperia Personal, Galaxy Work</string>
+    <string name="container_base_image_label">Base OEM image</string>
+    <string name="container_storage_size_label">Virtual UFS storage size</string>
+    <string name="container_strongbox_label">StrongBox mode</string>
+    <string name="container_no_images_hint">No installed base images found. Install a firmware archive in the Images tab first.</string>
+    <string name="container_resize_title">Expand Container Storage</string>
+    <string name="container_resize_body">Growing storage is non-destructive. Android expands F2FS userdata automatically on next boot (current: %1$d GB).</string>
+    <string name="container_reset_title">Factory Reset Container?</string>
+    <string name="container_reset_body">This wipes all userdata and writes inside \"%1$s\" while preserving its synthetic serial (%2$s) and leaving the shared base image untouched.</string>
+    <string name="container_delete_title">Delete Container?</string>
+    <string name="container_delete_body">Permanently delete \"%1$s\" and its CoW overlay? Other containers and the shared base image will not be affected.</string>
     <string name="guest_launch_config_title">Launch Options</string>
     <string name="guest_ram_auto_title">Auto-Max Gunyah RAM (up to %1$d MiB)</string>
     <string name="guest_ram_auto_body">Full One UI stop, zram0 slab reset, and 2 MiB hugepage harvest maximize contiguous guest RAM automatically while keeping %1$d MiB non-CMA free for Adreno KGSL and host I/O.</string>
@@ -67,6 +87,29 @@
     <string name="thermal_auto">Auto</string>
     <string name="thermal_cool">Cool</string>
     <string name="thermal_max">Max</string>
+
+    <!-- Images & On-Device Installer Tab -->
+    <string name="images_header_title">Base Images</string>
+    <string name="images_header_subtitle">Immutable shared OEM ROMs installed directly on this device</string>
+    <string name="images_install_card_title">Install From Firmware Archive</string>
+    <string name="images_install_card_body">Import untouched Sony Xperia (.zip / .ftf with SIN v5) or Samsung Odin (.zip / .tar.md5) stock firmware directly on-device with native ARM64 unpacking.</string>
+    <string name="action_pick_firmware">Select firmware archive</string>
+    <string name="images_archive_path_label">Firmware archive path on device</string>
+    <string name="images_archive_path_hint">/storage/emulated/0/Download/firmware.zip</string>
+    <string name="images_display_name_label">Display name</string>
+    <string name="images_oem_label">OEM profile</string>
+    <string name="images_oem_auto">Auto-detect</string>
+    <string name="images_oem_sony">Sony</string>
+    <string name="images_oem_samsung">Samsung</string>
+    <string name="images_oem_generic">Generic</string>
+    <string name="images_installing_progress">%1$d%% — %2$s</string>
+    <string name="images_empty_title">No base images installed</string>
+    <string name="images_empty_body">Select a stock firmware archive above to build a shared read-only UFS base image directly on this device.</string>
+    <string name="image_detail_line">OEM: %1$s • Model: %2$s • Android %3$d • SKU: %4$s</string>
+    <string name="image_usage_line">Shared base: %1$s on disk • Used by %2$d container(s)</string>
+    <string name="image_delete_blocked">Remove all containers using this image before deleting it.</string>
+    <string name="image_delete_title">Delete Base Image?</string>
+    <string name="image_delete_body">Remove shared base image \"%1$s\" and reclaim %2$s of storage?</string>
 
     <!-- Host Tab -->
     <string name="host_header_title">Host Telemetry</string>
@@ -84,6 +127,7 @@
     <string name="host_row_gunyah">/dev/gunyah</string>
     <string name="host_row_kgsl">/dev/kgsl-3d0</string>
     <string name="host_row_crosvm">crosvm VMM</string>
+    <string name="host_row_ctl">silicavm-ctl (on-device installer)</string>
     <string name="host_row_ksu_hugepage">KSU module (gh-hugepage-reserve)</string>
     <string name="host_row_battery_temp">Battery temperature</string>
     <string name="host_mem_summary">Available %1$d / %2$d MiB • 2 MiB pool %3$d MiB • Auto-Max ceiling %4$d MiB</string>

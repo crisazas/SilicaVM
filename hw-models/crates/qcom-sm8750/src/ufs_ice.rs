@@ -152,10 +152,28 @@ const CAP_DEFAULT: u32 = (1 << 28) | (1 << 24) | (7 << 16) | 31;
 const VER_UFSHCI_4_0: u32 = 0x0000_0400;
 const UFS_BLOCK_SIZE: u32 = 4096;
 
-/// Backing storage for a UFS Logical Unit (in-memory for tests or host sparse file via pread/pwrite).
+/// Magic header for SilicaVM 4K-block Copy-on-Write UFS overlay files (`SilicaCoW` v1).
+pub const SILICA_COW_MAGIC: &[u8; 8] = b"SLICACOW";
+const SILICA_COW_VERSION: u32 = 1;
+const SILICA_COW_HDR_SIZE: u64 = 4096;
+
+/// Backing storage for a UFS Logical Unit:
+///   - `Memory`: in-memory buffer for unit tests
+///   - `File`: direct host raw image via positional `pread`/`pwrite`
+///   - `Overlay`: shared read-only base image + per-instance sparse 4K CoW overlay (`SilicaCoW` v1)
+///     supporting dynamic per-instance logical disk resizing without duplicating `super.img`
 pub enum UfsLunBacking {
     Memory(Vec<u8>),
     File { file: File, byte_len: u64 },
+    Overlay {
+        base_file: File,
+        base_blocks: u64,
+        overlay_file: File,
+        virtual_blocks: u64,
+        bitmap_offset: u64,
+        data_offset: u64,
+        bitmap: Vec<u8>,
+    },
 }
 
 /// A single UFS Logical Unit (LUN 0..7).
@@ -203,10 +221,90 @@ impl UfsLun {
         })
     }
 
+    /// Open a shared read-only base UFS image paired with a per-instance writable
+    /// `SilicaCoW` v1 sparse 4K overlay file.
+    pub fn open_overlay(lun_id: u8, base_path: &Path, overlay_path: &Path) -> std::io::Result<Self> {
+        let base_file = OpenOptions::new().read(true).open(base_path)?;
+        let bs = u64::from(UFS_BLOCK_SIZE);
+        let base_blocks = base_file.metadata()?.len() / bs;
+
+        let overlay_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(overlay_path)?;
+        let mut hdr = [0u8; 40];
+        overlay_file.read_exact_at(&mut hdr, 0)?;
+        if &hdr[0..8] != SILICA_COW_MAGIC {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid SilicaCoW overlay magic",
+            ));
+        }
+        let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        let blk_sz = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        if ver != SILICA_COW_VERSION || blk_sz != UFS_BLOCK_SIZE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported SilicaCoW version={ver} block_size={blk_sz}"),
+            ));
+        }
+        let virtual_blocks = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let bitmap_offset = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        let data_offset = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+
+        let bitmap_bytes = ((virtual_blocks + 7) / 8) as usize;
+        let mut bitmap = vec![0u8; bitmap_bytes];
+        overlay_file.read_exact_at(&mut bitmap, bitmap_offset)?;
+
+        Ok(Self {
+            lun_id,
+            block_size: UFS_BLOCK_SIZE,
+            backing: UfsLunBacking::Overlay {
+                base_file,
+                base_blocks,
+                overlay_file,
+                virtual_blocks,
+                bitmap_offset,
+                data_offset,
+                bitmap,
+            },
+        })
+    }
+
+    /// Create a fresh empty `SilicaCoW` v1 sparse overlay file over a base image.
+    pub fn create_overlay_file(overlay_path: &Path, virtual_blocks: u64) -> std::io::Result<()> {
+        let bs = u64::from(UFS_BLOCK_SIZE);
+        let bitmap_bytes = (virtual_blocks + 7) / 8;
+        let bitmap_offset = SILICA_COW_HDR_SIZE;
+        let data_offset = bitmap_offset + ((bitmap_bytes + bs - 1) / bs) * bs;
+        let total_len = data_offset + virtual_blocks * bs;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(overlay_path)?;
+        file.set_len(total_len)?;
+
+        let mut hdr = [0u8; 40];
+        hdr[0..8].copy_from_slice(SILICA_COW_MAGIC);
+        hdr[8..12].copy_from_slice(&SILICA_COW_VERSION.to_le_bytes());
+        hdr[12..16].copy_from_slice(&UFS_BLOCK_SIZE.to_le_bytes());
+        hdr[16..24].copy_from_slice(&virtual_blocks.to_le_bytes());
+        hdr[24..32].copy_from_slice(&bitmap_offset.to_le_bytes());
+        hdr[32..40].copy_from_slice(&data_offset.to_le_bytes());
+        file.write_all_at(&hdr, 0)?;
+        Ok(())
+    }
+
     pub fn byte_len(&self) -> u64 {
         match &self.backing {
             UfsLunBacking::Memory(v) => v.len() as u64,
             UfsLunBacking::File { byte_len, .. } => *byte_len,
+            UfsLunBacking::Overlay { virtual_blocks, .. } => {
+                *virtual_blocks * u64::from(self.block_size)
+            }
         }
     }
 
@@ -215,12 +313,9 @@ impl UfsLun {
     }
 
     pub fn read_blocks(&self, lba: u64, count: u32) -> Result<Vec<u8>, &'static str> {
-        let start = lba
-            .checked_mul(u64::from(self.block_size))
-            .ok_or("LBA overflow")?;
-        let len = (count as u64)
-            .checked_mul(u64::from(self.block_size))
-            .ok_or("length overflow")?;
+        let bs = u64::from(self.block_size);
+        let start = lba.checked_mul(bs).ok_or("LBA overflow")?;
+        let len = (count as u64).checked_mul(bs).ok_or("length overflow")?;
         let end = start.checked_add(len).ok_or("range overflow")?;
         if end > self.byte_len() {
             return Err("UFS read out of bounds");
@@ -234,14 +329,74 @@ impl UfsLun {
                 file.read_exact_at(&mut out, start)
                     .map_err(|_| "UFS host file read failed")?;
             }
+            UfsLunBacking::Overlay {
+                base_file,
+                base_blocks,
+                overlay_file,
+                data_offset,
+                bitmap,
+                ..
+            } => {
+                let bs_usize = self.block_size as usize;
+                let mut i = 0u64;
+                let n = u64::from(count);
+                // Coalesce contiguous runs with identical source (overlay vs base vs zero) for fast sequential I/O
+                while i < n {
+                    let cur_lba = lba + i;
+                    let in_ovl = (bitmap[(cur_lba / 8) as usize] & (1u8 << (cur_lba % 8))) != 0;
+                    let src_kind = if in_ovl {
+                        2u8
+                    } else if cur_lba < *base_blocks {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    let mut run = 1u64;
+                    while i + run < n {
+                        let nl = lba + i + run;
+                        let n_ovl = (bitmap[(nl / 8) as usize] & (1u8 << (nl % 8))) != 0;
+                        let nk = if n_ovl {
+                            2u8
+                        } else if nl < *base_blocks {
+                            1u8
+                        } else {
+                            0u8
+                        };
+                        if nk != src_kind {
+                            break;
+                        }
+                        run += 1;
+                    }
+                    let slice_start = (i as usize) * bs_usize;
+                    let slice_end = ((i + run) as usize) * bs_usize;
+                    match src_kind {
+                        2 => {
+                            overlay_file
+                                .read_exact_at(
+                                    &mut out[slice_start..slice_end],
+                                    *data_offset + cur_lba * bs,
+                                )
+                                .map_err(|_| "UFS overlay read failed")?;
+                        }
+                        1 => {
+                            base_file
+                                .read_exact_at(&mut out[slice_start..slice_end], cur_lba * bs)
+                                .map_err(|_| "UFS base read failed")?;
+                        }
+                        _ => {
+                            // Unwritten region past base_blocks -> already zeroed
+                        }
+                    }
+                    i += run;
+                }
+            }
         }
         Ok(out)
     }
 
     pub fn write_blocks(&mut self, lba: u64, payload: &[u8]) -> Result<(), &'static str> {
-        let start = lba
-            .checked_mul(u64::from(self.block_size))
-            .ok_or("LBA overflow")?;
+        let bs = u64::from(self.block_size);
+        let start = lba.checked_mul(bs).ok_or("LBA overflow")?;
         let end = start
             .checked_add(payload.len() as u64)
             .ok_or("range overflow")?;
@@ -255,6 +410,32 @@ impl UfsLun {
             UfsLunBacking::File { file, .. } => {
                 file.write_all_at(payload, start)
                     .map_err(|_| "UFS host file write failed")?;
+            }
+            UfsLunBacking::Overlay {
+                overlay_file,
+                bitmap_offset,
+                data_offset,
+                bitmap,
+                ..
+            } => {
+                overlay_file
+                    .write_all_at(payload, *data_offset + start)
+                    .map_err(|_| "UFS overlay write failed")?;
+                let num_blks = ((payload.len() as u64) + bs - 1) / bs;
+                if num_blks > 0 {
+                    let first_byte = (lba / 8) as usize;
+                    let last_byte = ((lba + num_blks - 1) / 8) as usize;
+                    for b in 0..num_blks {
+                        let cur = lba + b;
+                        bitmap[(cur / 8) as usize] |= 1u8 << (cur % 8);
+                    }
+                    overlay_file
+                        .write_all_at(
+                            &bitmap[first_byte..=last_byte],
+                            *bitmap_offset + first_byte as u64,
+                        )
+                        .map_err(|_| "UFS overlay bitmap write failed")?;
+                }
             }
         }
         Ok(())
@@ -1338,5 +1519,46 @@ mod tests {
         assert_eq!(m[utrl_base as usize + 8], 0x00); // OCS_SUCCESS
         assert_eq!(m[(ucd_base + 0x100) as usize], UPIU_TRANSACTION_RESPONSE);
         assert_eq!(&m[dma_buf as usize..dma_buf as usize + 8], b"EFI PART");
+    }
+
+    #[test]
+    fn silica_cow_overlay_isolates_writes_and_extends_virtual_capacity() {
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        let base_p = tmp.join(format!("silicavm_base_{pid}.img"));
+        let ovl_p = tmp.join(format!("silicavm_ovl_{pid}.scow"));
+
+        // 4-block read-only base image with signature at LBA 1
+        let mut base_bytes = vec![0u8; 4 * 4096];
+        base_bytes[4096..4104].copy_from_slice(b"BASE_RO!");
+        std::fs::write(&base_p, &base_bytes).unwrap();
+
+        // 16-block virtual overlay (4x larger than base)
+        UfsLun::create_overlay_file(&ovl_p, 16).unwrap();
+        let mut lun = UfsLun::open_overlay(0, &base_p, &ovl_p).unwrap();
+        assert_eq!(lun.num_blocks(), 16);
+
+        // Unwritten LBA 1 reads from base; LBA 10 beyond base reads as zero
+        assert_eq!(&lun.read_blocks(1, 1).unwrap()[0..8], b"BASE_RO!");
+        assert_eq!(lun.read_blocks(10, 1).unwrap()[0], 0);
+
+        // Write into overlay at LBA 1 and LBA 10
+        let mut w1 = vec![0u8; 4096];
+        w1[0..8].copy_from_slice(b"OVL_NEW!");
+        lun.write_blocks(1, &w1).unwrap();
+        let mut w10 = vec![0u8; 4096];
+        w10[0..8].copy_from_slice(b"USERDATA");
+        lun.write_blocks(10, &w10).unwrap();
+        drop(lun);
+
+        // Base file MUST remain untouched; reopened overlay sees persisted writes
+        let base_after = std::fs::read(&base_p).unwrap();
+        assert_eq!(&base_after[4096..4104], b"BASE_RO!");
+        let lun2 = UfsLun::open_overlay(0, &base_p, &ovl_p).unwrap();
+        assert_eq!(&lun2.read_blocks(1, 1).unwrap()[0..8], b"OVL_NEW!");
+        assert_eq!(&lun2.read_blocks(10, 1).unwrap()[0..8], b"USERDATA");
+
+        let _ = std::fs::remove_file(&base_p);
+        let _ = std::fs::remove_file(&ovl_p);
     }
 }

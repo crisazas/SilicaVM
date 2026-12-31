@@ -12,7 +12,10 @@
 #   install-ksu-hugepage        Install staged gh-hugepage-reserve into /data/adb/modules/
 #   load-mods                   Load staged GKI 6.6 Gunyah modules (non-destructive)
 #   smoke-test                  Verify staged crosvm binary, /dev/gunyah, and modules (non-destructive)
-#   start --guest <id> [...]    Full VM launch with Auto-Max RAM harvest & thermal guard
+#   images <list|import|adopt-legacy|delete> [...]     Manage shared read-only base images
+#   instances <list|create|resize|reset|delete> [...]  Manage isolated SilicaCoW containers
+#   start --instance <id> [...] Full container launch with Auto-Max RAM harvest
+#   start --guest <id> [...]    Legacy profile launch (still supported)
 #   stop                        Cleanly stop running crosvm instance
 
 set -eu
@@ -24,10 +27,14 @@ KSU_STAGE_DIR="${STAGE_DIR}/ksu/gh-hugepage-reserve"
 KSU_MOD_DIR="/data/adb/modules/gh-hugepage-reserve"
 HP_PARAM="/sys/module/gh_hugepage_reserve/parameters"
 PROFILES_DIR="${STAGE_DIR}/profiles"
+IMAGES_DIR="${STAGE_DIR}/images"
+INSTANCES_DIR="${STAGE_DIR}/instances"
 LOGS_DIR="${STAGE_DIR}/logs"
 CROSVM_BIN="${STAGE_DIR}/crosvm-android-arm64"
+CTL_BIN="${STAGE_DIR}/silicavm-ctl"
 CROSVM_SOCK="${STAGE_DIR}/crosvm.sock"
 PID_FILE="${STAGE_DIR}/crosvm.pid"
+ACTIVE_INST_FILE="${STAGE_DIR}/active_instance"
 GUARD_PID_FILE="${STAGE_DIR}/guard.pid"
 
 # Auto-Max Gunyah RAM policy (proven on 12 GiB Galaxy S25 / SM8750)
@@ -54,6 +61,7 @@ pool_avail_pages() {
 }
 
 mod_loaded() {
+  [ -d "/sys/module/$1" ] && return 0
   awk -v m="$1" '$1 == m { found = 1 } END { exit(found ? 0 : 1) }' /proc/modules 2>/dev/null
 }
 
@@ -107,14 +115,19 @@ cmd_status() {
   vb_state="$(getprop ro.boot.verifiedbootstate 2>/dev/null || echo unknown)"
   bl_state="$(getprop ro.boot.vbmeta.device_state 2>/dev/null || echo unknown)"
 
-  local has_root="false" has_gunyah="false" has_kgsl="false" has_crosvm="false" vm_running="false"
+  local has_root="false" has_gunyah="false" has_kgsl="false" has_crosvm="false" has_ctl="false" vm_running="false"
+  local active_inst=""
   local m_hp="false" m_share="false" m_unmov="false" m_udma="false"
   local ksu_hp_installed="false" ksu_hp_staged="false"
   [ "$(id -u)" -eq 0 ] && has_root="true"
   [ -c /dev/gunyah ] && has_gunyah="true"
   [ -c /dev/kgsl-3d0 ] && has_kgsl="true"
   [ -x "${CROSVM_BIN}" ] && has_crosvm="true"
-  is_vm_running && vm_running="true"
+  [ -x "${CTL_BIN}" ] && has_ctl="true"
+  if is_vm_running; then
+    vm_running="true"
+    active_inst="$(cat "${ACTIVE_INST_FILE}" 2>/dev/null || true)"
+  fi
   mod_loaded gh_hugepage_reserve && m_hp="true"
   mod_loaded gunyah_host_share && m_share="true"
   mod_loaded gh_unmovable && m_unmov="true"
@@ -151,8 +164,10 @@ cmd_status() {
     printf '  "gunyah_ready": %s,\n' "${has_gunyah}"
     printf '  "kgsl_ready": %s,\n' "${has_kgsl}"
     printf '  "crosvm_staged": %s,\n' "${has_crosvm}"
+    printf '  "ctl_staged": %s,\n' "${has_ctl}"
     printf '  "crosvm_version": "%s",\n' "${crosvm_ver}"
     printf '  "vm_running": %s,\n' "${vm_running}"
+    printf '  "active_instance": "%s",\n' "${active_inst}"
     printf '  "ksu_hugepage_installed": %s,\n' "${ksu_hp_installed}"
     printf '  "ksu_hugepage_staged": %s,\n' "${ksu_hp_staged}"
     printf '  "modules": {\n'
@@ -389,9 +404,10 @@ cmd_stop() {
     kill -TERM "${pid}" 2>/dev/null || true
     sleep 1
     [ -d "/proc/${pid}" ] && kill -KILL "${pid}" 2>/dev/null || true
-    rm -f "${PID_FILE}" "${CROSVM_SOCK}"
+    rm -f "${PID_FILE}" "${CROSVM_SOCK}" "${ACTIVE_INST_FILE}"
     echo "[OK] crosvm stopped."
   else
+    rm -f "${ACTIVE_INST_FILE}"
     echo "[INFO] No running VM found."
   fi
   if [ -f "${GUARD_PID_FILE}" ]; then
@@ -401,32 +417,101 @@ cmd_stop() {
   fi
 }
 
+json_str() {
+  # Extract a simple string field from a flat JSON object without jq/python
+  sed -n "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+json_num() {
+  sed -n "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+cmd_ctl_passthrough() {
+  local group="$1"
+  shift || true
+  [ -x "${CTL_BIN}" ] || { echo "[ERROR] ${CTL_BIN} not staged. Run scripts/build-ctl.sh and stage." >&2; exit 1; }
+  exec "${CTL_BIN}" --root "${STAGE_DIR}" "${group}" "$@"
+}
+
 cmd_start() {
-  local guest_id="" vcpus=8 thermal="auto" switch_mode="full" return_mode="reboot" bringup_console=0
+  local instance_id="" guest_id="" vcpus="" thermal="" switch_mode="full" return_mode="reboot" bringup_console=0 mem_override=""
   while [ $# -gt 0 ]; do
     case "$1" in
+      --instance) instance_id="$2"; shift 2 ;;
       --guest) guest_id="$2"; shift 2 ;;
       --cpus) vcpus="$2"; shift 2 ;;
       --thermal) thermal="$2"; shift 2 ;;
       --mode) switch_mode="$2"; shift 2 ;;
       --return-mode) return_mode="$2"; shift 2 ;;
+      --mem) mem_override="$2"; shift 2 ;;
       --bringup-console) bringup_console=1; shift ;;
       *) echo "[ERROR] Unknown start option: $1" >&2; exit 2 ;;
     esac
   done
-  [ -n "${guest_id}" ] || { echo "[ERROR] --guest <id> is required" >&2; exit 2; }
 
-  local guest_dir="${PROFILES_DIR}/${guest_id}"
-  local kernel_img="${guest_dir}/kernel"
-  local dtb_img="${guest_dir}/stealth.dtb"
-  local initrd_img=""
-  [ -f "${guest_dir}/initrd_bootconfig.img" ] && initrd_img="${guest_dir}/initrd_bootconfig.img"
-  [ -z "${initrd_img}" ] && [ -f "${guest_dir}/initrd.img" ] && initrd_img="${guest_dir}/initrd.img"
-  local ufs_lun0="${guest_dir}/ufs_lun0.img"
-  local avb_cmdline_file="${guest_dir}/avb_cmdline.txt"
+  local run_label="" kernel_img="" dtb_img="" initrd_img="" ufs_lun0="" ufs_overlay="" avb_cmdline_file=""
+  local oem="sony" platform="qcom-sm8750" seed="1" serial="" keybox=""
+  local boot_devices="soc/1d84000.ufshc" bootdevice="1d84000.ufshc" soc_sku="sun" hw_sku=""
+  local base_extra_cmdline="androidboot.hardware=qcom androidboot.force_normal_boot=1 androidboot.slot_suffix=_a"
+
+  if [ -n "${instance_id}" ]; then
+    local inst_dir="${INSTANCES_DIR}/${instance_id}"
+    local inst_json="${inst_dir}/instance.json"
+    [ -f "${inst_json}" ] || { echo "[ERROR] Container '${instance_id}' not found at ${inst_json}" >&2; exit 3; }
+
+    local image_id
+    image_id="$(json_str "${inst_json}" image_id)"
+    local img_dir="${IMAGES_DIR}/${image_id}"
+    local img_json="${img_dir}/image.json"
+    [ -f "${img_json}" ] || { echo "[ERROR] Base image '${image_id}' missing at ${img_json}" >&2; exit 3; }
+
+    run_label="${instance_id}"
+    oem="$(json_str "${inst_json}" oem)"
+    platform="$(json_str "${inst_json}" platform)"
+    seed="$(json_num "${inst_json}" identity_seed)"
+    serial="$(json_str "${inst_json}" serial)"
+    keybox="$(json_str "${inst_json}" keybox_path)"
+    [ -z "${vcpus}" ] && vcpus="$(json_num "${inst_json}" vcpus)"
+    [ -z "${thermal}" ] && thermal="$(json_str "${inst_json}" thermal_profile)"
+
+    kernel_img="${img_dir}/kernel"
+    dtb_img="${img_dir}/stealth.dtb"
+    [ -f "${img_dir}/initrd_bootconfig.img" ] && initrd_img="${img_dir}/initrd_bootconfig.img"
+    ufs_lun0="${img_dir}/base_lun0.img"
+    ufs_overlay="${inst_dir}/lun0_overlay.scow"
+    avb_cmdline_file="${img_dir}/avb_cmdline.txt"
+
+    local bds bd ssku hsku ec
+    bds="$(json_str "${img_json}" boot_devices)"; [ -n "${bds}" ] && boot_devices="${bds}"
+    bd="$(json_str "${img_json}" bootdevice)"; [ -n "${bd}" ] && bootdevice="${bd}"
+    ssku="$(json_str "${img_json}" soc_sku)"; [ -n "${ssku}" ] && soc_sku="${ssku}"
+    hsku="$(json_str "${img_json}" hardware_sku)"; [ -n "${hsku}" ] && hw_sku="${hsku}"
+    ec="$(json_str "${img_json}" extra_cmdline)"; [ -n "${ec}" ] && base_extra_cmdline="${ec}"
+  else
+    [ -n "${guest_id}" ] || { echo "[ERROR] --instance <id> or --guest <id> is required" >&2; exit 2; }
+    run_label="${guest_id}"
+    local guest_dir="${PROFILES_DIR}/${guest_id}"
+    kernel_img="${guest_dir}/kernel"
+    dtb_img="${guest_dir}/stealth.dtb"
+    [ -f "${guest_dir}/initrd_bootconfig.img" ] && initrd_img="${guest_dir}/initrd_bootconfig.img"
+    [ -z "${initrd_img}" ] && [ -f "${guest_dir}/initrd.img" ] && initrd_img="${guest_dir}/initrd.img"
+    ufs_lun0="${guest_dir}/ufs_lun0.img"
+    avb_cmdline_file="${guest_dir}/avb_cmdline.txt"
+    case "${guest_id}" in
+      sony-*) oem="sony"; hw_sku="SO-51F" ;;
+      *)      oem="samsung"; hw_sku="SM-S931B" ;;
+    esac
+    [ ! -f "${guest_dir}/identity.seed" ] && echo "1" > "${guest_dir}/identity.seed"
+    seed="$(cat "${guest_dir}/identity.seed" 2>/dev/null || echo 1)"
+  fi
+
+  [ -z "${vcpus}" ] && vcpus=8
+  [ -z "${thermal}" ] && thermal="auto"
+  [ -z "${seed}" ] && seed=1
+  [ -z "${platform}" ] && platform="qcom-sm8750"
+
   if [ ! -f "${kernel_img}" ]; then
     echo "[ERROR] Guest kernel not staged at ${kernel_img}." >&2
-    echo "        Extract OEM firmware with scripts/inspect-firmware.py and run scripts/stage.sh first." >&2
     exit 3
   fi
 
@@ -438,24 +523,32 @@ cmd_start() {
   fi
 
   local auto_mem_mib
-  auto_mem_mib="$(compute_auto_ram_mib)"
-
-  echo "==> Launching ${guest_id} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, return=${return_mode})..."
-  local log_file="${LOGS_DIR}/${guest_id}-latest.log"
-  local uart_log="${LOGS_DIR}/${guest_id}-geni-uart.log"
-  local emitted_dtb="${LOGS_DIR}/${guest_id}-emitted.dtb"
-  rm -f "${uart_log}" "${emitted_dtb}"
-
-  export SILICAVM_PLATFORM="qcom-sm8750"
-  export SILICAVM_UART_LOG="${uart_log}"
-  case "${guest_id}" in
-    sony-*) export SILICAVM_OEM="sony" ;;
-    *)      export SILICAVM_OEM="samsung" ;;
-  esac
-  if [ ! -f "${guest_dir}/identity.seed" ]; then
-    echo "1" > "${guest_dir}/identity.seed"
+  if [ -n "${mem_override}" ]; then
+    auto_mem_mib="${mem_override}"
+  else
+    auto_mem_mib="$(compute_auto_ram_mib)"
   fi
-  export SILICAVM_SEED="$(cat "${guest_dir}/identity.seed" 2>/dev/null || echo 1)"
+
+  echo "==> Launching ${run_label} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, return=${return_mode})..."
+  local log_file="${LOGS_DIR}/${run_label}-latest.log"
+  local uart_log="${LOGS_DIR}/${run_label}-geni-uart.log"
+  local emitted_dtb="${LOGS_DIR}/${run_label}-emitted.dtb"
+  rm -f "${uart_log}" "${emitted_dtb}" "${CROSVM_SOCK}"
+
+  export SILICAVM_PLATFORM="${platform}"
+  export SILICAVM_UART_LOG="${uart_log}"
+  export SILICAVM_OEM="${oem}"
+  export SILICAVM_SEED="${seed}"
+  if [ -n "${serial}" ]; then
+    export SILICAVM_SERIAL="${serial}"
+  else
+    unset SILICAVM_SERIAL 2>/dev/null || true
+  fi
+  if [ -n "${keybox}" ] && [ -f "${keybox}" ]; then
+    export SILICAVM_KEYBOX="${keybox}"
+  else
+    unset SILICAVM_KEYBOX 2>/dev/null || true
+  fi
 
   if [ -f "${dtb_img}" ]; then
     export SILICAVM_STEALTH_DTB="${dtb_img}"
@@ -467,8 +560,15 @@ cmd_start() {
   else
     unset SILICAVM_UFS_LUN0 2>/dev/null || true
   fi
+  if [ -n "${ufs_overlay}" ] && [ -f "${ufs_overlay}" ]; then
+    export SILICAVM_UFS_LUN0_OVERLAY="${ufs_overlay}"
+  else
+    unset SILICAVM_UFS_LUN0_OVERLAY 2>/dev/null || true
+  fi
 
-  local extra_params="bootconfig androidboot.hardware=qcom androidboot.force_normal_boot=1 androidboot.slot_suffix=_a androidboot.boot_devices=soc/1d84000.ufshc"
+  local extra_params="bootconfig ${base_extra_cmdline} androidboot.boot_devices=${boot_devices} androidboot.bootdevice=${bootdevice}"
+  [ -n "${soc_sku}" ] && extra_params="${extra_params} androidboot.product.vendor.sku=${soc_sku}"
+  [ -n "${hw_sku}" ] && extra_params="${extra_params} androidboot.hardware.sku=${hw_sku}"
   if [ -f "${avb_cmdline_file}" ]; then
     extra_params="${extra_params} $(cat "${avb_cmdline_file}")"
   fi
@@ -499,7 +599,8 @@ cmd_start() {
 
   "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" &
   echo "$!" > "${PID_FILE}"
-  echo "[OK] crosvm started (pid=$!, Auto-Max RAM=${auto_mem_mib} MiB, ufs=${ufs_lun0}, uart=${uart_log}, dtb=${emitted_dtb})"
+  echo "${run_label}" > "${ACTIVE_INST_FILE}"
+  echo "[OK] crosvm started (pid=$!, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, overlay=${ufs_overlay:-none})"
 }
 
 SUBCMD="${1:-status}"
@@ -510,10 +611,12 @@ case "${SUBCMD}" in
   install-ksu-hugepage) cmd_install_ksu_hugepage "$@" ;;
   load-mods)            cmd_load_mods "$@" ;;
   smoke-test)           cmd_smoke_test "$@" ;;
+  images)               cmd_ctl_passthrough images "$@" ;;
+  instances)            cmd_ctl_passthrough instances "$@" ;;
   start)                cmd_start "$@" ;;
   stop)                 cmd_stop "$@" ;;
   *)
-    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|start --guest <id>|stop}" >&2
+    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|images ...|instances ...|start --instance <id>|stop}" >&2
     exit 2
     ;;
 esac

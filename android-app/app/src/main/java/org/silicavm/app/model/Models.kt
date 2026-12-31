@@ -33,8 +33,10 @@ data class HostStatus(
     val gunyahReady: Boolean = false,
     val kgslReady: Boolean = false,
     val crosvmStaged: Boolean = false,
+    val ctlStaged: Boolean = false,
     val crosvmVersion: String = "not-staged",
     val vmRunning: Boolean = false,
+    val activeInstance: String = "",
     val ksuHugepageInstalled: Boolean = false,
     val ksuHugepageStaged: Boolean = false,
     val modules: HostModules = HostModules(),
@@ -42,24 +44,48 @@ data class HostStatus(
     val batteryTempDeciC: Int = 0,
 )
 
-data class GuestProfile(
+/** Shared read-only base OEM image managed by `silicavm-ctl images`. */
+data class BaseImageInfo(
     val id: String,
-    val marketingName: String,
+    val name: String,
     val oem: String,
-    val model: String,
-    val codename: String,
-    val androidVersion: Int,
     val platform: String,
-    val status: String,
-    val stockUntouched: Boolean,
+    val model: String,
+    val socSku: String,
+    val hardwareSku: String,
+    val androidVersion: Int,
     val width: Int,
     val height: Int,
     val refreshHz: Int,
+    val baseLogicalBytes: Long,
+    val baseDiskBytes: Long,
+    val ready: Boolean,
+    val instanceCount: Int,
+)
+
+/** Isolated per-instance SilicaCoW container managed by `silicavm-ctl instances`. */
+data class ContainerInstance(
+    val id: String,
+    val name: String,
+    val imageId: String,
+    val imageName: String,
+    val imageModel: String,
+    val oem: String,
+    val platform: String,
+    val androidVersion: Int,
+    val width: Int,
+    val height: Int,
+    val refreshHz: Int,
+    val storageGb: Int,
+    val identitySeed: Long,
+    val serial: String,
+    val vcpus: Int,
+    val thermalProfile: String,
     val strongboxMode: String,
-    val firmwareLocked: Boolean,
-    val sameSiliconGpu: Boolean,
-    val gpuBackend: String,
-    val recommendedRamMb: Int,
+    val overlayDiskBytes: Long,
+    val overlayLogicalBytes: Long,
+    val ready: Boolean,
+    val running: Boolean,
 )
 
 enum class ThermalProfile(val cliValue: String) {

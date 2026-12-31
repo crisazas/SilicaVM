@@ -126,15 +126,22 @@ build_vmm() {
   bash "${ROOT_DIR}/vmm/build-crosvm.sh" "${vmm_args[@]}"
 }
 
+build_ctl() {
+  build_docker_image
+  bash "${ROOT_DIR}/scripts/build-ctl.sh"
+}
+
 case "${COMPONENT}" in
   docker-image) build_docker_image ;;
   hw-models)    build_hw_models ;;
   host-mods)    build_host_mods ;;
   vmm)          build_vmm ;;
+  ctl)          build_ctl ;;
   all)
     build_hw_models
     build_host_mods
     build_vmm
+    build_ctl
     mkdir -p "${OUT_PAIR_DIR}"
     printf '%s\n' "${RESOLVED_JSON}" > "${OUT_PAIR_DIR}/resolved-manifest.json"
     echo "==> All components built successfully for ${HOST_ID} -> ${GUEST_ID}"

@@ -108,6 +108,7 @@ ADB=(adb)
 [[ -n "${ADB_SERIAL}" ]] && ADB+=(-s "${ADB_SERIAL}")
 
 CROSVM_BIN="${ROOT_DIR}/out/vmm/crosvm-android-arm64"
+CTL_BIN="${ROOT_DIR}/out/vmm/silicavm-ctl-android-arm64"
 MODS_DIR="${ROOT_DIR}/out/host-mods/${HOST_SOC}/${HOST_KMI}"
 RUNTIME_SH="${ROOT_DIR}/hosts/socs/${HOST_SOC}/runtime.sh"
 
@@ -161,9 +162,12 @@ out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps({"host_id": host_id, "profiles": profiles}, indent=2) + "\n")
 PY
 
-echo "==> Staging runtime, VMM, GKI modules, and profile catalog to ${STAGE_DIR}..."
-"${ADB[@]}" shell "mkdir -p ${STAGE_DIR}/mods ${STAGE_DIR}/profiles/${GUEST_ID} ${STAGE_DIR}/logs"
+echo "==> Staging runtime, VMM, silicavm-ctl, GKI modules, and profile catalog to ${STAGE_DIR}..."
+"${ADB[@]}" shell "mkdir -p ${STAGE_DIR}/mods ${STAGE_DIR}/profiles/${GUEST_ID} ${STAGE_DIR}/images ${STAGE_DIR}/instances ${STAGE_DIR}/logs"
 "${ADB[@]}" push "${CROSVM_BIN}" "${STAGE_DIR}/crosvm-android-arm64" >/dev/null
+if [[ -f "${CTL_BIN}" ]]; then
+  "${ADB[@]}" push "${CTL_BIN}" "${STAGE_DIR}/silicavm-ctl" >/dev/null
+fi
 "${ADB[@]}" push "${RUNTIME_SH}" "${STAGE_DIR}/runtime.sh" >/dev/null
 "${ADB[@]}" push "${CATALOG_JSON}" "${STAGE_DIR}/profiles-catalog.json" >/dev/null
 if [[ -d "${MODS_DIR}" ]]; then
@@ -188,5 +192,5 @@ if [[ -f "${UNPACKED_DIR}/stealth.dtb" ]]; then
   "${ADB[@]}" push "${UNPACKED_DIR}/stealth.dtb" "${STAGE_DIR}/profiles/${GUEST_ID}/stealth.dtb" >/dev/null
 fi
 
-"${ADB[@]}" shell "chmod 0755 ${STAGE_DIR}/crosvm-android-arm64 ${STAGE_DIR}/runtime.sh"
+"${ADB[@]}" shell "chmod 0755 ${STAGE_DIR}/crosvm-android-arm64 ${STAGE_DIR}/runtime.sh ${STAGE_DIR}/silicavm-ctl 2>/dev/null || true"
 echo "[OK] Staged to ${STAGE_DIR} successfully."

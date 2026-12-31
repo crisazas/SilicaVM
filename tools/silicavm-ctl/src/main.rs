@@ -1,0 +1,567 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Native on-device CLI for SilicaVM multi-instance ("container") management and
+//! zero-to-ready OEM firmware installation.
+
+mod cow;
+mod firmware;
+mod model;
+
+use cow::{
+    create_instance_overlay, read_base_gpt, read_cow_logical_bytes, resize_instance_overlay,
+    sparse_disk_bytes, SECTOR_SIZE,
+};
+use firmware::{import_firmware_archive, ImportOptions};
+use model::{
+    derive_serial, now_epoch_secs, slugify_id, BaseImageMeta, BaseImageSummary, InstanceMeta,
+    InstanceSummary,
+};
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const DEFAULT_ROOT: &str = "/data/local/tmp/silicavm";
+
+fn usage() {
+    eprintln!(
+        "Usage: silicavm-ctl [--root <dir>] <command> [options]\n\
+         \n\
+         Image commands:\n\
+           images list [--json]\n\
+           images import --archive <path> [--id <id>] [--name <label>] [--oem auto|sony|samsung|generic]\n\
+                         [--platform qcom-sm8750] [--model <model>] [--hw-sku <sku>] [--soc-sku sun]\n\
+                         [--android <ver>]\n\
+           images adopt-legacy --profile <legacy_id> [--name <label>] [--oem sony|samsung] [--hw-sku <sku>]\n\
+           images delete --id <image_id> [--force]\n\
+         \n\
+         Instance (container) commands:\n\
+           instances list [--json]\n\
+           instances create --image <image_id> --name <label> [--id <id>] [--storage-gb 64]\n\
+                            [--vcpus 8] [--thermal auto] [--strongbox emu-keybox] [--keybox <path>]\n\
+           instances resize --id <instance_id> --storage-gb <new_gb>\n\
+           instances reset --id <instance_id>\n\
+           instances delete --id <instance_id>\n"
+    );
+}
+
+fn flag_val(args: &[String], key: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == key).map(|w| w[1].clone())
+}
+
+fn has_flag(args: &[String], key: &str) -> bool {
+    args.iter().any(|a| a == key)
+}
+
+fn load_all_images(root: &Path) -> Vec<BaseImageMeta> {
+    let dir = root.join("images");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let meta_path = ent.path().join("image.json");
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(meta) = serde_json::from_str::<BaseImageMeta>(&raw) {
+                out.push(meta);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+fn load_all_instances(root: &Path) -> Vec<InstanceMeta> {
+    let dir = root.join("instances");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ent in rd.flatten() {
+        let meta_path = ent.path().join("instance.json");
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw) {
+                out.push(meta);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.created_epoch_secs.cmp(&b.created_epoch_secs).then(a.id.cmp(&b.id)));
+    out
+}
+
+fn running_instance_id(root: &Path) -> Option<String> {
+    let pid_str = fs::read_to_string(root.join("crosvm.pid")).ok()?;
+    let pid = pid_str.trim();
+    if pid.is_empty() || !Path::new(&format!("/proc/{pid}")).exists() {
+        return None;
+    }
+    fs::read_to_string(root.join("active_instance"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn cmd_images_list(root: &Path, json: bool) -> io::Result<()> {
+    let images = load_all_images(root);
+    let instances = load_all_instances(root);
+    let summaries: Vec<BaseImageSummary> = images
+        .into_iter()
+        .map(|mut meta| {
+            let img_dir = root.join("images").join(&meta.id);
+            let lun0 = img_dir.join("base_lun0.img");
+            let ready = img_dir.join("kernel").is_file() && lun0.is_file();
+            if lun0.is_file() {
+                meta.base_disk_bytes = sparse_disk_bytes(&lun0);
+            }
+            let instance_count = instances.iter().filter(|i| i.image_id == meta.id).count();
+            BaseImageSummary {
+                meta,
+                ready,
+                instance_count,
+            }
+        })
+        .collect();
+
+    if json {
+        let out = serde_json::json!({ "images": summaries });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if summaries.is_empty() {
+        println!("No base images installed under {}/images.", root.display());
+    } else {
+        for s in &summaries {
+            println!(
+                "{:<28} oem={:<8} android={:<2} disk={:.2} GiB  instances={}  ready={}",
+                s.meta.id,
+                s.meta.oem,
+                s.meta.android_version,
+                s.meta.base_disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                s.instance_count,
+                s.ready
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_images_adopt_legacy(root: &Path, args: &[String]) -> io::Result<()> {
+    let profile_id = flag_val(args, "--profile")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--profile <id> required"))?;
+    let legacy_dir = root.join("profiles").join(&profile_id);
+    if !legacy_dir.join("kernel").is_file() || !legacy_dir.join("ufs_lun0.img").is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("legacy profile not found or incomplete at {}", legacy_dir.display()),
+        ));
+    }
+
+    let img_dir = root.join("images").join(&profile_id);
+    fs::create_dir_all(&img_dir)?;
+
+    // Move or hard-link big base files so adopting costs 0 extra bytes and 0 ms copy time
+    for (src_name, dst_name) in [
+        ("kernel", "kernel"),
+        ("initrd_bootconfig.img", "initrd_bootconfig.img"),
+        ("avb_cmdline.txt", "avb_cmdline.txt"),
+        ("stealth.dtb", "stealth.dtb"),
+        ("ufs_lun0.img", "base_lun0.img"),
+    ] {
+        let src = legacy_dir.join(src_name);
+        let dst = img_dir.join(dst_name);
+        if src.is_file() && !dst.exists() {
+            if fs::hard_link(&src, &dst).is_err() {
+                fs::rename(&src, &dst)?;
+            }
+        }
+    }
+
+    let oem = flag_val(args, "--oem").unwrap_or_else(|| {
+        if profile_id.starts_with("sony-") {
+            "sony".into()
+        } else if profile_id.starts_with("samsung-") {
+            "samsung".into()
+        } else {
+            "generic".into()
+        }
+    });
+    let name = flag_val(args, "--name").unwrap_or_else(|| match profile_id.as_str() {
+        "sony-xperia-1-vii-stock" => "Sony Xperia 1 VII (Stock)".into(),
+        "samsung-s25-stock" => "Samsung Galaxy S25 (One UI Stock)".into(),
+        _ => profile_id.clone(),
+    });
+    let hw_sku = flag_val(args, "--hw-sku").unwrap_or_else(|| {
+        if oem == "sony" {
+            "SO-51F".into()
+        } else if oem == "samsung" {
+            "SM-S931B".into()
+        } else {
+            String::new()
+        }
+    });
+    let model = flag_val(args, "--model").unwrap_or_else(|| hw_sku.clone());
+    let android_version: u32 = flag_val(args, "--android")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(17);
+
+    let lun0 = img_dir.join("base_lun0.img");
+    let (_, base_blocks) = read_base_gpt(&lun0)?;
+    let meta = BaseImageMeta {
+        id: profile_id.clone(),
+        name,
+        oem: oem.clone(),
+        platform: "qcom-sm8750".into(),
+        model,
+        codename: profile_id.clone(),
+        soc_sku: "sun".into(),
+        hardware_sku: hw_sku,
+        android_version,
+        width: 1080,
+        height: 2340,
+        refresh_hz: 120,
+        boot_devices: "soc/1d84000.ufshc".into(),
+        bootdevice: "1d84000.ufshc".into(),
+        extra_cmdline: "androidboot.hardware=qcom androidboot.force_normal_boot=1 androidboot.slot_suffix=_a".into(),
+        oem_partitions: BaseImageMeta::default_oem_partitions(&oem),
+        base_logical_bytes: base_blocks * SECTOR_SIZE,
+        base_disk_bytes: sparse_disk_bytes(&lun0),
+        created_epoch_secs: now_epoch_secs(),
+        source_archive: "adopted-from-legacy-profile".into(),
+    };
+    fs::write(
+        img_dir.join("image.json"),
+        serde_json::to_string_pretty(&meta).map_err(io::Error::other)?,
+    )?;
+    println!("[OK] Adopted base image '{}' into {}", profile_id, img_dir.display());
+    Ok(())
+}
+
+fn cmd_images_import(root: &Path, args: &[String]) -> io::Result<()> {
+    let archive = PathBuf::from(
+        flag_val(args, "--archive")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--archive <path> required"))?,
+    );
+    let default_name = archive
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imported-rom")
+        .to_string();
+    let name = flag_val(args, "--name").unwrap_or_else(|| default_name.clone());
+    let image_id = flag_val(args, "--id").unwrap_or_else(|| slugify_id(&name));
+    let oem = flag_val(args, "--oem").unwrap_or_else(|| "auto".into());
+    let platform = flag_val(args, "--platform").unwrap_or_else(|| "qcom-sm8750".into());
+    let model = flag_val(args, "--model").unwrap_or_default();
+    let hardware_sku = flag_val(args, "--hw-sku").unwrap_or_default();
+    let soc_sku = flag_val(args, "--soc-sku").unwrap_or_default();
+    let android_version: u32 = flag_val(args, "--android")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(17);
+
+    let images_root = root.join("images");
+    fs::create_dir_all(&images_root)?;
+    let meta = import_firmware_archive(
+        &images_root,
+        ImportOptions {
+            archive_path: archive,
+            image_id,
+            name,
+            oem,
+            platform,
+            model,
+            hardware_sku,
+            soc_sku,
+            android_version,
+        },
+    )?;
+    println!(
+        "[OK] Installed base image '{}' (oem={}, disk={:.2} GiB)",
+        meta.id,
+        meta.oem,
+        meta.base_disk_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
+    Ok(())
+}
+
+fn cmd_images_delete(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <image_id> required"))?;
+    let force = has_flag(args, "--force");
+    let dependents: Vec<String> = load_all_instances(root)
+        .into_iter()
+        .filter(|i| i.image_id == id)
+        .map(|i| i.id)
+        .collect();
+    if !dependents.is_empty() && !force {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "cannot delete base image '{}': still used by instance(s): {}",
+                id,
+                dependents.join(", ")
+            ),
+        ));
+    }
+    let img_dir = root.join("images").join(&id);
+    if !img_dir.exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("image '{id}' not found")));
+    }
+    fs::remove_dir_all(&img_dir)?;
+    println!("[OK] Deleted base image '{id}'");
+    Ok(())
+}
+
+fn cmd_instances_list(root: &Path, json: bool) -> io::Result<()> {
+    let images = load_all_images(root);
+    let instances = load_all_instances(root);
+    let active = running_instance_id(root);
+
+    let summaries: Vec<InstanceSummary> = instances
+        .into_iter()
+        .map(|meta| {
+            let inst_dir = root.join("instances").join(&meta.id);
+            let overlay = inst_dir.join("lun0_overlay.scow");
+            let img = images.iter().find(|im| im.id == meta.image_id);
+            let running = active.as_deref() == Some(meta.id.as_str());
+            InstanceSummary {
+                image_name: img.map(|i| i.name.clone()).unwrap_or_else(|| meta.image_id.clone()),
+                image_model: img.map(|i| i.model.clone()).unwrap_or_default(),
+                android_version: img.map(|i| i.android_version).unwrap_or(17),
+                width: img.map(|i| i.width).unwrap_or(1080),
+                height: img.map(|i| i.height).unwrap_or(2340),
+                refresh_hz: img.map(|i| i.refresh_hz).unwrap_or(120),
+                overlay_disk_bytes: sparse_disk_bytes(&overlay),
+                overlay_logical_bytes: read_cow_logical_bytes(&overlay),
+                ready: overlay.is_file() && img.is_some(),
+                running,
+                meta,
+            }
+        })
+        .collect();
+
+    if json {
+        let out = serde_json::json!({ "instances": summaries });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else if summaries.is_empty() {
+        println!("No VM containers created yet under {}/instances.", root.display());
+    } else {
+        for s in &summaries {
+            println!(
+                "{:<22} name={:<20} image={:<24} storage={:>3} GiB (used {:.1} MiB) serial={} running={}",
+                s.meta.id,
+                s.meta.name,
+                s.meta.image_id,
+                s.meta.storage_gb,
+                s.overlay_disk_bytes as f64 / (1024.0 * 1024.0),
+                s.meta.serial,
+                s.running
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
+    let image_id = flag_val(args, "--image")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--image <image_id> required"))?;
+    let name = flag_val(args, "--name")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--name <label> required"))?;
+    let storage_gb: u32 = flag_val(args, "--storage-gb")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let vcpus: u32 = flag_val(args, "--vcpus")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let thermal_profile = flag_val(args, "--thermal").unwrap_or_else(|| "auto".into());
+    let strongbox_mode = flag_val(args, "--strongbox").unwrap_or_else(|| "emu-keybox".into());
+    let keybox_path = flag_val(args, "--keybox").unwrap_or_default();
+
+    let img_dir = root.join("images").join(&image_id);
+    let img_raw = fs::read_to_string(img_dir.join("image.json")).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("base image '{image_id}' is not installed"),
+        )
+    })?;
+    let img_meta: BaseImageMeta = serde_json::from_str(&img_raw).map_err(io::Error::other)?;
+
+    let existing = load_all_instances(root);
+    let base_slug = flag_val(args, "--id").unwrap_or_else(|| slugify_id(&name));
+    let mut inst_id = base_slug.clone();
+    let mut suffix = 2u32;
+    while root.join("instances").join(&inst_id).exists() {
+        inst_id = format!("{base_slug}-{suffix}");
+        suffix += 1;
+    }
+
+    // Unique deterministic identity seed never colliding with existing containers
+    let max_seed = existing.iter().map(|i| i.identity_seed).max().unwrap_or(0);
+    let identity_seed = max_seed + 1;
+    let serial = derive_serial(identity_seed, &img_meta.oem);
+
+    let inst_dir = root.join("instances").join(&inst_id);
+    fs::create_dir_all(&inst_dir)?;
+    let overlay_path = inst_dir.join("lun0_overlay.scow");
+
+    let (logical, userdata) = create_instance_overlay(
+        &img_dir.join("base_lun0.img"),
+        &overlay_path,
+        &inst_id,
+        &serial,
+        storage_gb,
+        &img_meta.oem_partitions,
+    )?;
+
+    let meta = InstanceMeta {
+        id: inst_id.clone(),
+        name: name.clone(),
+        image_id,
+        oem: img_meta.oem,
+        platform: img_meta.platform,
+        storage_gb,
+        identity_seed,
+        serial: serial.clone(),
+        vcpus,
+        thermal_profile,
+        strongbox_mode,
+        keybox_path,
+        created_epoch_secs: now_epoch_secs(),
+    };
+    fs::write(
+        inst_dir.join("instance.json"),
+        serde_json::to_string_pretty(&meta).map_err(io::Error::other)?,
+    )?;
+
+    println!(
+        "[OK] Created container '{}' (name='{}', serial={}, logical={:.1} GiB, userdata={:.1} GiB, sparse={:.2} MiB)",
+        inst_id,
+        name,
+        serial,
+        logical as f64 / (1024.0 * 1024.0 * 1024.0),
+        userdata as f64 / (1024.0 * 1024.0 * 1024.0),
+        sparse_disk_bytes(&overlay_path) as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
+fn cmd_instances_resize(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    let new_gb: u32 = flag_val(args, "--storage-gb")
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--storage-gb <N> required"))?;
+
+    if running_instance_id(root).as_deref() == Some(id.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot resize container '{id}' while it is running"),
+        ));
+    }
+
+    let inst_dir = root.join("instances").join(&id);
+    let meta_path = inst_dir.join("instance.json");
+    let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
+        .map_err(io::Error::other)?;
+    let overlay_path = inst_dir.join("lun0_overlay.scow");
+    let logical = resize_instance_overlay(&overlay_path, &id, new_gb)?;
+    meta.storage_gb = new_gb;
+    fs::write(&meta_path, serde_json::to_string_pretty(&meta).map_err(io::Error::other)?)?;
+    println!(
+        "[OK] Resized container '{}' to {} GiB (logical={:.1} GiB, sparse={:.2} MiB)",
+        id,
+        new_gb,
+        logical as f64 / (1024.0 * 1024.0 * 1024.0),
+        sparse_disk_bytes(&overlay_path) as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
+fn cmd_instances_reset(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    if running_instance_id(root).as_deref() == Some(id.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot factory-reset container '{id}' while it is running"),
+        ));
+    }
+    let inst_dir = root.join("instances").join(&id);
+    let meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(inst_dir.join("instance.json"))?)
+        .map_err(io::Error::other)?;
+    let img_dir = root.join("images").join(&meta.image_id);
+    let img_meta: BaseImageMeta =
+        serde_json::from_str(&fs::read_to_string(img_dir.join("image.json"))?)
+            .map_err(io::Error::other)?;
+
+    let overlay_path = inst_dir.join("lun0_overlay.scow");
+    create_instance_overlay(
+        &img_dir.join("base_lun0.img"),
+        &overlay_path,
+        &meta.id,
+        &meta.serial,
+        meta.storage_gb,
+        &img_meta.oem_partitions,
+    )?;
+    println!("[OK] Factory-reset container '{id}' (serial={} preserved)", meta.serial);
+    Ok(())
+}
+
+fn cmd_instances_delete(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    if running_instance_id(root).as_deref() == Some(id.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot delete container '{id}' while it is running"),
+        ));
+    }
+    let inst_dir = root.join("instances").join(&id);
+    if !inst_dir.exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("container '{id}' not found")));
+    }
+    fs::remove_dir_all(&inst_dir)?;
+    println!("[OK] Deleted container '{id}' (shared base image untouched)");
+    Ok(())
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.is_empty() || raw_args[0] == "-h" || raw_args[0] == "--help" {
+        usage();
+        return;
+    }
+
+    let mut idx = 0usize;
+    let mut root = PathBuf::from(DEFAULT_ROOT);
+    if raw_args.get(idx).map(String::as_str) == Some("--root") {
+        if let Some(p) = raw_args.get(idx + 1) {
+            root = PathBuf::from(p);
+            idx += 2;
+        }
+    }
+
+    let group = raw_args.get(idx).map(String::as_str).unwrap_or("");
+    let action = raw_args.get(idx + 1).map(String::as_str).unwrap_or("");
+    let rest = if idx + 2 <= raw_args.len() {
+        &raw_args[idx + 2..]
+    } else {
+        &[]
+    };
+
+    let res = match (group, action) {
+        ("images", "list") => cmd_images_list(&root, has_flag(rest, "--json")),
+        ("images", "adopt-legacy") => cmd_images_adopt_legacy(&root, rest),
+        ("images", "import") => cmd_images_import(&root, rest),
+        ("images", "delete") => cmd_images_delete(&root, rest),
+        ("instances", "list") => cmd_instances_list(&root, has_flag(rest, "--json")),
+        ("instances", "create") => cmd_instances_create(&root, rest),
+        ("instances", "resize") => cmd_instances_resize(&root, rest),
+        ("instances", "reset") => cmd_instances_reset(&root, rest),
+        ("instances", "delete") => cmd_instances_delete(&root, rest),
+        _ => {
+            usage();
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(e) = res {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(1);
+    }
+}

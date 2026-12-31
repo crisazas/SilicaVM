@@ -416,14 +416,25 @@ pub fn active_platform() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Minimum GICv3 SPI index allocated to SilicaVM native platform devices.
+/// Skipping low SPIs (`0..47`) prevents IRQ-type collisions with Gunyah RM's
+/// auto-generated `rm-rpc` / `gh_dbl` edge-triggered doorbells when stock OEM
+/// kernels load `gh_dbl.ko` / `gh_rm_drv.ko` in parallel with `ufs-qcom.ko`.
+const MIN_SILICAVM_SPI: u32 = 48;
+
 fn allocate_level_spi(
     irq_chip: &mut dyn IrqChip,
     system_allocator: &mut SystemAllocator,
     label: &str,
 ) -> Result<(u32, IrqLevelEvent), String> {
-    let spi = system_allocator
+    let mut spi = system_allocator
         .allocate_irq()
         .ok_or_else(|| format!("silicavm: failed to allocate GICv3 SPI for {label}"))?;
+    while spi < MIN_SILICAVM_SPI {
+        spi = system_allocator
+            .allocate_irq()
+            .ok_or_else(|| format!("silicavm: failed to allocate high GICv3 SPI for {label}"))?;
+    }
     let evt = IrqLevelEvent::new()
         .map_err(|e| format!("silicavm: failed to create IrqLevelEvent for {label}: {e}"))?;
     let source = IrqEventSource {
@@ -516,17 +527,39 @@ pub fn register_platform_devices(
             if let Ok(lun0_path) = std::env::var("SILICAVM_UFS_LUN0") {
                 let p = lun0_path.trim();
                 if !p.is_empty() {
-                    let ro = std::env::var("SILICAVM_UFS_LUN0_RO")
-                        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                        .unwrap_or(false);
-                    let lun0 = UfsLun::open_file(0, Path::new(p), ro)
-                        .map_err(|e| format!("failed to open SILICAVM_UFS_LUN0 '{p}': {e}"))?;
-                    base::info!(
-                        "SilicaVM: attached UFS 4.0 LUN 0 '{}' ({} blocks x 4096 B, ro={})",
-                        p,
-                        lun0.num_blocks(),
-                        ro
-                    );
+                    let overlay_path = std::env::var("SILICAVM_UFS_LUN0_OVERLAY")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let lun0 = if let Some(ref ovl) = overlay_path {
+                        let lun = UfsLun::open_overlay(0, Path::new(p), Path::new(ovl)).map_err(
+                            |e| {
+                                format!(
+                                    "failed to open UFS LUN0 overlay '{ovl}' over base '{p}': {e}"
+                                )
+                            },
+                        )?;
+                        base::info!(
+                            "SilicaVM: attached UFS 4.0 LUN 0 CoW overlay '{}' over read-only base '{}' ({} blocks x 4096 B)",
+                            ovl,
+                            p,
+                            lun.num_blocks()
+                        );
+                        lun
+                    } else {
+                        let ro = std::env::var("SILICAVM_UFS_LUN0_RO")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
+                        let lun = UfsLun::open_file(0, Path::new(p), ro)
+                            .map_err(|e| format!("failed to open SILICAVM_UFS_LUN0 '{p}': {e}"))?;
+                        base::info!(
+                            "SilicaVM: attached UFS 4.0 LUN 0 '{}' ({} blocks x 4096 B, ro={})",
+                            p,
+                            lun.num_blocks(),
+                            ro
+                        );
+                        lun
+                    };
                     ufs.attach_lun(lun0);
                 }
             }

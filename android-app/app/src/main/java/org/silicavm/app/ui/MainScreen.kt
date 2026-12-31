@@ -2,6 +2,10 @@
 package org.silicavm.app.ui
 
 import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,21 +24,29 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -70,7 +82,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import org.silicavm.app.BuildConfig
 import org.silicavm.app.R
-import org.silicavm.app.model.GuestProfile
+import org.silicavm.app.model.BaseImageInfo
+import org.silicavm.app.model.ContainerInstance
 import org.silicavm.app.model.HostStatus
 import org.silicavm.app.model.ReleaseUpdateInfo
 import org.silicavm.app.model.ReturnMode
@@ -78,10 +91,57 @@ import org.silicavm.app.model.ThermalProfile
 import org.silicavm.app.model.UpdateUiState
 import org.silicavm.app.runtime.RuntimeBridge
 import org.silicavm.app.updater.GitHubUpdater
+import java.util.Locale
 
 private const val PREFS_NAME = "silicavm_prefs"
 private const val KEY_GITHUB_REPO = "github_repo"
 private const val KEY_AUTO_CHECK = "auto_check_updates"
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 B"
+    val kib = 1024.0
+    val mib = kib * 1024.0
+    val gib = mib * 1024.0
+    return when {
+        bytes >= gib -> String.format(Locale.US, "%.2f GiB", bytes / gib)
+        bytes >= mib -> String.format(Locale.US, "%.1f MiB", bytes / mib)
+        bytes >= kib -> String.format(Locale.US, "%.0f KiB", bytes / kib)
+        else -> "$bytes B"
+    }
+}
+
+private fun resolveDocumentUriToPath(context: Context, uri: Uri): String? {
+    if (uri.scheme == "file") return uri.path
+    return try {
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            val docId = DocumentsContract.getDocumentId(uri)
+            when (uri.authority) {
+                "com.android.externalstorage.documents" -> {
+                    val split = docId.split(":")
+                    if (split.size >= 2) {
+                        val type = split[0]
+                        val rel = split[1]
+                        if (type.equals("primary", ignoreCase = true)) {
+                            "/storage/emulated/0/$rel"
+                        } else {
+                            "/storage/$type/$rel"
+                        }
+                    } else null
+                }
+                "com.android.providers.downloads.documents" -> {
+                    if (docId.startsWith("raw:")) docId.removePrefix("raw:")
+                    else if (docId.startsWith("msf:")) null
+                    else null
+                }
+                else -> null
+            }
+        } else {
+            null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,13 +155,28 @@ fun MainScreen() {
     var selectedTab by remember { mutableIntStateOf(0) }
     var hostStatus by remember { mutableStateOf(HostStatus()) }
     var hostError by remember { mutableStateOf<String?>(null) }
-    var profiles by remember { mutableStateOf<List<GuestProfile>>(emptyList()) }
-    var selectedGuestId by remember { mutableStateOf("sony-xperia-1-vii-stock") }
+    var baseImages by remember { mutableStateOf<List<BaseImageInfo>>(emptyList()) }
+    var instances by remember { mutableStateOf<List<ContainerInstance>>(emptyList()) }
+    var selectedInstanceId by remember { mutableStateOf("") }
+
     var vcpus by remember { mutableIntStateOf(8) }
     var thermal by remember { mutableStateOf(ThermalProfile.AUTO) }
     var returnMode by remember { mutableStateOf(ReturnMode.REBOOT) }
     var lastConsoleOutput by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
+
+    // Container dialog states
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var resizeTarget by remember { mutableStateOf<ContainerInstance?>(null) }
+    var resetTarget by remember { mutableStateOf<ContainerInstance?>(null) }
+    var deleteContainerTarget by remember { mutableStateOf<ContainerInstance?>(null) }
+    var deleteImageTarget by remember { mutableStateOf<BaseImageInfo?>(null) }
+
+    // On-device firmware installer state
+    var archivePathInput by remember { mutableStateOf("") }
+    var imageNameInput by remember { mutableStateOf("") }
+    var imageOemInput by remember { mutableStateOf("auto") }
+    var installProgress by remember { mutableStateOf<Pair<Int, String>?>(null) }
 
     var githubRepo by remember {
         mutableStateOf(prefs.getString(KEY_GITHUB_REPO, BuildConfig.GITHUB_REPO) ?: BuildConfig.GITHUB_REPO)
@@ -112,15 +187,32 @@ fun MainScreen() {
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
     var bannerDismissed by remember { mutableStateOf(false) }
 
+    val firmwarePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val resolved = resolveDocumentUriToPath(context, uri)
+            if (resolved != null) {
+                archivePathInput = resolved
+                if (imageNameInput.isBlank()) {
+                    imageNameInput = resolved.substringAfterLast('/').substringBeforeLast('.')
+                }
+            } else {
+                lastConsoleOutput = "Selected URI ($uri) could not be mapped to a direct filesystem path; enter /storage/emulated/0/... manually."
+            }
+        }
+    }
+
     fun refreshAll() {
         scope.launch {
             isBusy = true
             val (status, err) = bridge.fetchHostStatus()
             hostStatus = status
             hostError = err
-            profiles = bridge.fetchGuestProfiles()
-            if (profiles.none { it.id == selectedGuestId } && profiles.isNotEmpty()) {
-                selectedGuestId = profiles.first().id
+            baseImages = bridge.fetchBaseImages()
+            instances = bridge.fetchInstances()
+            if (instances.none { it.id == selectedInstanceId } && instances.isNotEmpty()) {
+                selectedInstanceId = instances.first().id
             }
             isBusy = false
         }
@@ -197,8 +289,9 @@ fun MainScreen() {
                     Column {
                         Text(
                             text = when (selectedTab) {
-                                0 -> stringResource(R.string.guests_header_title)
-                                1 -> stringResource(R.string.host_header_title)
+                                0 -> stringResource(R.string.containers_header_title)
+                                1 -> stringResource(R.string.images_header_title)
+                                2 -> stringResource(R.string.host_header_title)
                                 else -> stringResource(R.string.settings_header_title)
                             }
                         )
@@ -220,23 +313,39 @@ fun MainScreen() {
                 scrollBehavior = scrollBehavior,
             )
         },
+        floatingActionButton = {
+            if (selectedTab == 0 && hostStatus.rootActive && hostStatus.ctlStaged) {
+                ExtendedFloatingActionButton(
+                    onClick = { showCreateDialog = true },
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                    text = { Text(stringResource(R.string.action_new_container)) },
+                    shape = RoundedCornerShape(20.dp),
+                )
+            }
+        },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Rounded.Smartphone, contentDescription = null) },
-                    label = { Text(stringResource(R.string.nav_guests)) },
+                    label = { Text(stringResource(R.string.nav_containers)) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Rounded.Memory, contentDescription = null) },
-                    label = { Text(stringResource(R.string.nav_host)) },
+                    icon = { Icon(Icons.Rounded.Layers, contentDescription = null) },
+                    label = { Text(stringResource(R.string.nav_images)) },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Rounded.Memory, contentDescription = null) },
+                    label = { Text(stringResource(R.string.nav_host)) },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                     label = { Text(stringResource(R.string.nav_settings)) },
                 )
@@ -260,17 +369,20 @@ fun MainScreen() {
             )
 
             when (selectedTab) {
-                0 -> GuestsTab(
-                    profiles = profiles,
-                    selectedGuestId = selectedGuestId,
+                0 -> ContainersTab(
+                    instances = instances,
+                    selectedInstanceId = selectedInstanceId,
                     hostStatus = hostStatus,
                     vcpus = vcpus,
                     thermal = thermal,
                     returnMode = returnMode,
-                    onSelectGuest = { selectedGuestId = it },
+                    onSelectInstance = { selectedInstanceId = it },
                     onVcpusChange = { vcpus = it },
                     onThermalChange = { thermal = it },
                     onReturnModeChange = { returnMode = it },
+                    onResizeClick = { resizeTarget = it },
+                    onResetClick = { resetTarget = it },
+                    onDeleteClick = { deleteContainerTarget = it },
                     onSmokeTest = {
                         scope.launch {
                             isBusy = true
@@ -278,7 +390,7 @@ fun MainScreen() {
                             lastConsoleOutput = listOf(res.stdout, res.stderr)
                                 .filter { it.isNotBlank() }
                                 .joinToString("\n")
-                            selectedTab = 2
+                            selectedTab = 3
                             isBusy = false
                         }
                     },
@@ -286,9 +398,9 @@ fun MainScreen() {
                         scope.launch {
                             isBusy = true
                             val res = if (hostStatus.vmRunning) {
-                                bridge.stopGuest()
+                                bridge.stopVm()
                             } else {
-                                bridge.startGuest(selectedGuestId, vcpus, thermal, returnMode)
+                                bridge.startInstance(selectedInstanceId, vcpus, thermal, returnMode)
                             }
                             lastConsoleOutput = listOf(res.stdout, res.stderr)
                                 .filter { it.isNotBlank() }
@@ -297,7 +409,42 @@ fun MainScreen() {
                         }
                     },
                 )
-                1 -> HostTab(
+                1 -> ImagesTab(
+                    images = baseImages,
+                    hostStatus = hostStatus,
+                    archivePath = archivePathInput,
+                    displayName = imageNameInput,
+                    oem = imageOemInput,
+                    installProgress = installProgress,
+                    onArchivePathChange = { archivePathInput = it },
+                    onDisplayNameChange = { imageNameInput = it },
+                    onOemChange = { imageOemInput = it },
+                    onPickArchive = { firmwarePicker.launch(arrayOf("*/*")) },
+                    onInstallArchive = {
+                        scope.launch {
+                            isBusy = true
+                            installProgress = 1 to "Starting native ARM64 unpacker..."
+                            val res = bridge.importFirmwareImage(
+                                archivePath = archivePathInput.trim(),
+                                displayName = imageNameInput.trim(),
+                                oem = imageOemInput,
+                                androidVersion = 17,
+                                onProgress = { pct, msg -> installProgress = pct to msg },
+                            )
+                            installProgress = null
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            if (res.exitCode == 0) {
+                                archivePathInput = ""
+                                imageNameInput = ""
+                            }
+                            refreshAll()
+                        }
+                    },
+                    onDeleteImage = { deleteImageTarget = it },
+                )
+                2 -> HostTab(
                     hostStatus = hostStatus,
                     hostError = hostError,
                     onLoadModules = {
@@ -340,6 +487,276 @@ fun MainScreen() {
             }
         }
     }
+
+    // Create Container Dialog
+    if (showCreateDialog) {
+        CreateContainerDialog(
+            images = baseImages,
+            onDismiss = { showCreateDialog = false },
+            onCreate = { imageId, name, storageGb, strongbox ->
+                showCreateDialog = false
+                scope.launch {
+                    isBusy = true
+                    val res = bridge.createContainer(imageId, name, storageGb, vcpus, thermal, strongbox)
+                    lastConsoleOutput = listOf(res.stdout, res.stderr)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    refreshAll()
+                }
+            },
+        )
+    }
+
+    // Resize Container Dialog
+    resizeTarget?.let { target ->
+        ResizeContainerDialog(
+            instance = target,
+            onDismiss = { resizeTarget = null },
+            onConfirm = { newGb ->
+                resizeTarget = null
+                scope.launch {
+                    isBusy = true
+                    val res = bridge.resizeContainer(target.id, newGb)
+                    lastConsoleOutput = listOf(res.stdout, res.stderr)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    refreshAll()
+                }
+            },
+        )
+    }
+
+    // Factory Reset Confirmation Dialog
+    resetTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { resetTarget = null },
+            title = { Text(stringResource(R.string.container_reset_title)) },
+            text = { Text(stringResource(R.string.container_reset_body, target.name, target.serial)) },
+            confirmButton = {
+                Button(onClick = {
+                    resetTarget = null
+                    scope.launch {
+                        isBusy = true
+                        val res = bridge.resetContainer(target.id)
+                        lastConsoleOutput = listOf(res.stdout, res.stderr)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                        refreshAll()
+                    }
+                }) {
+                    Text(stringResource(R.string.action_reset))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetTarget = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    // Delete Container Confirmation Dialog
+    deleteContainerTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteContainerTarget = null },
+            title = { Text(stringResource(R.string.container_delete_title)) },
+            text = { Text(stringResource(R.string.container_delete_body, target.name)) },
+            confirmButton = {
+                Button(onClick = {
+                    deleteContainerTarget = null
+                    scope.launch {
+                        isBusy = true
+                        val res = bridge.deleteContainer(target.id)
+                        lastConsoleOutput = listOf(res.stdout, res.stderr)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                        refreshAll()
+                    }
+                }) {
+                    Text(stringResource(R.string.action_delete))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteContainerTarget = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    // Delete Base Image Confirmation Dialog
+    deleteImageTarget?.let { img ->
+        AlertDialog(
+            onDismissRequest = { deleteImageTarget = null },
+            title = { Text(stringResource(R.string.image_delete_title)) },
+            text = {
+                Text(
+                    if (img.instanceCount > 0) stringResource(R.string.image_delete_blocked)
+                    else stringResource(R.string.image_delete_body, img.name, formatBytes(img.baseDiskBytes))
+                )
+            },
+            confirmButton = {
+                if (img.instanceCount == 0) {
+                    Button(onClick = {
+                        deleteImageTarget = null
+                        scope.launch {
+                            isBusy = true
+                            val res = bridge.deleteBaseImage(img.id)
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            refreshAll()
+                        }
+                    }) {
+                        Text(stringResource(R.string.action_delete))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteImageTarget = null }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CreateContainerDialog(
+    images: List<BaseImageInfo>,
+    onDismiss: () -> Unit,
+    onCreate: (imageId: String, name: String, storageGb: Int, strongbox: String) -> Unit,
+) {
+    var chosenImageId by remember(images) { mutableStateOf(images.firstOrNull()?.id ?: "") }
+    var name by remember { mutableStateOf("") }
+    var storageGb by remember { mutableIntStateOf(64) }
+    var strongbox by remember { mutableStateOf("emu-keybox") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.container_dialog_new_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (images.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.container_no_images_hint),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text(stringResource(R.string.container_name_label)) },
+                        placeholder = { Text(stringResource(R.string.container_name_placeholder)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Text(
+                        text = stringResource(R.string.container_base_image_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        images.forEach { img ->
+                            FilterChip(
+                                selected = chosenImageId == img.id,
+                                onClick = { chosenImageId = img.id },
+                                label = { Text(img.name) },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.container_storage_size_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(32, 64, 128, 256).forEach { gb ->
+                            FilterChip(
+                                selected = storageGb == gb,
+                                onClick = { storageGb = gb },
+                                label = { Text("${gb}G") },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.container_strongbox_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("emu-keybox", "host-bridge").forEach { sb ->
+                            FilterChip(
+                                selected = strongbox == sb,
+                                onClick = { strongbox = sb },
+                                label = { Text(sb) },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreate(chosenImageId, name.ifBlank { "Container" }, storageGb, strongbox) },
+                enabled = images.isNotEmpty() && chosenImageId.isNotBlank(),
+            ) {
+                Text(stringResource(R.string.action_create))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
+private fun ResizeContainerDialog(
+    instance: ContainerInstance,
+    onDismiss: () -> Unit,
+    onConfirm: (Int) -> Unit,
+) {
+    val options = listOf(64, 96, 128, 192, 256, 512).filter { it > instance.storageGb }
+    var chosen by remember(instance) { mutableIntStateOf(options.firstOrNull() ?: (instance.storageGb + 32)) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.container_resize_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(R.string.container_resize_body, instance.storageGb),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    options.take(4).forEach { gb ->
+                        FilterChip(
+                            selected = chosen == gb,
+                            onClick = { chosen = gb },
+                            label = { Text("${gb}G") },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConfirm(chosen) }, enabled = chosen > instance.storageGb) {
+                Text(stringResource(R.string.action_resize))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
 }
 
 @Composable
@@ -426,36 +843,64 @@ private fun UpdateBanner(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun GuestsTab(
-    profiles: List<GuestProfile>,
-    selectedGuestId: String,
+private fun ContainersTab(
+    instances: List<ContainerInstance>,
+    selectedInstanceId: String,
     hostStatus: HostStatus,
     vcpus: Int,
     thermal: ThermalProfile,
     returnMode: ReturnMode,
-    onSelectGuest: (String) -> Unit,
+    onSelectInstance: (String) -> Unit,
     onVcpusChange: (Int) -> Unit,
     onThermalChange: (ThermalProfile) -> Unit,
     onReturnModeChange: (ReturnMode) -> Unit,
+    onResizeClick: (ContainerInstance) -> Unit,
+    onResetClick: (ContainerInstance) -> Unit,
+    onDeleteClick: (ContainerInstance) -> Unit,
     onSmokeTest: () -> Unit,
     onLaunchOrStop: () -> Unit,
 ) {
     LazyColumn(
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
             Text(
-                text = stringResource(R.string.guests_header_subtitle),
+                text = stringResource(R.string.containers_header_subtitle),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
-        items(profiles, key = { it.id }) { profile ->
-            val selected = profile.id == selectedGuestId
+        if (instances.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(28.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Text(
+                            text = stringResource(R.string.containers_empty_title),
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = stringResource(R.string.containers_empty_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        items(instances, key = { it.id }) { inst ->
+            val selected = inst.id == selectedInstanceId
             Card(
-                onClick = { onSelectGuest(profile.id) },
+                onClick = { onSelectInstance(inst.id) },
                 shape = RoundedCornerShape(28.dp),
                 colors = CardDefaults.cardColors(
                     containerColor = if (selected) {
@@ -472,11 +917,24 @@ private fun GuestsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = profile.marketingName,
-                            style = MaterialTheme.typography.titleLarge,
-                            modifier = Modifier.weight(1f),
-                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = inst.name,
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.container_detail_line,
+                                    inst.imageName,
+                                    inst.androidVersion,
+                                    inst.width,
+                                    inst.height,
+                                    inst.refreshHz,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (selected) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
@@ -486,72 +944,72 @@ private fun GuestsTab(
                         }
                     }
 
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(
                         text = stringResource(
-                            R.string.guest_detail_line,
-                            profile.androidVersion,
-                            profile.model,
-                            profile.width,
-                            profile.height,
-                            profile.refreshHz,
+                            R.string.container_storage_line,
+                            formatBytes(inst.overlayDiskBytes),
+                            inst.storageGb,
                         ),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = stringResource(
-                            R.string.guest_strongbox_line,
-                            profile.strongboxMode,
-                            profile.gpuBackend,
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontWeight = FontWeight.Medium,
                     )
 
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        if (profile.status == "mvp-primary") {
-                            AssistChip(
-                                onClick = {},
-                                label = { Text(stringResource(R.string.guest_badge_mvp)) },
-                            )
-                        }
                         AssistChip(
                             onClick = {},
-                            label = {
-                                Text(
-                                    stringResource(
-                                        if (profile.sameSiliconGpu) R.string.guest_badge_same_silicon
-                                        else R.string.guest_badge_cross_gpu
-                                    )
-                                )
-                            },
+                            label = { Text(stringResource(R.string.container_serial_chip, inst.serial)) },
                         )
-                        if (profile.stockUntouched) {
-                            AssistChip(
-                                onClick = {},
-                                label = { Text(stringResource(R.string.guest_badge_stock)) },
+                        AssistChip(
+                            onClick = {},
+                            label = { Text(stringResource(R.string.container_oem_chip, inst.oem.uppercase())) },
+                        )
+                        AssistChip(
+                            onClick = {},
+                            label = { Text(stringResource(R.string.container_strongbox_chip, inst.strongboxMode)) },
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = { onResizeClick(inst) },
+                            enabled = !inst.running,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Storage, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_resize))
+                        }
+                        OutlinedButton(
+                            onClick = { onResetClick(inst) },
+                            enabled = !inst.running,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_reset))
+                        }
+                        IconButton(
+                            onClick = { onDeleteClick(inst) },
+                            enabled = !inst.running,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = stringResource(R.string.action_delete),
+                                tint = MaterialTheme.colorScheme.error,
                             )
                         }
                     }
-
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = stringResource(
-                            if (profile.firmwareLocked) R.string.guest_fw_verified
-                            else R.string.guest_fw_pending
-                        ),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (profile.firmwareLocked) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
                 }
             }
         }
@@ -671,6 +1129,7 @@ private fun GuestsTab(
                     ) {
                         Button(
                             onClick = onLaunchOrStop,
+                            enabled = hostStatus.vmRunning || selectedInstanceId.isNotBlank(),
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(18.dp),
                         ) {
@@ -696,6 +1155,208 @@ private fun GuestsTab(
                             Text(stringResource(R.string.action_smoke_test))
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ImagesTab(
+    images: List<BaseImageInfo>,
+    hostStatus: HostStatus,
+    archivePath: String,
+    displayName: String,
+    oem: String,
+    installProgress: Pair<Int, String>?,
+    onArchivePathChange: (String) -> Unit,
+    onDisplayNameChange: (String) -> Unit,
+    onOemChange: (String) -> Unit,
+    onPickArchive: () -> Unit,
+    onInstallArchive: () -> Unit,
+    onDeleteImage: (BaseImageInfo) -> Unit,
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        item {
+            Text(
+                text = stringResource(R.string.images_header_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // On-Device Zero-to-Ready Firmware Installer Card
+        item {
+            Card(
+                shape = RoundedCornerShape(28.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = stringResource(R.string.images_install_card_title),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = stringResource(R.string.images_install_card_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(12.dp))
+
+                    OutlinedTextField(
+                        value = archivePath,
+                        onValueChange = onArchivePathChange,
+                        label = { Text(stringResource(R.string.images_archive_path_label)) },
+                        placeholder = { Text(stringResource(R.string.images_archive_path_hint)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = onDisplayNameChange,
+                        label = { Text(stringResource(R.string.images_display_name_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(R.string.images_oem_label),
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            "auto" to R.string.images_oem_auto,
+                            "sony" to R.string.images_oem_sony,
+                            "samsung" to R.string.images_oem_samsung,
+                            "generic" to R.string.images_oem_generic,
+                        ).forEach { (key, res) ->
+                            FilterChip(
+                                selected = oem == key,
+                                onClick = { onOemChange(key) },
+                                label = { Text(stringResource(res)) },
+                            )
+                        }
+                    }
+
+                    if (installProgress != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = stringResource(
+                                R.string.images_installing_progress,
+                                installProgress.first,
+                                installProgress.second,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { installProgress.first / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onPickArchive,
+                            enabled = installProgress == null,
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.action_pick_firmware))
+                        }
+                        Button(
+                            onClick = onInstallArchive,
+                            enabled = hostStatus.rootActive && hostStatus.ctlStaged &&
+                                archivePath.isNotBlank() && installProgress == null,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(16.dp),
+                        ) {
+                            Text(stringResource(R.string.action_install))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (images.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(28.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(20.dp)) {
+                        Text(stringResource(R.string.images_empty_title), style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = stringResource(R.string.images_empty_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        items(images, key = { it.id }) { img ->
+            Card(
+                shape = RoundedCornerShape(28.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = img.name, style = MaterialTheme.typography.titleLarge)
+                            Text(
+                                text = stringResource(
+                                    R.string.image_detail_line,
+                                    img.oem.uppercase(),
+                                    img.model,
+                                    img.androidVersion,
+                                    img.hardwareSku.ifBlank { img.socSku.ifBlank { "-" } },
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        IconButton(onClick = { onDeleteImage(img) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Delete,
+                                contentDescription = stringResource(R.string.action_delete),
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = stringResource(
+                            R.string.image_usage_line,
+                            formatBytes(img.baseDiskBytes),
+                            img.instanceCount,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
         }
@@ -776,6 +1437,10 @@ private fun HostTab(
                     stringResource(if (hostStatus.kgslReady) R.string.state_ready else R.string.state_missing),
                 )
                 KeyValueRow(stringResource(R.string.host_row_crosvm), hostStatus.crosvmVersion)
+                KeyValueRow(
+                    stringResource(R.string.host_row_ctl),
+                    stringResource(if (hostStatus.ctlStaged) R.string.state_ready else R.string.state_missing),
+                )
             }
         }
 

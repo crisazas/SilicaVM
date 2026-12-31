@@ -3,14 +3,15 @@ package org.silicavm.app.runtime
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import org.silicavm.app.BuildConfig
-import org.silicavm.app.model.GuestProfile
+import org.silicavm.app.model.BaseImageInfo
+import org.silicavm.app.model.ContainerInstance
 import org.silicavm.app.model.HostMemory
 import org.silicavm.app.model.HostModules
 import org.silicavm.app.model.HostStatus
 import org.silicavm.app.model.ReturnMode
 import org.silicavm.app.model.ThermalProfile
-import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 
@@ -23,6 +24,8 @@ data class CommandResult(
 class RuntimeBridge(
     private val stageDir: String = BuildConfig.STAGE_DIR,
 ) {
+    private fun shellQuote(arg: String): String = "'${arg.replace("'", "'\"'\"'")}'"
+
     private suspend fun execSu(command: String): CommandResult = withContext(Dispatchers.IO) {
         try {
             val proc = ProcessBuilder("su", "-c", command).start()
@@ -30,6 +33,30 @@ class RuntimeBridge(
             val stderr = BufferedReader(InputStreamReader(proc.errorStream)).use { it.readText() }
             val code = proc.waitFor()
             CommandResult(code, stdout.trim(), stderr.trim())
+        } catch (e: Exception) {
+            CommandResult(-1, "", e.message ?: "su execution failed")
+        }
+    }
+
+    private suspend fun execSuStreaming(
+        command: String,
+        onLine: (String) -> Unit,
+    ): CommandResult = withContext(Dispatchers.IO) {
+        try {
+            val proc = ProcessBuilder("su", "-c", command)
+                .redirectErrorStream(true)
+                .start()
+            val all = StringBuilder()
+            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    val text = line!!
+                    all.appendLine(text)
+                    onLine(text)
+                }
+            }
+            val code = proc.waitFor()
+            CommandResult(code, all.toString().trim(), "")
         } catch (e: Exception) {
             CommandResult(-1, "", e.message ?: "su execution failed")
         }
@@ -57,8 +84,10 @@ class RuntimeBridge(
                 gunyahReady = root.optBoolean("gunyah_ready", false),
                 kgslReady = root.optBoolean("kgsl_ready", false),
                 crosvmStaged = root.optBoolean("crosvm_staged", false),
+                ctlStaged = root.optBoolean("ctl_staged", false),
                 crosvmVersion = root.optString("crosvm_version", "not-staged"),
                 vmRunning = root.optBoolean("vm_running", false),
+                activeInstance = root.optString("active_instance", ""),
                 ksuHugepageInstalled = root.optBoolean("ksu_hugepage_installed", false),
                 ksuHugepageStaged = root.optBoolean("ksu_hugepage_staged", false),
                 modules = HostModules(
@@ -86,45 +115,137 @@ class RuntimeBridge(
         }
     }
 
-    suspend fun fetchGuestProfiles(): List<GuestProfile> {
-        val res = execSu("cat $stageDir/profiles-catalog.json")
-        if (res.exitCode == 0 && res.stdout.isNotBlank()) {
-            try {
-                val root = JSONObject(res.stdout)
-                val arr = root.getJSONArray("profiles")
-                val list = mutableListOf<GuestProfile>()
+    suspend fun fetchBaseImages(): List<BaseImageInfo> {
+        val res = execSu("$stageDir/runtime.sh images list --json")
+        if (res.exitCode != 0 || res.stdout.isBlank()) return emptyList()
+        return try {
+            val arr = JSONObject(res.stdout).optJSONArray("images") ?: return emptyList()
+            buildList {
                 for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val disp = obj.optJSONObject("display") ?: JSONObject()
-                    list.add(
-                        GuestProfile(
-                            id = obj.getString("id"),
-                            marketingName = obj.getString("marketing_name"),
-                            oem = obj.optString("oem", ""),
-                            model = obj.optString("model", ""),
-                            codename = obj.optString("codename", ""),
-                            androidVersion = obj.optInt("android_version", 15),
-                            platform = obj.optString("platform", "qcom-sm8750"),
-                            status = obj.optString("status", "planned"),
-                            stockUntouched = obj.optBoolean("stock_untouched", true),
-                            width = disp.optInt("width", 1080),
-                            height = disp.optInt("height", 2340),
-                            refreshHz = disp.optInt("refresh_hz", 120),
-                            strongboxMode = obj.optString("strongbox_mode", "emu-keybox"),
-                            firmwareLocked = obj.optBoolean("firmware_locked", false),
-                            sameSiliconGpu = obj.optBoolean("same_silicon_gpu", true),
-                            gpuBackend = obj.optString("gpu_backend", "adreno-kgsl-proxy"),
-                            recommendedRamMb = obj.optInt("recommended_ram_mb", 6144),
+                    val o = arr.getJSONObject(i)
+                    add(
+                        BaseImageInfo(
+                            id = o.getString("id"),
+                            name = o.optString("name", o.getString("id")),
+                            oem = o.optString("oem", "generic"),
+                            platform = o.optString("platform", "qcom-sm8750"),
+                            model = o.optString("model", "Unknown"),
+                            socSku = o.optString("soc_sku", ""),
+                            hardwareSku = o.optString("hardware_sku", ""),
+                            androidVersion = o.optInt("android_version", 17),
+                            width = o.optInt("width", 1080),
+                            height = o.optInt("height", 2340),
+                            refreshHz = o.optInt("refresh_hz", 120),
+                            baseLogicalBytes = o.optLong("base_logical_bytes", 0L),
+                            baseDiskBytes = o.optLong("base_disk_bytes", 0L),
+                            ready = o.optBoolean("ready", false),
+                            instanceCount = o.optInt("instance_count", 0),
                         )
                     )
                 }
-                if (list.isNotEmpty()) return list
-            } catch (_: Exception) {
-                // Fall back to built-in catalog below
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun fetchInstances(): List<ContainerInstance> {
+        val res = execSu("$stageDir/runtime.sh instances list --json")
+        if (res.exitCode != 0 || res.stdout.isBlank()) return emptyList()
+        return try {
+            val arr = JSONObject(res.stdout).optJSONArray("instances") ?: return emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        ContainerInstance(
+                            id = o.getString("id"),
+                            name = o.optString("name", o.getString("id")),
+                            imageId = o.optString("image_id", ""),
+                            imageName = o.optString("image_name", ""),
+                            imageModel = o.optString("image_model", ""),
+                            oem = o.optString("oem", "generic"),
+                            platform = o.optString("platform", "qcom-sm8750"),
+                            androidVersion = o.optInt("android_version", 17),
+                            width = o.optInt("width", 1080),
+                            height = o.optInt("height", 2340),
+                            refreshHz = o.optInt("refresh_hz", 120),
+                            storageGb = o.optInt("storage_gb", 64),
+                            identitySeed = o.optLong("identity_seed", 1L),
+                            serial = o.optString("serial", ""),
+                            vcpus = o.optInt("vcpus", 8),
+                            thermalProfile = o.optString("thermal_profile", "auto"),
+                            strongboxMode = o.optString("strongbox_mode", "emu-keybox"),
+                            overlayDiskBytes = o.optLong("overlay_disk_bytes", 0L),
+                            overlayLogicalBytes = o.optLong("overlay_logical_bytes", 0L),
+                            ready = o.optBoolean("ready", false),
+                            running = o.optBoolean("running", false),
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    suspend fun importFirmwareImage(
+        archivePath: String,
+        displayName: String,
+        oem: String,
+        androidVersion: Int,
+        onProgress: (Int, String) -> Unit,
+    ): CommandResult {
+        val cmd = buildString {
+            append("$stageDir/runtime.sh images import")
+            append(" --archive ").append(shellQuote(archivePath))
+            if (displayName.isNotBlank()) {
+                append(" --name ").append(shellQuote(displayName.trim()))
+            }
+            append(" --oem ").append(shellQuote(oem))
+            append(" --android ").append(androidVersion)
+        }
+        return execSuStreaming(cmd) { line ->
+            if (line.startsWith("PROGRESS ")) {
+                val rest = line.removePrefix("PROGRESS ").trim()
+                val sp = rest.indexOf(' ')
+                if (sp > 0) {
+                    val pct = rest.substring(0, sp).toIntOrNull() ?: 0
+                    val msg = rest.substring(sp + 1).trim()
+                    onProgress(pct.coerceIn(0, 100), msg)
+                }
             }
         }
-        return builtInFallbackProfiles()
     }
+
+    suspend fun deleteBaseImage(imageId: String): CommandResult =
+        execSu("$stageDir/runtime.sh images delete --id ${shellQuote(imageId)}")
+
+    suspend fun createContainer(
+        imageId: String,
+        name: String,
+        storageGb: Int,
+        vcpus: Int,
+        thermal: ThermalProfile,
+        strongboxMode: String,
+    ): CommandResult = execSu(
+        "$stageDir/runtime.sh instances create" +
+            " --image ${shellQuote(imageId)}" +
+            " --name ${shellQuote(name.trim())}" +
+            " --storage-gb $storageGb" +
+            " --vcpus $vcpus" +
+            " --thermal ${thermal.cliValue}" +
+            " --strongbox ${shellQuote(strongboxMode)}"
+    )
+
+    suspend fun resizeContainer(instanceId: String, newStorageGb: Int): CommandResult =
+        execSu("$stageDir/runtime.sh instances resize --id ${shellQuote(instanceId)} --storage-gb $newStorageGb")
+
+    suspend fun resetContainer(instanceId: String): CommandResult =
+        execSu("$stageDir/runtime.sh instances reset --id ${shellQuote(instanceId)}")
+
+    suspend fun deleteContainer(instanceId: String): CommandResult =
+        execSu("$stageDir/runtime.sh instances delete --id ${shellQuote(instanceId)}")
 
     suspend fun runSmokeTest(): CommandResult = execSu("$stageDir/runtime.sh smoke-test")
 
@@ -132,55 +253,14 @@ class RuntimeBridge(
 
     suspend fun installKsuHugepageModule(): CommandResult = execSu("$stageDir/runtime.sh install-ksu-hugepage")
 
-    suspend fun startGuest(
-        guestId: String,
+    suspend fun startInstance(
+        instanceId: String,
         vcpus: Int,
         thermal: ThermalProfile,
         returnMode: ReturnMode,
     ): CommandResult = execSu(
-        "$stageDir/runtime.sh start --guest $guestId --cpus $vcpus --thermal ${thermal.cliValue} --mode full --return-mode ${returnMode.cliValue}"
+        "$stageDir/runtime.sh start --instance ${shellQuote(instanceId)} --cpus $vcpus --thermal ${thermal.cliValue} --mode full --return-mode ${returnMode.cliValue}"
     )
 
-    suspend fun stopGuest(): CommandResult = execSu("$stageDir/runtime.sh stop")
-
-    private fun builtInFallbackProfiles(): List<GuestProfile> = listOf(
-        GuestProfile(
-            id = "sony-xperia-1-vii-stock",
-            marketingName = "Sony Xperia 1 VII (Stock Untouched)",
-            oem = "sony",
-            model = "XQ-FS54",
-            codename = "pdx256",
-            androidVersion = 15,
-            platform = "qcom-sm8750",
-            status = "mvp-primary",
-            stockUntouched = true,
-            width = 1080,
-            height = 2340,
-            refreshHz = 120,
-            strongboxMode = "emu-keybox",
-            firmwareLocked = false,
-            sameSiliconGpu = true,
-            gpuBackend = "adreno-kgsl-proxy",
-            recommendedRamMb = 6144,
-        ),
-        GuestProfile(
-            id = "samsung-s25-stock",
-            marketingName = "Samsung Galaxy S25 (Stock Untouched)",
-            oem = "samsung",
-            model = "SM-S931B",
-            codename = "pa1q",
-            androidVersion = 16,
-            platform = "qcom-sm8750",
-            status = "mvp-secondary",
-            stockUntouched = true,
-            width = 1080,
-            height = 2340,
-            refreshHz = 120,
-            strongboxMode = "emu-keybox",
-            firmwareLocked = false,
-            sameSiliconGpu = true,
-            gpuBackend = "adreno-kgsl-proxy",
-            recommendedRamMb = 6144,
-        ),
-    )
+    suspend fun stopVm(): CommandResult = execSu("$stageDir/runtime.sh stop")
 }

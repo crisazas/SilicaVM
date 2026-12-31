@@ -136,13 +136,36 @@ Every host, guest platform, and guest profile is declared in TOML and validated 
 
 ---
 
-## 7. On-Device Control Plane (`android-app/`)
+## 7. Multi-Instance Containers & On-Device Control Plane (`tools/silicavm-ctl/` + `android-app/`)
 
-To launch, configure, and monitor VMs directly from the phone without a PC, the repository includes an Android companion app under `android-app/` built with **Kotlin + Jetpack Compose + Material 3 Expressive**:
+To manage multiple isolated VMs (same OEM image or different OEM images such as Sony Xperia 1 VII and Samsung Galaxy S25 One UI) and install new OEM firmware directly from the phone without a PC, SilicaVM separates **immutable shared base images** from **per-container CoW instances**:
 
-- **Zero-logic duplication**: Reads the exact same host/guest metadata format generated at staging time; delegates privileged Gunyah lifecycle operations (`ram-harvest`, `crosvm`, sentinel, return-to-host) to the standalone root helper scripts/binaries in `staging.device_dir`.
-- **Core screens**:
-  1. **VM Library**: Adaptive cards for staged guest profiles (`Sony Xperia 1 VII`, `Samsung S25`, etc.) showing SoC match badge (`Same-Silicon Adreno 830`), RAM allocation, StrongBox mode, and firmware SHA-256 verification status.
-  2. **Pre-Flight & Live Telemetry**: Checks root (`KernelSU`/`dfroot`), `/dev/gunyah`, loaded GKI modules (`gh_hugepage_reserve`, `gunyah_host_share`, `udmabuf`), available 2 MiB hugepage pool, and battery/thermal headroom before switching.
-  3. **Launch & Safe Return Controls**: 1-tap launch, configurable RAM/CPU/thermal profiles (`auto`/`cool`/`max`), return mode selector (`reboot` / `soft-reboot` / `fast`), and `Vol+ + Vol-` hardware exit chord status.
-  4. **Stealth & Integrity Audit Log**: Displays last session logs and `audit-stealth` results.
+```text
+/data/local/tmp/silicavm/
+├── images/<image_id>/               # Shared read-only OEM ROM (never mutated by VMs)
+│   ├── image.json                   # OEM, platform, VINTF soc_sku/hardware_sku, boot_devices, OEM partitions
+│   ├── kernel
+│   ├── initrd_bootconfig.img        # Combined vendor + init_boot ramdisk + Linux #BOOTCONFIG trailer
+│   ├── avb_cmdline.txt              # Authentic AVB 2.0 digest & size from vbmeta*.img
+│   └── base_lun0.img                # Sparse 4K-sector UEFI GPT UFS LUN 0 image
+└── instances/<instance_id>/         # Isolated VM container (~2–4 MiB initial sparse footprint)
+    ├── instance.json                # Name, image_id, storage_gb, unique identity_seed/serial, vCPUs, StrongBox
+    └── lun0_overlay.scow            # SilicaCoW v1 4K-block sparse CoW overlay (32–512 GiB logical)
+```
+
+### `SilicaCoW` v1 Sparse 4K Overlay Engine
+- **Format**: 4 KiB header (`"SLICACOW"`, v1, `4096 B` block size, `virtual_blocks`, `bitmap_offset`, `data_offset`), followed by a 1-bit-per-LBA allocation bitmap and a sparse data region (`ftruncate`).
+- **Zero base-image duplication**: Base read-only partitions (`super`, `vbmeta*`, `boot`, `modem`, `dsp`, etc.) stay at their exact original LBAs in `base_lun0.img`. Only modified 4 KiB blocks, the per-instance GPT, OEM writable partitions (`TA` v3 / `appslog` / `diag` / `LTALabel` for Sony; `efs` / `sec_efs` for Samsung), and `userdata` writes live inside `lun0_overlay.scow`.
+- **Non-destructive storage expansion**: `silicavm-ctl instances resize` migrates only allocated 4K blocks into a larger sparse `SilicaCoW` layout and expands the GPT `userdata` entry so Android's `fstab` `resize` grows F2FS automatically on next boot.
+- **Per-OEM isolation**: All OEM- and device-specific differences (`soc_sku`, `hardware_sku`, `boot_devices`, `bootdevice`, `oem_partitions`, `extra_cmdline`, display geometry) are encapsulated in `images/<id>/image.json`, so adding or booting a new OEM image never affects existing containers.
+
+### Native On-Device CLI (`tools/silicavm-ctl/`)
+- Cross-compiled standalone Rust binary for `aarch64-linux-android` (`~660 KiB`, zero Python dependency on Android).
+- Streams Sony SIN v4/v5 `.zip`/`.ftf` archives (including Sony `0xCAC5` raw LZ4 sparse chunks) and Samsung Odin `.zip`/`.tar`/`.tar.md5` (`*.img.lz4` + Android sparse) directly on-device into sparse `base_lun0.img` + `kernel` + `initrd_bootconfig.img` + `avb_cmdline.txt`, emitting live `PROGRESS <pct> <msg>` lines for the UI.
+
+### Android Companion App (`android-app/`, `org.silicavm.app`)
+Built with **Kotlin + Jetpack Compose + Material 3 Expressive** (English base `res/values/strings.xml`, multi-language ready):
+1. **Containers**: Create, launch, stop, resize (`32–512 GiB`), factory-reset, or delete isolated VM containers; shows real sparse on-disk usage vs logical allocation and unique synthetic serial per container. Always uses **Auto-Max Gunyah RAM** (no manual RAM slider).
+2. **Base Images & On-Device Installer**: Pick `.zip`/`.ftf`/`.tar.md5` firmware archives on-device, watch live native unpacking progress, inspect shared disk usage & dependent container counts.
+3. **Host Telemetry**: Live pre-flight check of root (`KernelSU`/`dfroot`), `/dev/gunyah`, `/dev/kgsl-3d0`, `crosvm`, `silicavm-ctl`, GKI modules (`gh_hugepage_reserve`, `gunyah_host_share`, `gh_unmovable`, `udmabuf`), 2 MiB hugepage pool, and battery temperature.
+4. **Settings & Self-Updater**: GitHub Releases SHA-256 verified APK updater + live command output console.
