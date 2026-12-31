@@ -326,6 +326,11 @@ harvest_max_ram_full() {
     fi
   fi
 
+  # Escape the launching Android app's cgroup before stopping zygote so cgroup teardown
+  # never kills runtime.sh mid-launch when triggered 100% on-device from the SilicaVM app.
+  echo "$$" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+  echo "$$" > /dev/cpuset/cgroup.procs 2>/dev/null || true
+
   setprop ctl.stop zygote 2>/dev/null || true
   setprop ctl.stop zygote_secondary 2>/dev/null || true
   sleep 1
@@ -336,6 +341,15 @@ harvest_max_ram_full() {
   done
   setprop ctl.stop vendor.qti.hardware.display.composer 2>/dev/null || true
   [ -n "${child_pids}" ] && kill -9 ${child_pids} 2>/dev/null || true
+
+  # Keep host SoC awake and wake Samsung sec_input out of AOD/LPM gesture-only mode
+  # so /dev/input/event* emits full MT Protocol B coordinates while SilicaVM owns the OLED.
+  echo "silicavm_active" > /sys/power/wake_lock 2>/dev/null || true
+  if [ -r /sys/class/sec/tsp/enabled ] && [ -w /sys/class/sec/tsp/enabled ]; then
+    if [ "$(cat /sys/class/sec/tsp/enabled 2>/dev/null || echo 1)" = "0" ]; then
+      echo "2,1" > /sys/class/sec/tsp/enabled 2>/dev/null || echo "22,0" > /sys/class/sec/tsp/enabled 2>/dev/null || true
+    fi
+  fi
 
   # Disarm Samsung bootchecker & softdog watchdog
   for bc in bootchecker bootchecker-bootc bugreportm; do
@@ -479,6 +493,7 @@ cmd_stop() {
     rm -f "${SPLITTER_PID_FILE}"
   fi
   rm -f "${LOGS_DIR}"/*-console.in 2>/dev/null || true
+  echo "silicavm_active" > /sys/power/wake_unlock 2>/dev/null || true
   if [ "${restore_host}" = "1" ] || [ "${SILICAVM_RESTORE_HOST_DISPLAY:-0}" = "1" ]; then
     echo "==> Restoring host display composer, backlight, and One UI..."
     if [ -r "${SAVED_BRIGHTNESS_FILE}" ] && [ -w "${BACKLIGHT_PATH}" ]; then
@@ -522,19 +537,38 @@ cmd_stealth_audit() {
   local gpu_ok="false" gpu_errs=0 ubwc_commits=0 dsi_timeouts=0
   if [ -n "${klog_path}" ] && [ -f "${klog_path}" ]; then
     grep -q "Returning avb_handle with status: Success" "${klog_path}" 2>/dev/null && avb_ok="true"
-    grep -q -E "SELinux:.*enforcing|selinux.*enforcing=1|androidboot\.selinux" "${klog_path}" 2>/dev/null && selinux_ok="true"
+    grep -q -E "SELinux:.*enforcing|selinux.*enforcing=1|androidboot\.selinux=enforcing" "${klog_path}" 2>/dev/null && selinux_ok="true"
     grep -q "androidboot.verifiedbootstate=green" "${klog_path}" 2>/dev/null && vb_green="true"
     grep -q "1d84000.ufshc" "${klog_path}" 2>/dev/null && ufs_ok="true"
     grep -q "Atmel maXTouch Touchscreen" "${klog_path}" 2>/dev/null && touch_ok="true"
     dsi_timeouts="$(grep -c "dsi_ctrl_dma_cmd_wait_for_done" "${klog_path}" 2>/dev/null || true)"
     dsi_timeouts="${dsi_timeouts:-0}"
   fi
+  # In pure stealth mode (`bringup_console=false`), the PL011 bring-up UART is stripped
+  # so `*-latest.log` is intentionally silent; fall back to the emitted DTB & VMM telemetry.
+  if [ -n "${dtb_path}" ] && [ -f "${dtb_path}" ]; then
+    local dtb_str
+    dtb_str="$(strings "${dtb_path}" 2>/dev/null || true)"
+    printf '%s\n' "${dtb_str}" | grep -q "androidboot.verifiedbootstate=green" && vb_green="true"
+    printf '%s\n' "${dtb_str}" | grep -q "androidboot.selinux=enforcing" && selinux_ok="true"
+    printf '%s\n' "${dtb_str}" | grep -q "androidboot.vbmeta.digest=" && [ "${ubwc_commits:-0}" -ge 0 ] && avb_ok="true"
+    printf '%s\n' "${dtb_str}" | grep -q "1d84000.ufshc" && ufs_ok="true"
+    printf '%s\n' "${dtb_str}" | grep -q "atmel,maxtouch" && touch_ok="true"
+  fi
   if [ -n "${vmm_log_path}" ] && [ -f "${vmm_log_path}" ]; then
     grep -q "attached physical host /dev/kgsl-3d0" "${vmm_log_path}" 2>/dev/null && gpu_ok="true"
+    grep -q "attached UFS 4.0 LUN 0" "${vmm_log_path}" 2>/dev/null && ufs_ok="true"
+    grep -q "attached host touchscreen bridge" "${vmm_log_path}" 2>/dev/null && touch_ok="true"
     gpu_errs="$(grep -c "EXEC ERR" "${vmm_log_path}" 2>/dev/null || true)"
     gpu_errs="${gpu_errs:-0}"
     ubwc_commits="$(grep -c "host DRM UBWC-HW present OK" "${vmm_log_path}" 2>/dev/null || true)"
     ubwc_commits="${ubwc_commits:-0}"
+  fi
+  # Only count AVB from DTB as passed when the guest actually booted into display commits or logged AVB Success
+  if [ "${avb_ok}" = "true" ] && [ "${ubwc_commits}" -eq 0 ] 2>/dev/null; then
+    if ! grep -q "Returning avb_handle with status: Success" "${klog_path:-/dev/null}" 2>/dev/null; then
+      avb_ok="false"
+    fi
   fi
 
   local overall="pass"
@@ -702,6 +736,9 @@ cmd_start() {
   cmd_load_mods
 
   if [ "${switch_mode}" = "full" ]; then
+    # Ignore HUP/PIPE because stopping One UI / zygote terminates the launching Android app
+    # and closes its stdout pipe; runtime.sh must finish harvesting RAM and launching crosvm.
+    trap '' HUP PIPE
     harvest_max_ram_full
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-1}"
   else

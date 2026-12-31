@@ -4,12 +4,40 @@
 //! multitouch events (MT Protocol B) directly into `AtmelMxtTouch` over QUPv3 I2C
 //! with zero `virtio-input` exposure to the guest.
 
-use std::fs::File;
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::geni_i2c::{AtmelMxtTouch, TouchEventKind};
+
+const SEC_TSP_ENABLED_PATH: &str = "/sys/class/sec/tsp/enabled";
+
+/// Wake Samsung `sec_input` (`stm_ts_spi`) out of AOD/LPM gesture-only mode when host
+/// SurfaceFlinger/One UI has been stopped so `/dev/input/event*` emits full MT Protocol B
+/// coordinates (`DISPLAY_STATE_ON` = `2,1`, fallback `DISPLAY_STATE_FORCE_ON` = `22,0`).
+pub fn wake_host_touchscreen() -> bool {
+    let Ok(cur) = std::fs::read_to_string(SEC_TSP_ENABLED_PATH) else {
+        return false;
+    };
+    if cur.trim() == "1" {
+        return true;
+    }
+    for cmd in ["2,1\n", "22,0\n"] {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(SEC_TSP_ENABLED_PATH) {
+            if f.write_all(cmd.as_bytes()).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+                if let Ok(after) = std::fs::read_to_string(SEC_TSP_ENABLED_PATH) {
+                    if after.trim() == "1" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 const EV_SYN: u16 = 0x00;
 const EV_ABS: u16 = 0x03;
@@ -99,8 +127,23 @@ where
 {
     let (dev_path, dev_name) =
         discover_host_touchscreen().ok_or_else(|| "no host touchscreen evdev found".to_string())?;
+    let _ = wake_host_touchscreen();
     let mut file = File::open(&dev_path)
         .map_err(|e| format!("failed to open host touchscreen {dev_path}: {e}"))?;
+
+    // Keep Samsung `sec_input` out of AOD/LPM if host PM transitions while the VM owns the screen.
+    if std::path::Path::new(SEC_TSP_ENABLED_PATH).exists() {
+        let _ = std::thread::Builder::new()
+            .name("silicavm-tsp-keepalive".to_string())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_secs(2));
+                if let Ok(cur) = std::fs::read_to_string(SEC_TSP_ENABLED_PATH) {
+                    if cur.trim() == "0" {
+                        let _ = wake_host_touchscreen();
+                    }
+                }
+            });
+    }
 
     let mut abs_x = InputAbsinfo::default();
     let mut abs_y = InputAbsinfo::default();

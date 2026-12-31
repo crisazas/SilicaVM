@@ -493,7 +493,7 @@ fn build_base_ufs_lun0(
 
     for &(src_key, gpt_name, min_bytes) in layout_spec {
         let maybe_file = parts.get(src_key);
-        let required_empty = matches!(src_key, "qmcs" | "spunvm" | "misc" | "metadata");
+        let required_empty = matches!(src_key, "qmcs" | "spunvm" | "misc" | "metadata" | "persist");
         if maybe_file.is_none() && !required_empty {
             continue;
         }

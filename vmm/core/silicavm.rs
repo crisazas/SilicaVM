@@ -2017,8 +2017,10 @@ pub fn register_platform_devices(
 
             let touch_model = Arc::new(std::sync::Mutex::new(AtmelMxtTouch::new(1080, 2340)));
             let tlmm_for_touch = Arc::clone(&tlmm_dev);
-            // SM8750 TLMM single-tile GPIO 13 INTR_STATUS register = 13 * 0x1000 + 0x0c
-            const TLMM_GPIO13_INTR_STATUS_IDX: usize = (13 * 0x1000 + 0x0c) / 4;
+            // SM8750 (`qcom,sun-tlmm` @ 0x0f00_0000) places GPIO 0 at REG_BASE = 0x0010_0000,
+            // so GPIO 13 INTR_STATUS (`sun_groups[13].intr_status_reg`) is 0x0010_0000 + 13*0x1000 + 0x0c.
+            const TLMM_SUN_REG_BASE: usize = 0x0010_0000;
+            const TLMM_GPIO13_INTR_STATUS_IDX: usize = (TLMM_SUN_REG_BASE + 13 * 0x1000 + 0x0c) / 4;
             match spawn_host_touch_bridge(Arc::clone(&touch_model), move || {
                 {
                     let mut tlmm = tlmm_for_touch.lock();
