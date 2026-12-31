@@ -5,6 +5,7 @@
 //! Shared across all `qcom-sm8750` guests (Sony Xperia 1 VII, Samsung Galaxy S25,
 //! Samsung Galaxy S25 Ultra, etc.).
 
+pub mod mink_qtee;
 pub mod qsee_smc;
 pub mod rpmh;
 pub mod smem;
@@ -14,6 +15,7 @@ pub mod uart;
 pub mod ufs_ice;
 pub mod ufs_phy;
 
+pub use mink_qtee::{MinkInvokeTrace, Sm8750MinkQtee};
 pub use qsee_smc::{
     IceSlotState, ShmBridgeEntry, Sm8750QseeSmc, Sm8750SmcMailboxBank, Sm8750SmcMailboxMmio,
     GENI_SMC_MAILBOX_OFFSET, SM8750_SMC_MAILBOX_BASE, SM8750_SMC_MAILBOX_SIZE,

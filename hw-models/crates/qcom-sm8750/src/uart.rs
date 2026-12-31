@@ -5,6 +5,7 @@
 
 use core_bus::{AccessWidth, MmioDevice, MmioRange, SmcResult};
 
+use crate::mink_qtee::MinkInvokeTrace;
 use crate::qsee_smc::{
     Sm8750SmcMailboxBank, GENI_SMC_MAILBOX_END, GENI_SMC_MAILBOX_OFFSET,
 };
@@ -45,6 +46,31 @@ impl Sm8750GeniUart {
 
     pub fn take_smc_log(&mut self) -> Vec<([u64; 4], SmcResult)> {
         self.smc_bank.take_recent_log()
+    }
+
+    pub fn take_mink_traces(&mut self) -> Vec<MinkInvokeTrace> {
+        self.smc_bank.take_mink_traces()
+    }
+
+    /// Write helper allowing the VMM (`crosvm`) to provide `GuestMemory` read/write
+    /// callbacks when a Gunyah SMC mailbox doorbell triggers a MINK QTEE invoke.
+    pub fn write_with_mem<R, W>(
+        &mut self,
+        offset: u64,
+        width: AccessWidth,
+        value: u64,
+        read_mem: R,
+        write_mem: W,
+    ) where
+        R: FnMut(u64, &mut [u8]) -> Result<(), String>,
+        W: FnMut(u64, &[u8]) -> Result<(), String>,
+    {
+        if (GENI_SMC_MAILBOX_OFFSET..GENI_SMC_MAILBOX_END).contains(&offset) {
+            self.smc_bank
+                .write_rel_with_mem(offset - GENI_SMC_MAILBOX_OFFSET, value, read_mem, write_mem);
+            return;
+        }
+        self.write(offset, width, value);
     }
 
     pub fn smc_total_calls(&self) -> u64 {

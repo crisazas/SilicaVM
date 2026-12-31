@@ -17,6 +17,8 @@
 use core_bus::{AccessWidth, MmioDevice, MmioRange, SmcHandler, SmcResult};
 use std::collections::BTreeMap;
 
+use crate::mink_qtee::{MinkInvokeTrace, Sm8750MinkQtee};
+
 /// Optional Gunyah stealth MMIO mailbox base (not exposed in `/proc/device-tree`).
 pub const SM8750_SMC_MAILBOX_BASE: u64 = 0x01f6_0000;
 pub const SM8750_SMC_MAILBOX_SIZE: u64 = 0x1000;
@@ -327,6 +329,7 @@ pub struct Sm8750SmcMailboxBank {
     slot_args: [[u64; 8]; SMC_MAILBOX_NUM_SLOTS],
     slot_res: [SmcResult; SMC_MAILBOX_NUM_SLOTS],
     inner: Sm8750QseeSmc,
+    mink: Sm8750MinkQtee,
     recent_log: Vec<([u64; 4], SmcResult)>,
 }
 
@@ -336,6 +339,7 @@ impl Default for Sm8750SmcMailboxBank {
             slot_args: [[0; 8]; SMC_MAILBOX_NUM_SLOTS],
             slot_res: [SmcResult::default(); SMC_MAILBOX_NUM_SLOTS],
             inner: Sm8750QseeSmc::default(),
+            mink: Sm8750MinkQtee::default(),
             recent_log: Vec::new(),
         }
     }
@@ -358,6 +362,24 @@ impl Sm8750SmcMailboxBank {
     }
 
     pub fn write_rel(&mut self, rel_offset: u64, value: u64) {
+        self.write_rel_with_mem(
+            rel_offset,
+            value,
+            |_pa, _dst| Err("no guest memory attached".to_string()),
+            |_pa, _src| Err("no guest memory attached".to_string()),
+        );
+    }
+
+    pub fn write_rel_with_mem<R, W>(
+        &mut self,
+        rel_offset: u64,
+        value: u64,
+        read_mem: R,
+        write_mem: W,
+    ) where
+        R: FnMut(u64, &mut [u8]) -> Result<(), String>,
+        W: FnMut(u64, &[u8]) -> Result<(), String>,
+    {
         let slot = (rel_offset / SMC_MAILBOX_SLOT_SIZE) as usize;
         let reg = rel_offset % SMC_MAILBOX_SLOT_SIZE;
         if slot >= SMC_MAILBOX_NUM_SLOTS || reg % 8 != 0 {
@@ -368,7 +390,23 @@ impl Sm8750SmcMailboxBank {
             self.slot_args[slot][arg_idx] = value;
             if arg_idx == 7 {
                 let args = self.slot_args[slot];
-                let res = self.inner.handle_smc(args);
+                let fid = args[0] as u32;
+                let owner = (fid >> 24) & 0x3f;
+                let res = if owner == ARM_SMCCC_OWNER_TRUSTED_OS {
+                    // Dispatch MINK / smcinvoke message directly over GuestMemory (`in_buf = args[2], len = args[3]`)
+                    let mink_rc = self
+                        .mink
+                        .handle_invoke_smc(args[2], args[3] as usize, read_mem, write_mem)
+                        .unwrap_or(0);
+                    SmcResult {
+                        x0: 0,                  // QCOM_SCM_SUCCESS
+                        x1: 0,                  // QCOM_SCM_RESPONSE_TYPE_RESULT (complete)
+                        x2: u64::from(mink_rc), // MINK Object_OK (0) or error
+                        x3: 0,
+                    }
+                } else {
+                    self.inner.handle_smc(args)
+                };
                 self.slot_res[slot] = res;
                 if self.recent_log.len() < 64 {
                     self.recent_log
@@ -380,6 +418,10 @@ impl Sm8750SmcMailboxBank {
 
     pub fn take_recent_log(&mut self) -> Vec<([u64; 4], SmcResult)> {
         std::mem::take(&mut self.recent_log)
+    }
+
+    pub fn take_mink_traces(&mut self) -> Vec<MinkInvokeTrace> {
+        self.mink.take_traces()
     }
 
     pub fn smc_handler(&self) -> &Sm8750QseeSmc {

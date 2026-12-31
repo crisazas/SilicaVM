@@ -87,6 +87,11 @@ impl BaseImageMeta {
                     size_mib: 1,
                     init: "empty".into(),
                 },
+                OemPartitionSpec {
+                    name: "ssd".into(),
+                    size_mib: 1,
+                    init: "empty".into(),
+                },
             ],
             "samsung" => vec![
                 OemPartitionSpec {
@@ -101,6 +106,11 @@ impl BaseImageMeta {
                 },
                 OemPartitionSpec {
                     name: "frp".into(),
+                    size_mib: 1,
+                    init: "empty".into(),
+                },
+                OemPartitionSpec {
+                    name: "ssd".into(),
                     size_mib: 1,
                     init: "empty".into(),
                 },

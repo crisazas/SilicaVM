@@ -78,6 +78,8 @@ const SM8750_UFSHC_BASE: u64 = 0x01d8_4000;
 /// `mcq_vs` (0x1da4000..0x1da4010), and `mcq_sqd` (0x1da5000..0x1da7000).
 const SM8750_UFS_AUX_BASE: u64 = 0x01d8_8000;
 const SM8750_UFS_AUX_SIZE: u64 = 0x0001_f000;
+const SM8750_MSM_IMEM_BASE: u64 = 0x1468_0000;
+const SM8750_MSM_IMEM_SIZE: u64 = 0x1000;
 
 /// Offset of `UTRLDBR` (UTP Transfer Request List Door Bell Register) in UFSHCI.
 const UFSHCI_REG_UTRLDBR: u64 = 0x58;
@@ -337,6 +339,7 @@ impl<D: MmioDevice> Suspendable for MmioDeviceAdapter<D> {
 /// bytes live to `SILICAVM_UART_LOG` (if configured) and `crosvm` logs.
 struct GeniUartAdapter {
     inner: Sm8750GeniUart,
+    mem: GuestMemory,
     log_file: Option<File>,
     line_buf: Vec<u8>,
     irq_evt: Option<IrqLevelEvent>,
@@ -344,7 +347,7 @@ struct GeniUartAdapter {
 }
 
 impl GeniUartAdapter {
-    fn new(base: u64, irq_evt: Option<IrqLevelEvent>) -> Self {
+    fn new(base: u64, mem: GuestMemory, irq_evt: Option<IrqLevelEvent>) -> Self {
         let log_file = std::env::var("SILICAVM_UART_LOG").ok().and_then(|path| {
             OpenOptions::new()
                 .create(true)
@@ -355,10 +358,11 @@ impl GeniUartAdapter {
         });
         Self {
             inner: Sm8750GeniUart::new(base),
+            mem,
             log_file,
             line_buf: Vec::with_capacity(256),
             irq_evt,
-            smc_log_budget: 48,
+            smc_log_budget: 64,
         }
     }
 
@@ -372,6 +376,28 @@ impl GeniUartAdapter {
                 base::info!(
                     "[silicavm-smc] fid={:#010x} a1={:#x} a2={:#x} a3={:#x} -> x0={:#x} x1={:#x} x2={:#x}",
                     args[0], args[1], args[2], args[3], res.x0, res.x1, res.x2
+                );
+            }
+            for tr in self.inner.take_mink_traces() {
+                let hex_in: String = tr
+                    .in0_preview
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join("");
+                base::info!(
+                    "[silicavm-mink] cxt={:#x} ({}) op={:#x} counts={:#x} (bi={},bo={},oi={},oo={}) in0=[{}] -> handles={:?} rc={}",
+                    tr.cxt,
+                    tr.kind_desc,
+                    tr.op,
+                    tr.counts,
+                    tr.bi,
+                    tr.bo,
+                    tr.oi,
+                    tr.oo,
+                    hex_in,
+                    tr.allocated_handles,
+                    tr.result
                 );
             }
         }
@@ -414,8 +440,20 @@ impl BusDevice for GeniUartAdapter {
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
         let val = read_le_value(data);
-        self.inner
-            .write(info.offset, width_from_len(data.len()), val);
+        let mem = self.mem.clone();
+        self.inner.write_with_mem(
+            info.offset,
+            width_from_len(data.len()),
+            val,
+            |addr, dst| {
+                mem.read_exact_at_addr(dst, GuestAddress(addr))
+                    .map_err(|e| format!("MINK DMA read @ {addr:#x}: {e}"))
+            },
+            |addr, src| {
+                mem.write_all_at_addr(src, GuestAddress(addr))
+                    .map_err(|e| format!("MINK DMA write @ {addr:#x}: {e}"))
+            },
+        );
         self.drain_tx();
     }
 }
@@ -661,7 +699,7 @@ pub fn register_platform_devices(
                 allocate_level_spi(irq_chip, system_allocator, "sm8750-geni-uart")?;
             ALLOCATED_UART_SPI.store(uart_spi, Ordering::SeqCst);
 
-            let uart = GeniUartAdapter::new(SM8750_GENI_UART_BASE, Some(uart_evt));
+            let uart = GeniUartAdapter::new(SM8750_GENI_UART_BASE, mem.clone(), Some(uart_evt));
             let uart_range = uart.inner.mmio_range();
             mmio_bus
                 .insert(Arc::new(Mutex::new(uart)), uart_range.base, uart_range.size)
@@ -788,6 +826,17 @@ pub fn register_platform_devices(
                     tcsr_range.size,
                 )
                 .map_err(|e| format!("failed to insert sm8750-tcsr-mutex: {e}"))?;
+
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(ScratchMmioDevice::new(
+                        "sm8750-msm-imem",
+                        SM8750_MSM_IMEM_SIZE,
+                    ))),
+                    SM8750_MSM_IMEM_BASE,
+                    SM8750_MSM_IMEM_SIZE,
+                )
+                .map_err(|e| format!("failed to insert sm8750-msm-imem: {e}"))?;
 
             // Populate authentic SMEM v12 table (`soc_id=618`, `SM8750`) in reserved guest RAM
             let smem_seed: u64 = std::env::var("SILICAVM_SEED")

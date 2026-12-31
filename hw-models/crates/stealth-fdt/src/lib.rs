@@ -395,6 +395,10 @@ impl FdtBlob {
         const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
         const PHANDLE_UFS_REG_2P5: u32 = 0x5007;
         const PHANDLE_TCSR_MUTEX: u32 = 0x5008;
+        const PHANDLE_QSEECOM_MEM: u32 = 0x5009;
+        const PHANDLE_QSEECOM_TA_MEM: u32 = 0x500a;
+        const PHANDLE_DISPLAY_MEM: u32 = 0x500b;
+        const PHANDLE_QCOM_SCM: u32 = 0x500c;
 
         if self
             .root
@@ -430,6 +434,23 @@ impl FdtBlob {
                 smem.set_prop_u32_cells("hwlocks", &[PHANDLE_TCSR_MUTEX, 3]);
                 smem.properties.insert("no-map".to_string(), Vec::new());
                 resv.children.push(smem);
+            }
+            // Reusable shared-dma-pool CMA regions backing `/dev/dma_heap/qcom,{qseecom,qseecom-ta,display}`
+            for (name, size_bytes, ph) in [
+                ("qseecom_region", 0x0040_0000u32, PHANDLE_QSEECOM_MEM),
+                ("qseecom_ta_region", 0x0040_0000u32, PHANDLE_QSEECOM_TA_MEM),
+                ("display_region", 0x0080_0000u32, PHANDLE_DISPLAY_MEM),
+            ] {
+                if resv.child(name).is_none() {
+                    let mut pool = FdtNode::new(name);
+                    pool.set_prop_str("compatible", "shared-dma-pool");
+                    pool.set_prop_u32_cells("alloc-ranges", &[0, 0, 0, 0xffff_ffff]);
+                    pool.properties.insert("reusable".to_string(), Vec::new());
+                    pool.set_prop_u32_cells("alignment", &[0, 0x0040_0000]);
+                    pool.set_prop_u32_cells("size", &[0, size_bytes]);
+                    pool.set_prop_u32_cells("phandle", &[ph]);
+                    resv.children.push(pool);
+                }
             }
         }
 
@@ -501,7 +522,8 @@ impl FdtBlob {
             uart.set_prop_str("compatible", "qcom,geni-debug-uart");
             uart.set_prop_u64_cells("reg", &[0x00a9_c000, 0x4000]);
             if let Some(spi) = uart_spi {
-                uart.set_prop_u32_cells("interrupts", &[0, spi, 4]);
+                // Edge-rising (1) matches Gunyah's native doorbell IRQ type so gh_dbl.ko never collides
+                uart.set_prop_u32_cells("interrupts", &[0, spi, 1]);
             }
             uart.set_prop_str("status", "okay");
             soc.children.push(uart);
@@ -579,7 +601,8 @@ impl FdtBlob {
             ufs.set_prop_str("compatible", "qcom,ufshc");
             ufs.set_prop_u64_cells("reg", &[0x01d8_4000, 0x3000]);
             ufs.set_prop_str("reg-names", "ufs_mem");
-            ufs.set_prop_u32_cells("interrupts", &[0, ufs_spi.unwrap_or(0x109), 4]);
+            // Edge-rising (1) matches Gunyah's native doorbell IRQ type (eliminates gh_dbl.ko type-mismatch race)
+            ufs.set_prop_u32_cells("interrupts", &[0, ufs_spi.unwrap_or(0x109), 1]);
             ufs.set_prop_u32_cells("phys", &[PHANDLE_UFS_PHY]);
             ufs.set_prop_str("phy-names", "ufsphy");
             ufs.set_prop_u32_cells("#reset-cells", &[1]);
@@ -619,16 +642,44 @@ impl FdtBlob {
             gpu.set_prop_str("status", "okay");
             soc.children.push(gpu);
         }
+
+        if soc.child("qcom,msm-imem@14680000").is_none() {
+            let mut imem = FdtNode::new("qcom,msm-imem@14680000");
+            imem.set_prop_str("compatible", "qcom,msm-imem");
+            imem.set_prop_u64_cells("reg", &[0x1468_0000, 0x1000]);
+            imem.set_prop_str("status", "okay");
+            soc.children.push(imem);
+        }
+
+        if soc.child("qcom,dma-heaps").is_none() {
+            let mut heaps = FdtNode::new("qcom,dma-heaps");
+            heaps.set_prop_str("compatible", "qcom,dma-heaps");
+            for (node_name, heap_name, ph) in [
+                ("qcom,qseecom", "qcom,qseecom", PHANDLE_QSEECOM_MEM),
+                ("qcom,qseecom_ta", "qcom,qseecom-ta", PHANDLE_QSEECOM_TA_MEM),
+                ("qcom,display", "qcom,display", PHANDLE_DISPLAY_MEM),
+            ] {
+                let mut h = FdtNode::new(node_name);
+                h.set_prop_str("qcom,dma-heap-name", heap_name);
+                h.set_prop_u32_cells("qcom,dma-heap-type", &[2]);
+                h.set_prop_u32_cells("memory-region", &[ph]);
+                heaps.children.push(h);
+            }
+            soc.children.push(heaps);
+        }
+        let _ = PHANDLE_QCOM_SCM;
     }
 
     /// Inject authentic SM8750 `/firmware` QSEE/SCM nodes (`qcom_scm`, `qtee_shmbridge`,
     /// `qcom_smcinvoke`, `qcom_mem_object`) when the SMC backend (KVM EL2 trap or
     /// Gunyah SMC-to-MMIO bridge) is active.
     pub fn inject_qcom_sm8750_firmware_scm(&mut self) {
+        const PHANDLE_QCOM_SCM: u32 = 0x500c;
         let fw = self.root.ensure_child_mut("firmware");
         if fw.child("qcom_scm").is_none() {
             let mut scm = FdtNode::new("qcom_scm");
             scm.set_prop_str("compatible", "qcom,scm");
+            scm.set_prop_u32_cells("phandle", &[PHANDLE_QCOM_SCM]);
             fw.children.push(scm);
         }
         if fw.child("qtee_shmbridge").is_none() {

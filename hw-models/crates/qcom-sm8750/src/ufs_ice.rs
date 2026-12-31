@@ -145,6 +145,14 @@ const SCSI_WRITE_16: u8 = 0x8a;
 const SCSI_SYNCHRONIZE_CACHE_16: u8 = 0x91;
 const SCSI_SERVICE_ACTION_IN_16: u8 = 0x9e;
 const SCSI_REPORT_LUNS: u8 = 0xa0;
+const SCSI_SECURITY_PROTOCOL_IN: u8 = 0xa2;
+const SCSI_SECURITY_PROTOCOL_OUT: u8 = 0xb5;
+
+// UFS Well-Known Logical Unit IDs (JESD220)
+const UFS_WLUN_REPORT_LUNS: u8 = 0x81;
+const UFS_WLUN_BOOT: u8 = 0xb0;
+const UFS_WLUN_RPMB: u8 = 0xc4;
+const UFS_WLUN_UFS_DEVICE: u8 = 0xd0;
 
 // 32 transfer slots, 8 task management slots, 64-bit addressing, crypto supported (MCQ bit 30 = 0)
 const CAP_DEFAULT: u32 = (1 << 28) | (1 << 24) | (7 << 16) | 31;
@@ -493,6 +501,9 @@ pub struct Sm8750UfsIceStub {
     luns: Vec<UfsLun>,
     serial_str: String,
     flags: [bool; 32],
+    rpmb_write_counter: u32,
+    rpmb_blocks: std::collections::BTreeMap<u16, [u8; 256]>,
+    rpmb_last_resp: Vec<u8>,
 }
 
 impl Sm8750UfsIceStub {
@@ -524,6 +535,9 @@ impl Sm8750UfsIceStub {
             luns: Vec::new(),
             serial_str: "KIOXIA0000000001".to_string(),
             flags: [false; 32],
+            rpmb_write_counter: 0,
+            rpmb_blocks: std::collections::BTreeMap::new(),
+            rpmb_last_resp: vec![0u8; 512],
         }
     }
 
@@ -724,13 +738,13 @@ impl Sm8750UfsIceStub {
                 d[4] = 0x00; // bDeviceSubClass
                 d[5] = 0x00; // bProtocol
                 d[6] = self.luns.len().max(1) as u8; // bNumberLU
-                d[7] = 0x00; // bNumberWLU
+                d[7] = 0x04; // bNumberWLU (REPORT_LUNS, UFS_DEVICE, BOOT, RPMB)
                 d[8] = 0x01; // bBootEnable
                 d[9] = 0x01; // bDescrAccessEn
                 d[10] = 0x01; // bInitPowerMode (Active)
                 d[11] = 0x7f; // bHighPriorityLUN (none)
                 d[12] = 0x00; // bSecureRemovalType
-                d[13] = 0x00; // bSecurityLU
+                d[13] = 0x01; // bSecurityLU (RPMB enabled)
                 d[15] = 0x00; // bInitActiveICCLevel
                 d[16] = 0x04; // wSpecVersion = 0x0400 (UFS 4.0)
                 d[17] = 0x00;
@@ -746,6 +760,17 @@ impl Sm8750UfsIceStub {
                 d
             }
             QUERY_DESC_IDN_UNIT => {
+                if index == UFS_WLUN_RPMB {
+                    // JESD220 RPMB Unit Descriptor (35 bytes = 0x23)
+                    let mut d = vec![0u8; 0x23];
+                    d[0] = 0x23;
+                    d[1] = QUERY_DESC_IDN_UNIT;
+                    d[2] = UFS_WLUN_RPMB;
+                    d[3] = 0x01; // bLUEnable = enabled
+                    d[10] = 0x08; // bLogicalBlockSize = 2^8 = 256 B RPMB half-sector
+                    d[11..19].copy_from_slice(&16384u64.to_be_bytes()); // 4 MiB RPMB
+                    return d;
+                }
                 let mut d = vec![0u8; 0x2d];
                 d[0] = 0x2d; // bLength
                 d[1] = QUERY_DESC_IDN_UNIT;
@@ -775,9 +800,10 @@ impl Sm8750UfsIceStub {
                 d[13..17].copy_from_slice(&16384u32.to_be_bytes()); // dSegmentSize
                 d[21] = 0x0c; // bMinAddrBlockSize (4096)
                 d[22] = 0x0c; // bOptimalReadBlockSize
-                d[23] = 0x0c; // bOptimalWriteBlockSize
+                d[23] = 0x40; // bRPMB_ReadWriteSize (64 x 256 B = 16 KiB)
                 d[24] = 0x04; // bMaxInBufferSize
                 d[25] = 0x04; // bMaxOutBufferSize
+                d[44] = 0x20; // bRPMB_Region0_Size (32 x 128 KiB = 4 MiB)
                 d
             }
             QUERY_DESC_IDN_POWER => {
@@ -1064,14 +1090,80 @@ impl Sm8750UfsIceStub {
                 }
 
                 let mut inq = vec![0u8; 36];
-                inq[0] = 0x00; // Direct-access block device
+                let is_wlun = matches!(
+                    lun_id,
+                    UFS_WLUN_REPORT_LUNS | UFS_WLUN_BOOT | UFS_WLUN_RPMB | UFS_WLUN_UFS_DEVICE
+                );
+                inq[0] = if is_wlun { 0x1e } else { 0x00 }; // 0x1e = TYPE_WLUN, 0x00 = Direct-access block device
                 inq[2] = 0x06; // SPC-4
                 inq[3] = 0x02;
                 inq[4] = 31;
                 inq[8..16].copy_from_slice(b"KIOXIA  ");
-                inq[16..32].copy_from_slice(b"THGJFAT2T84BAIRB");
+                if lun_id == UFS_WLUN_RPMB {
+                    inq[16..32].copy_from_slice(b"RPMB            ");
+                } else {
+                    inq[16..32].copy_from_slice(b"THGJFAT2T84BAIRB");
+                }
                 inq[32..36].copy_from_slice(b"0100");
                 Ok(Self::scsi_ok(inq))
+            }
+
+            SCSI_SECURITY_PROTOCOL_OUT => {
+                // Minimal JEDEC RPMB 512-byte frame handler for W-LUN 0xC4 (`librpmb.so` / `qseecomd`)
+                if data_out.len() >= 512 {
+                    let req_type = u16::from_be_bytes([data_out[510], data_out[511]]);
+                    let addr = u16::from_be_bytes([data_out[504], data_out[505]]);
+                    let mut resp = vec![0u8; 512];
+                    match req_type {
+                        0x0001 => {
+                            // Auth Key Programming -> response 0x0100, result 0 (OK)
+                            resp[510..512].copy_from_slice(&0x0100u16.to_be_bytes());
+                        }
+                        0x0002 => {
+                            // Read Write Counter -> response 0x0200, counter, nonce echo
+                            resp[484..500].copy_from_slice(&data_out[484..500]);
+                            resp[500..504].copy_from_slice(&self.rpmb_write_counter.to_be_bytes());
+                            resp[510..512].copy_from_slice(&0x0200u16.to_be_bytes());
+                        }
+                        0x0003 => {
+                            // Authenticated Data Write -> store 256 B payload, increment counter
+                            let mut blk = [0u8; 256];
+                            blk.copy_from_slice(&data_out[228..484]);
+                            self.rpmb_blocks.insert(addr, blk);
+                            self.rpmb_write_counter = self.rpmb_write_counter.wrapping_add(1);
+                            resp[500..504].copy_from_slice(&self.rpmb_write_counter.to_be_bytes());
+                            resp[504..506].copy_from_slice(&addr.to_be_bytes());
+                            resp[510..512].copy_from_slice(&0x0300u16.to_be_bytes());
+                        }
+                        0x0004 => {
+                            // Authenticated Data Read -> return stored 256 B payload
+                            if let Some(blk) = self.rpmb_blocks.get(&addr) {
+                                resp[228..484].copy_from_slice(blk);
+                            }
+                            resp[484..500].copy_from_slice(&data_out[484..500]);
+                            resp[504..506].copy_from_slice(&addr.to_be_bytes());
+                            resp[506..508].copy_from_slice(&1u16.to_be_bytes());
+                            resp[510..512].copy_from_slice(&0x0400u16.to_be_bytes());
+                        }
+                        _ => {
+                            // 0x0005 Result Read: keep previous response frame intact
+                            if self.rpmb_last_resp.len() >= 512 {
+                                return Ok(Self::scsi_ok(Vec::new()));
+                            }
+                        }
+                    }
+                    self.rpmb_last_resp = resp;
+                }
+                Ok(Self::scsi_ok(Vec::new()))
+            }
+
+            SCSI_SECURITY_PROTOCOL_IN => {
+                let alloc_len = u32::from_be_bytes([cdb[6], cdb[7], cdb[8], cdb[9]]) as usize;
+                let n = alloc_len.clamp(512, 65536);
+                let mut out = vec![0u8; n];
+                let copy_n = self.rpmb_last_resp.len().min(n);
+                out[..copy_n].copy_from_slice(&self.rpmb_last_resp[..copy_n]);
+                Ok(Self::scsi_ok(out))
             }
 
             SCSI_MODE_SENSE_6 => {
