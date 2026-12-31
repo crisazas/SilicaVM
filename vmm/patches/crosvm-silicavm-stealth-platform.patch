@@ -8,15 +8,16 @@ AArch64 VM builder and FDT finalization step. Inactive unless
 
 --- a/aarch64/Cargo.toml
 +++ b/aarch64/Cargo.toml
-@@ -12,6 +12,7 @@
+@@ -12,6 +12,8 @@
  [dependencies]
  anyhow = "1"
++adreno-kgsl-proxy = { path = "../../../../hw-models/crates/adreno-kgsl-proxy" }
  arch = { path = "../arch" }
 +core-bus = { path = "../../../../hw-models/crates/core-bus" }
  cros_fdt = { path = "../cros_fdt" }
  devices = { path = "../devices" }
  gdbstub = { version = "0.7.0", optional = true }
-@@ -21,9 +22,12 @@
+@@ -21,9 +23,13 @@
  kernel_cmdline = { path = "../kernel_cmdline" }
  kernel_loader = { path = "../kernel_loader" }
  libc = "0.2"
@@ -24,6 +25,7 @@ AArch64 VM builder and FDT finalization step. Inactive unless
  rand = "0.8"
  remain = "0.2"
  resources = { path = "../resources" }
++security = { path = "../../../../hw-models/crates/security" }
 +snapshot = { workspace = true }
 +stealth-fdt = { path = "../../../../hw-models/crates/stealth-fdt" }
  swap = { path = "../swap" }

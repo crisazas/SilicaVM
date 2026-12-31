@@ -17,6 +17,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::Arc;
 
+use adreno_kgsl_proxy::mmio::SM8750_KGSL_MMIO_BASE;
+use adreno_kgsl_proxy::Adreno830MmioProxy;
 use core_bus::AccessWidth;
 use core_bus::MmioDevice;
 use devices::Bus;
@@ -29,6 +31,7 @@ use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750RpmhStub;
 use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
+use security::SyntheticIdentity;
 use snapshot::AnySnapshot;
 use stealth_fdt::FdtBlob;
 use stealth_fdt::StealthConfig;
@@ -251,14 +254,25 @@ pub fn register_platform_devices(mmio_bus: &Bus) -> Result<(), String> {
                 )
                 .map_err(|e| format!("failed to insert sm8750-ufs-ice: {e}"))?;
 
+            let gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
+            let gpu_range = gpu.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(gpu))),
+                    gpu_range.base,
+                    gpu_range.size,
+                )
+                .map_err(|e| format!("failed to insert adreno-830-kgsl-proxy: {e}"))?;
+
             base::info!(
                 "SilicaVM ({}): registered qcom-sm8750 native MMIO devices \
-                 (GENI UART {:#x}, RPMh {:#x}, TSENS {:#x}, UFSHCI {:#x})",
+                 (GENI UART {:#x}, RPMh {:#x}, TSENS {:#x}, UFSHCI {:#x}, Adreno830 {:#x})",
                 String::from_utf8_lossy(SILICAVM_BUILD_SIGNATURE).trim_end_matches('\0'),
                 uart_range.base,
                 rpmh_range.base,
                 thermal_range.base,
-                ufs_range.base
+                ufs_range.base,
+                gpu_range.base
             );
             Ok(())
         }
@@ -301,6 +315,18 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
     if let Ok(serial) = std::env::var("SILICAVM_SERIAL") {
         if !serial.trim().is_empty() {
             cfg.serial_number = serial.trim().to_string();
+        }
+    } else if let Ok(seed_str) = std::env::var("SILICAVM_SEED") {
+        if let Ok(seed) = seed_str.trim().parse::<u64>() {
+            let oem = std::env::var("SILICAVM_OEM").unwrap_or_else(|_| "sony".to_string());
+            let ident = SyntheticIdentity::from_seed(seed, &oem);
+            base::info!(
+                "SilicaVM: derived synthetic identity (oem={}, serial={}, wifi_mac={})",
+                oem,
+                ident.serial_number,
+                SyntheticIdentity::format_mac(ident.wifi_mac)
+            );
+            cfg.serial_number = ident.serial_number;
         }
     }
     if platform == "qcom-sm8750" {

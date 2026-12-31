@@ -34,7 +34,8 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 
 ## Phase 2 — Same-Silicon Adreno 830 GPU Proxy (`adreno-kgsl-proxy`) & Display
 - [x] Create `hw-models/crates/adreno-kgsl-proxy/` with Qualcomm `/dev/kgsl-3d0` UAPI definitions, Adreno 830v2 MMIO/GMU front-end (`RBBM_CHIP_ID = 0x43050a01`, `GMU_CM3_FW_INIT_RESULT`, CP ringbuffer), and PM4 Type-4/Type-7 shadow GPU VA rewriter & privileged-packet filter.
-- [ ] Attach `Adreno830MmioProxy` to `crosvm` (`0x03d00000`) and verify the guest's untouched `msm_kgsl` driver attaches cleanly and creates `/dev/kgsl-3d0`.
+- [x] Attach `Adreno830MmioProxy` (`0x03d00000`) and `security` (`SyntheticIdentity` + `EmuKeyboxStrongBox` / `HostBridgeStrongBox`) to `crosvm` (`vmm/core/silicavm.rs`) and verify live `RBBM_CHIP_ID` + `GMU_CM3_FW_INIT_RESULT` MMIO traps in hardware EL1 on Galaxy S25.
+- [ ] Verify the guest's untouched `msm_kgsl` driver attaches cleanly and creates `/dev/kgsl-3d0`.
 - [ ] Implement guest GPU page-table shadowing (`SMMU` / `CP_SMMU_TABLE_UPDATE` tracking) mapped to host `/dev/kgsl-3d0` buffer objects.
 - [ ] Forward user-mode **PM4 Indirect Buffers** (with native A8xx shader binaries untouched) to host `/dev/kgsl-3d0` and inject completion fences via GICv3 SPIs.
 - [ ] Connect emulated Qualcomm DPU/framebuffer scanout zero-copy to host **Qualcomm SDE KMS** (`1080×2340@120Hz` on S25).

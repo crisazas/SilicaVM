@@ -233,14 +233,13 @@ if [[ ! -f "${SHIM_OUT}" || "${CLEAN}" -eq 1 ]]; then
     "${SHIM_OUT}"
 fi
 
-# 5. Copy SilicaVM stealth bridge module and apply project-owned crosvm patches idempotently
+# 5. Reset upstream tracked files, copy SilicaVM stealth bridge, and apply patches cleanly
+git -C "${CROSVM_SRC}" checkout -- .
 cp -f "${SCRIPT_DIR}/core/silicavm.rs" "${CROSVM_SRC}/aarch64/src/silicavm.rs"
 for p in "${SCRIPT_DIR}/patches"/crosvm-*.patch; do
   [[ -f "${p}" ]] || continue
-  if ! patch -d "${CROSVM_SRC}" -sfRp1 --dry-run < "${p}" >/dev/null 2>&1; then
-    echo "==> Applying $(basename "${p}")"
-    patch -d "${CROSVM_SRC}" -tNp1 < "${p}"
-  fi
+  echo "==> Applying $(basename "${p}")"
+  patch -d "${CROSVM_SRC}" -tNp1 < "${p}"
 done
 
 # 6. Build crosvm for aarch64-linux-android

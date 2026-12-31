@@ -418,6 +418,14 @@ impl FdtBlob {
             ufs.set_prop_str("status", "okay");
             soc.children.push(ufs);
         }
+
+        if soc.child("qcom,kgsl-3d0@3d00000").is_none() {
+            let mut gpu = FdtNode::new("qcom,kgsl-3d0@3d00000");
+            gpu.set_prop_str("compatible", "qcom,kgsl-3d0");
+            gpu.set_prop_u64_cells("reg", &[0x03d0_0000, 0x10_0000]);
+            gpu.set_prop_str("status", "okay");
+            soc.children.push(gpu);
+        }
     }
 
     /// Strip all guest-visible nodes/properties containing forbidden virtualization

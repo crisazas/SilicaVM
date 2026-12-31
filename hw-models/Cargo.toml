@@ -5,6 +5,7 @@ members = [
     "crates/stealth-fdt",
     "crates/qcom-sm8750",
     "crates/adreno-kgsl-proxy",
+    "crates/security",
 ]
 
 [workspace.package]

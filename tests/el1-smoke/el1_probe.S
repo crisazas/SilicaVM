@@ -62,7 +62,23 @@ entry:
     cmp     w3, w4
     b.ne    fail_rpmh
 
-    // All hardware EL1 + SM8750 MMIO checks passed!
+    // 5. Probe Adreno 830 KGSL Proxy at 0x03d00000 (RBBM_CHIP_ID + GMU ready)
+    movz    x2, #0x0000
+    movk    x2, #0x03d0, lsl #16
+    ldr     w3, [x2, #0x10]         // REG_RBBM_CHIP_ID (0x0004 * 4)
+    movz    w4, #0x0a01
+    movk    w4, #0x4305, lsl #16    // ADRENO_830V2_CHIP_ID
+    cmp     w3, w4
+    b.ne    fail_gpu
+    movz    x2, #0xe070
+    movk    x2, #0x03d7, lsl #16    // REG_GMU_CM3_FW_INIT_RESULT (0x03d00000 + 0x1f81c*4)
+    ldr     w3, [x2]
+    movz    w4, #0xface
+    movk    w4, #0xbabe, lsl #16    // GMU_FW_INIT_PASS
+    cmp     w3, w4
+    b.ne    fail_gpu
+
+    // All hardware EL1 + SM8750 + Adreno 830 MMIO checks passed!
     adr     x5, msg_pass
     mov     w6, #18                 // len("SILICAVM_EL1_PASS\n")
     bl      geni_uart_write
@@ -88,6 +104,12 @@ fail_tsens:
 
 fail_rpmh:
     adr     x5, msg_fail_rpmh
+    mov     w6, #18
+    bl      geni_uart_write
+    b       shutdown
+
+fail_gpu:
+    adr     x5, msg_fail_gpu
     mov     w6, #18
     bl      geni_uart_write
 
@@ -140,3 +162,5 @@ msg_fail_tsens:
     .ascii  "SILICAVM_FAIL_TSEN\n"
 msg_fail_rpmh:
     .ascii  "SILICAVM_FAIL_RPM\n"
+msg_fail_gpu:
+    .ascii  "SILICAVM_FAIL_GPU\n"

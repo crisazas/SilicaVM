@@ -1,0 +1,9 @@
+[package]
+name = "security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TrustZone/KeyMint RootOfTrust, pluggable StrongBox (emu-keybox & host-bridge), and deterministic per-instance synthetic identity."
+
+[dependencies]
+core-bus = { path = "../core-bus" }

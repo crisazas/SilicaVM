@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Security, hardware attestation, and per-instance synthetic identity models for `SilicaVM`.
+//!
+//! Zero keyboxes, OEM certificates, or secrets are stored in this crate. All
+//! attestation credentials are loaded exclusively at runtime from user-provided
+//! gitignored files or proxied through a locked-bootloader host bridge.
+
+pub mod identity;
+pub mod keybox;
+pub mod strongbox;
+
+pub use identity::SyntheticIdentity;
+pub use keybox::{KeyboxAlgorithm, KeyboxEntry, ParsedKeybox};
+pub use strongbox::{
+    AttestationRequest, AttestationResponse, EmuKeyboxStrongBox, HostBridgeStrongBox,
+    RootOfTrust, StrongBoxProvider, VerifiedBootState,
+};

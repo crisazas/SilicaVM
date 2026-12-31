@@ -42,6 +42,8 @@ adb shell "su -c '
   ${STAGE_DIR}/runtime.sh load-mods
   rm -f ${STAGE_DIR}/logs/el1-smoke-uart.log ${STAGE_DIR}/logs/el1-smoke.dtb ${STAGE_DIR}/logs/el1-smoke-crosvm.log
   export SILICAVM_PLATFORM=qcom-sm8750
+  export SILICAVM_OEM=sony
+  export SILICAVM_SEED=1
   export SILICAVM_UART_LOG=${STAGE_DIR}/logs/el1-smoke-uart.log
   timeout 12 ${STAGE_DIR}/crosvm-android-arm64 run \
     --hypervisor gunyah \

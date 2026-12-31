@@ -21,5 +21,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "security"
+version = "0.1.0"
+dependencies = [
+ "core-bus",
+]
+
+[[package]]
 name = "stealth-fdt"
 version = "0.1.0"
