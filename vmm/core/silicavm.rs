@@ -34,6 +34,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Condvar;
+use std::sync::Weak;
 use std::time::Instant;
 
 use adreno_kgsl_proxy::mmio::SM8750_KGSL_MMIO_BASE;
@@ -55,17 +56,23 @@ use devices::IrqEdgeEvent;
 use devices::IrqEventSource;
 use devices::IrqLevelEvent;
 use devices::Suspendable;
+use qcom_sm8750::build_gpr_rd_done_v2;
+use qcom_sm8750::build_gpr_wr_done_v2;
 use qcom_sm8750::build_sm8750_cmd_db_image;
 use qcom_sm8750::build_sm8750_smem_image;
 use qcom_sm8750::spawn_host_button_bridge;
 use qcom_sm8750::spawn_host_touch_bridge;
 use qcom_sm8750::wake_host_touchscreen;
 use qcom_sm8750::AtmelMxtTouch;
+use qcom_sm8750::CaptureRequest;
 use qcom_sm8750::GeniDmaOp;
 use qcom_sm8750::GlinkQrtrSensorHub;
+use qcom_sm8750::GprAudioEvent;
+use qcom_sm8750::HostAudioBridge;
 use qcom_sm8750::HostButton;
 use qcom_sm8750::HostSensorBridge;
 use qcom_sm8750::HostSensorSample;
+use qcom_sm8750::PlaybackSubmission;
 use qcom_sm8750::Sm8750GeniI2c;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750Ipcc;
@@ -1406,7 +1413,10 @@ struct IpccGlinkAdapter {
     mem: GuestMemory,
     irq_evt: IrqLevelEvent,
     host_sensors: Option<HostSensorBridge>,
-    sensor_sample_log_budget: u32,
+    host_audio: Option<HostAudioBridge>,
+    self_weak: Option<Weak<Mutex<IpccGlinkAdapter>>>,
+    sensor_sample_log_counts: std::collections::HashMap<String, u8>,
+    audio_log_budget: u32,
     log_budget: u32,
 }
 
@@ -1418,7 +1428,10 @@ impl IpccGlinkAdapter {
             mem,
             irq_evt,
             host_sensors: None,
-            sensor_sample_log_budget: 16,
+            host_audio: None,
+            self_weak: None,
+            sensor_sample_log_counts: std::collections::HashMap::new(),
+            audio_log_budget: 16,
             log_budget: 24,
         }
     }
@@ -1427,21 +1440,12 @@ impl IpccGlinkAdapter {
         self.host_sensors = Some(bridge);
     }
 
-    /// Inject a live physical sample from host `AF_QIPCRTR` SSC into active guest
-    /// `sensors.qsh.so` subscriptions and ring the IPCC GLINK doorbell asynchronously.
-    fn inject_host_sensor_sample(&mut self, data_type: &str, sample: HostSensorSample) {
-        let queued = match &sample {
-            HostSensorSample::Std { values, status } => {
-                self.hub.push_host_sensor_sample(data_type, values, *status, None)
-            }
-            HostSensorSample::Proximity { near, raw_adc } => {
-                self.hub
-                    .push_host_sensor_sample(data_type, &[], 3, Some((*near, *raw_adc)))
-            }
-        };
-        if !queued {
-            return;
-        }
+    fn set_host_audio(&mut self, bridge: HostAudioBridge, self_weak: Weak<Mutex<IpccGlinkAdapter>>) {
+        self.host_audio = Some(bridge);
+        self.self_weak = Some(self_weak);
+    }
+
+    fn flush_async_rx(&mut self) -> bool {
         let mem = &self.mem;
         let wrote = self.hub.flush_rx_only(
             SM8750_ADSP_GLINK_DESC_PA,
@@ -1455,8 +1459,43 @@ impl IpccGlinkAdapter {
             if self.ipcc.has_pending_irq() {
                 let _ = self.irq_evt.trigger();
             }
-            if self.sensor_sample_log_budget > 0 {
-                self.sensor_sample_log_budget -= 1;
+        }
+        wrote
+    }
+
+    /// Push an asynchronously completed GPR audio packet onto `adsp_apps` and ring IPCC.
+    fn complete_gpr_packet(&mut self, rsp: Vec<u8>) {
+        self.hub.push_gpr_response(rsp);
+        let _ = self.flush_async_rx();
+    }
+
+    /// Inject a live physical sample from host `AF_QIPCRTR` SSC into active guest
+    /// `sensors.qsh.so` subscriptions and ring the IPCC GLINK doorbell asynchronously.
+    fn inject_host_sensor_sample(&mut self, data_type: &str, sample: HostSensorSample) {
+        let queued = match &sample {
+            HostSensorSample::Std { values, status } => {
+                self.hub
+                    .push_host_sensor_sample(data_type, values, *status, None, None)
+            }
+            HostSensorSample::Proximity { near, raw_adc } => {
+                self.hub
+                    .push_host_sensor_sample(data_type, &[], 3, Some((*near, *raw_adc)), None)
+            }
+            HostSensorSample::DeviceOrient { state } => {
+                self.hub
+                    .push_host_sensor_sample(data_type, &[], 3, None, Some(*state))
+            }
+        };
+        if !queued {
+            return;
+        }
+        if self.flush_async_rx() {
+            let cnt = self
+                .sensor_sample_log_counts
+                .entry(data_type.to_string())
+                .or_insert(0);
+            if *cnt < 3 {
+                *cnt += 1;
                 base::info!(
                     "[silicavm-sensors] live sample -> guest '{}' ({:?})",
                     data_type,
@@ -1520,6 +1559,167 @@ impl BusDevice for IpccGlinkAdapter {
                 if let Some(ref bridge) = self.host_sensors {
                     for cmd in self.hub.take_sensor_cmds() {
                         bridge.send_command(cmd);
+                    }
+                }
+                for ev in self.hub.take_audio_events() {
+                    match ev {
+                        GprAudioEvent::WriteBuffer {
+                            src_domain,
+                            dst_domain,
+                            src_port,
+                            dst_port,
+                            token,
+                            data_addr_lsw,
+                            data_addr_msw,
+                            data_handle,
+                            guest_pa,
+                            data_size,
+                            md_addr_lsw,
+                            md_addr_msw,
+                            md_handle,
+                            sample_rate,
+                            channels,
+                            bits,
+                        } => {
+                            let len = (data_size as usize).min(65536);
+                            let mut pcm = vec![0u8; len];
+                            let _ = self
+                                .mem
+                                .read_exact_at_addr(&mut pcm, GuestAddress(guest_pa));
+                            if self.audio_log_budget > 0 {
+                                self.audio_log_budget -= 1;
+                                let peak: i32 = pcm
+                                    .chunks_exact(2)
+                                    .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs())
+                                    .max()
+                                    .unwrap_or(0);
+                                base::info!(
+                                    "[silicavm-audio] GPR WR_BUF h={} pa={:#x} len={} peak={} {}Hz {}ch {}b tok={:#x}",
+                                    data_handle,
+                                    guest_pa,
+                                    len,
+                                    peak,
+                                    sample_rate,
+                                    channels,
+                                    bits,
+                                    token
+                                );
+                            }
+                            let rsp = build_gpr_wr_done_v2(
+                                dst_domain,
+                                src_domain,
+                                dst_port,
+                                src_port,
+                                token,
+                                data_addr_lsw,
+                                data_addr_msw,
+                                data_handle,
+                                md_addr_lsw,
+                                md_addr_msw,
+                                md_handle,
+                            );
+                            if let (Some(ref audio), Some(ref weak)) =
+                                (&self.host_audio, &self.self_weak)
+                            {
+                                let weak_c = Weak::clone(weak);
+                                audio.submit_playback(PlaybackSubmission {
+                                    rate: sample_rate,
+                                    channels,
+                                    bits,
+                                    pcm,
+                                    on_done: Box::new(move || {
+                                        if let Some(arc) = weak_c.upgrade() {
+                                            arc.lock().complete_gpr_packet(rsp);
+                                        }
+                                    }),
+                                });
+                            } else {
+                                self.hub.push_gpr_response(rsp);
+                                let _ = self.flush_async_rx();
+                            }
+                        }
+                        GprAudioEvent::ReadBuffer {
+                            src_domain,
+                            dst_domain,
+                            src_port,
+                            dst_port,
+                            token,
+                            data_addr_lsw,
+                            data_addr_msw,
+                            data_handle,
+                            guest_pa,
+                            data_size,
+                            md_addr_lsw,
+                            md_addr_msw,
+                            md_handle,
+                            sample_rate,
+                            channels,
+                            bits,
+                        } => {
+                            let len = (data_size as usize).min(65536);
+                            if self.audio_log_budget > 0 {
+                                self.audio_log_budget -= 1;
+                                base::info!(
+                                    "[silicavm-audio] GPR RD_BUF pa={:#x} len={} {}Hz {}ch {}b tok={:#x}",
+                                    guest_pa,
+                                    len,
+                                    sample_rate,
+                                    channels,
+                                    bits,
+                                    token
+                                );
+                            }
+                            if let (Some(ref audio), Some(ref weak)) =
+                                (&self.host_audio, &self.self_weak)
+                            {
+                                let weak_c = Weak::clone(weak);
+                                let mem_c = self.mem.clone();
+                                audio.submit_capture(CaptureRequest {
+                                    rate: sample_rate,
+                                    channels,
+                                    bits,
+                                    len,
+                                    on_done: Box::new(move |pcm| {
+                                        let _ = mem_c
+                                            .write_all_at_addr(&pcm, GuestAddress(guest_pa));
+                                        let rsp = build_gpr_rd_done_v2(
+                                            dst_domain,
+                                            src_domain,
+                                            dst_port,
+                                            src_port,
+                                            token,
+                                            data_addr_lsw,
+                                            data_addr_msw,
+                                            data_handle,
+                                            pcm.len() as u32,
+                                            md_addr_lsw,
+                                            md_addr_msw,
+                                            md_handle,
+                                        );
+                                        if let Some(arc) = weak_c.upgrade() {
+                                            arc.lock().complete_gpr_packet(rsp);
+                                        }
+                                    }),
+                                });
+                            } else {
+                                let rsp = build_gpr_rd_done_v2(
+                                    dst_domain,
+                                    src_domain,
+                                    dst_port,
+                                    src_port,
+                                    token,
+                                    data_addr_lsw,
+                                    data_addr_msw,
+                                    data_handle,
+                                    len as u32,
+                                    md_addr_lsw,
+                                    md_addr_msw,
+                                    md_handle,
+                                );
+                                self.hub.push_gpr_response(rsp);
+                                let _ = self.flush_async_rx();
+                            }
+                        }
                     }
                 }
                 if self.hub.total_qmi_reqs > prev_qmi || self.hub.total_gpr_reqs > prev_gpr {
@@ -2115,14 +2315,23 @@ struct GeniI2cAdapter {
     inner: Sm8750GeniI2c,
     mem: GuestMemory,
     irq_evt: IrqEdgeEvent,
+    host_audio: Option<HostAudioBridge>,
+    haptic_log_budget: u32,
 }
 
 impl GeniI2cAdapter {
-    fn new(inner: Sm8750GeniI2c, mem: GuestMemory, irq_evt: IrqEdgeEvent) -> Self {
+    fn new(
+        inner: Sm8750GeniI2c,
+        mem: GuestMemory,
+        irq_evt: IrqEdgeEvent,
+        host_audio: Option<HostAudioBridge>,
+    ) -> Self {
         Self {
             inner,
             mem,
             irq_evt,
+            host_audio,
+            haptic_log_budget: 12,
         }
     }
 }
@@ -2169,6 +2378,20 @@ impl BusDevice for GeniI2cAdapter {
         }
         if self.inner.take_irq_pulse() {
             let _ = self.irq_evt.trigger();
+        }
+        if let Some(ref audio) = self.host_audio {
+            for pulse in self.inner.take_haptic_pulses() {
+                if self.haptic_log_budget > 0 {
+                    self.haptic_log_budget -= 1;
+                    base::info!(
+                        "[silicavm-haptics] cs40l25a -> host CS40L26A ({}ms amp={:.2} freq={:.0}Hz)",
+                        pulse.duration_ms,
+                        pulse.amplitude,
+                        pulse.freq_hz
+                    );
+                }
+                audio.trigger_haptic(pulse);
+            }
         }
     }
 }
@@ -2692,6 +2915,23 @@ pub fn register_platform_devices(
                     e
                 ),
             }
+            // Arm HAL-free host SM8750 stereo speaker + mic + CS40L26A LRA haptics engine
+            // (lazy `dlopen("/vendor/lib64/libagm.so")` + `libaudioroute.so`; zero Android HALs).
+            let host_audio = match HostAudioBridge::spawn(|msg| {
+                base::info!("[silicavm-audio] {msg}");
+            }) {
+                Ok(bridge) => {
+                    base::info!(
+                        "SilicaVM: armed HAL-free host libagm stereo speaker + mic + CS40L26A haptics bridge"
+                    );
+                    Some(bridge)
+                }
+                Err(e) => {
+                    base::warn!("SilicaVM: host HAL-free audio bridge unavailable ({e})");
+                    None
+                }
+            };
+
             let geni_i2c =
                 Sm8750GeniI2c::new(SM8750_GENI_I2C0_BASE, SM8750_GENI_I2C0_SIZE, touch_model);
             let i2c_range = geni_i2c.mmio_range();
@@ -2701,11 +2941,36 @@ pub fn register_platform_devices(
                         geni_i2c,
                         mem.clone(),
                         i2c0_evt,
+                        host_audio.clone(),
                     ))),
                     i2c_range.base,
                     i2c_range.size,
                 )
                 .map_err(|e| format!("failed to insert sm8750-geni-i2c0: {e}"))?;
+
+            // Register SM8750 LPASS CDC codec macro MMIO windows (`wsa/rx/tx-macro` @ 0x06AA_0000..0x06C0_0000
+            // and `va-macro` @ 0x0766_0000..0x0768_0000) so stock `lpass_cdc_dlkm.ko` + `machine_dlkm.ko`
+            // (`qcom,sun-asoc-snd`) expose `CODEC_DMA-LPAIF_WSA-RX-0` and `CODEC_DMA-LPAIF_RXTX-TX-3`.
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(ScratchMmioDevice::new(
+                        "sm8750-lpass-cdc",
+                        0x0016_0000,
+                    ))),
+                    0x06aa_0000,
+                    0x0016_0000,
+                )
+                .map_err(|e| format!("failed to insert sm8750-lpass-cdc: {e}"))?;
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(ScratchMmioDevice::new(
+                        "sm8750-lpass-va",
+                        0x0002_0000,
+                    ))),
+                    0x0766_0000,
+                    0x0002_0000,
+                )
+                .map_err(|e| format!("failed to insert sm8750-lpass-va: {e}"))?;
 
             // Register SM8750 ADSP PAS register aperture (`0x0300_0000`, 64 KiB) +
             // Qualcomm IPCC v1 (`0x0040_6000`) + GLINK-SMEM (`IPCRTR`) +
@@ -2754,6 +3019,10 @@ pub fn register_platform_devices(
                         "SilicaVM: host SSC sensor bridge unavailable ({e}); guest sensors remain virtual"
                     ),
                 }
+            }
+            if let Some(audio_bridge) = host_audio {
+                let weak = Arc::downgrade(&ipcc_adapter);
+                ipcc_adapter.lock().set_host_audio(audio_bridge, weak);
             }
             mmio_bus
                 .insert(

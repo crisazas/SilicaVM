@@ -35,6 +35,7 @@ const SNS_SUID_MSGID_REQ: u32 = 512;
 const SNS_STD_SENSOR_MSGID_CONFIG: u32 = 513;
 const SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG: u32 = 514;
 const SNS_SUID_MSGID_EVENT: u32 = 768;
+const SNS_DEVICE_ORIENT_MSGID_EVENT: u32 = 768;
 const SNS_PROXIMITY_MSGID_EVENT: u32 = 769;
 const SNS_CAL_MSGID_EVENT: u32 = 1022;
 const SNS_STD_SENSOR_MSGID_EVENT: u32 = 1025;
@@ -73,6 +74,9 @@ pub enum HostSensorSample {
     Proximity {
         near: bool,
         raw_adc: u32,
+    },
+    DeviceOrient {
+        state: u32,
     },
 }
 
@@ -320,41 +324,93 @@ impl HostSensorBridge {
 
                 let mut mag_cal = MagCal::default();
                 let mut mag_cal_subscribed = false;
-                let mut active_rates: HashMap<&'static str, f32> = HashMap::new();
+                let mut direct_rates: HashMap<&'static str, f32> = HashMap::new();
+                let mut virtual_subs: HashMap<&'static str, f32> = HashMap::new();
+                let mut host_subscribed: HashMap<&'static str, f32> = HashMap::new();
                 let mut last_emit: HashMap<&'static str, Instant> = HashMap::new();
                 let mut last_prox: Option<bool> = None;
+                let mut last_als_lux: Option<f32> = None;
+                let mut last_als_emit: Option<Instant> = None;
+                let mut als_unknown_log_budget: u8 = 4;
 
-                let apply_cmd = |cmd: SensorSubCommand,
-                                     sock: &QrtrSocket,
-                                     txn: &mut u16,
-                                     mag_cal_subscribed: &mut bool,
-                                     active_rates: &mut HashMap<&'static str, f32>| {
-                    match cmd {
-                        SensorSubCommand::EnableStreaming { data_type, rate_hz } => {
-                            let Some(&suid) = suid_map.get(data_type.as_str()) else {
+                // Real-time APSS sensor fusion state driven by host SM8750 physical
+                // accelerometer / gyro / mag whenever the guest subscribes to fusion
+                // sensors (`device_orient`, `gravity`, `linear_acceleration`, `game_rv`,
+                // `rotv`) that Samsung's host SSC delegates to APSS.
+                let mut grav: Option<[f32; 3]> = None;
+                let mut last_orient: Option<u32> = None;
+                let mut candidate_orient: Option<(u32, Instant)> = None;
+                let mut yaw_rad: f32 = 0.0;
+                let mut last_gyro_ts: Option<Instant> = None;
+
+                let sync_host_sensor = |dt_static: &'static str,
+                                        desired: Option<f32>,
+                                        sock: &QrtrSocket,
+                                        txn: &mut u16,
+                                        mag_cal_subscribed: &mut bool,
+                                        host_subscribed: &mut HashMap<&'static str, f32>| {
+                    let Some(&suid) = suid_map.get(dt_static) else {
+                        return;
+                    };
+                    match desired {
+                        Some(req_hz) => {
+                            let prev = host_subscribed.get(dt_static).copied();
+                            if prev == Some(req_hz) {
                                 return;
-                            };
-                            let Some(&dt_static) = suid_to_type.get(&suid) else {
-                                return;
-                            };
-                            let capped_hz = rate_hz.clamp(1.0, 50.0);
-                            let mut payload = Vec::with_capacity(8);
-                            pb_write_float(&mut payload, 1, capped_hz);
-                            if send_sns_req(
+                            }
+                            if dt_static == "ambient_light" {
+                                // Samsung S25 TMD4914 ALS is configured with `is_dri = 0`
+                                // (polling/streaming); send 2.0 Hz streaming config so it
+                                // immediately delivers live lux samples.
+                                let mut payload = Vec::with_capacity(8);
+                                pb_write_float(&mut payload, 1, 2.0);
+                                let _ = send_sns_req(
+                                    sock,
+                                    svc_node,
+                                    svc_port,
+                                    txn,
+                                    suid,
+                                    SNS_STD_SENSOR_MSGID_CONFIG,
+                                    &payload,
+                                );
+                                host_subscribed.insert(dt_static, 2.0);
+                                on_log("subscribed host SSC 'ambient_light' @ 2.0 Hz (NO_WAKEUP)");
+                            } else if req_hz > 0.0 {
+                                let capped_hz = req_hz.clamp(1.0, 50.0);
+                                let mut payload = Vec::with_capacity(8);
+                                pb_write_float(&mut payload, 1, capped_hz);
+                                if send_sns_req(
+                                    sock,
+                                    svc_node,
+                                    svc_port,
+                                    txn,
+                                    suid,
+                                    SNS_STD_SENSOR_MSGID_CONFIG,
+                                    &payload,
+                                )
+                                .is_ok()
+                                {
+                                    host_subscribed.insert(dt_static, capped_hz);
+                                    on_log(&format!(
+                                        "subscribed host SSC '{}' @ {:.1} Hz (NO_WAKEUP)",
+                                        dt_static, capped_hz
+                                    ));
+                                }
+                            } else if send_sns_req(
                                 sock,
                                 svc_node,
                                 svc_port,
                                 txn,
                                 suid,
-                                SNS_STD_SENSOR_MSGID_CONFIG,
-                                &payload,
+                                SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG,
+                                &[],
                             )
                             .is_ok()
                             {
-                                active_rates.insert(dt_static, capped_hz);
+                                host_subscribed.insert(dt_static, 0.0);
                                 on_log(&format!(
-                                    "subscribed host SSC '{}' @ {:.1} Hz (NO_WAKEUP)",
-                                    dt_static, capped_hz
+                                    "subscribed host SSC '{}' (on-change, NO_WAKEUP)",
+                                    dt_static
                                 ));
                             }
                             if dt_static == "mag" && !*mag_cal_subscribed {
@@ -375,48 +431,184 @@ impl HostSensorBridge {
                                 }
                             }
                         }
-                        SensorSubCommand::EnableOnChange { data_type } => {
-                            let Some(&suid) = suid_map.get(data_type.as_str()) else {
+                        None => {
+                            if host_subscribed.remove(dt_static).is_some() {
+                                let _ = send_sns_req(
+                                    sock,
+                                    svc_node,
+                                    svc_port,
+                                    txn,
+                                    suid,
+                                    SNS_CLIENT_MSGID_DISABLE,
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                };
+
+                let sync_fusion_deps = |sock: &QrtrSocket,
+                                        txn: &mut u16,
+                                        mag_cal_subscribed: &mut bool,
+                                        direct_rates: &HashMap<&'static str, f32>,
+                                        virtual_subs: &HashMap<&'static str, f32>,
+                                        host_subscribed: &mut HashMap<&'static str, f32>| {
+                    let mut need_accel = direct_rates.get("accel").copied();
+                    for &v in &["device_orient", "gravity", "linear_acceleration", "game_rv", "rotv"] {
+                        if let Some(&vhz) = virtual_subs.get(v) {
+                            let req = if vhz > 0.0 { vhz.clamp(10.0, 50.0) } else { 15.0 };
+                            need_accel = Some(need_accel.map_or(req, |cur| cur.max(req)));
+                        }
+                    }
+                    sync_host_sensor("accel", need_accel, sock, txn, mag_cal_subscribed, host_subscribed);
+
+                    let mut need_gyro = direct_rates.get("gyro").copied();
+                    for &v in &["game_rv", "rotv"] {
+                        if let Some(&vhz) = virtual_subs.get(v) {
+                            let req = if vhz > 0.0 { vhz.clamp(15.0, 50.0) } else { 25.0 };
+                            need_gyro = Some(need_gyro.map_or(req, |cur| cur.max(req)));
+                        }
+                    }
+                    sync_host_sensor("gyro", need_gyro, sock, txn, mag_cal_subscribed, host_subscribed);
+                };
+
+                let apply_cmd = |cmd: SensorSubCommand,
+                                     sock: &QrtrSocket,
+                                     txn: &mut u16,
+                                     mag_cal_subscribed: &mut bool,
+                                     direct_rates: &mut HashMap<&'static str, f32>,
+                                     virtual_subs: &mut HashMap<&'static str, f32>,
+                                     host_subscribed: &mut HashMap<&'static str, f32>,
+                                     last_orient: &mut Option<u32>,
+                                     last_als_lux: &mut Option<f32>| {
+                    let known_static = |name: &str| -> Option<&'static str> {
+                        HOST_SENSOR_TYPES.iter().copied().find(|&s| s == name)
+                    };
+                    match cmd {
+                        SensorSubCommand::EnableStreaming { data_type, rate_hz } => {
+                            let Some(dt_static) = known_static(data_type.as_str()) else {
                                 return;
                             };
-                            let Some(&dt_static) = suid_to_type.get(&suid) else {
-                                return;
-                            };
-                            if send_sns_req(
-                                sock,
-                                svc_node,
-                                svc_port,
-                                txn,
-                                suid,
-                                SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG,
-                                &[],
-                            )
-                            .is_ok()
-                            {
-                                active_rates.insert(dt_static, 0.0);
+                            let capped_hz = rate_hz.clamp(1.0, 50.0);
+                            if suid_map.contains_key(dt_static) {
+                                direct_rates.insert(dt_static, capped_hz);
+                                if dt_static == "ambient_light" {
+                                    *last_als_lux = None;
+                                }
+                                if dt_static == "accel" || dt_static == "gyro" {
+                                    sync_fusion_deps(
+                                        sock,
+                                        txn,
+                                        mag_cal_subscribed,
+                                        direct_rates,
+                                        virtual_subs,
+                                        host_subscribed,
+                                    );
+                                } else {
+                                    sync_host_sensor(
+                                        dt_static,
+                                        Some(capped_hz),
+                                        sock,
+                                        txn,
+                                        mag_cal_subscribed,
+                                        host_subscribed,
+                                    );
+                                }
+                            } else if matches!(
+                                dt_static,
+                                "device_orient"
+                                    | "gravity"
+                                    | "linear_acceleration"
+                                    | "game_rv"
+                                    | "rotv"
+                            ) {
+                                virtual_subs.insert(dt_static, capped_hz);
+                                if dt_static == "device_orient" {
+                                    *last_orient = None;
+                                }
                                 on_log(&format!(
-                                    "subscribed host SSC '{}' (on-change, NO_WAKEUP)",
-                                    dt_static
+                                    "armed APSS fusion '{}' @ {:.1} Hz (backed by host SSC accel/gyro)",
+                                    dt_static, capped_hz
                                 ));
+                                sync_fusion_deps(
+                                    sock,
+                                    txn,
+                                    mag_cal_subscribed,
+                                    direct_rates,
+                                    virtual_subs,
+                                    host_subscribed,
+                                );
+                            }
+                        }
+                        SensorSubCommand::EnableOnChange { data_type } => {
+                            let Some(dt_static) = known_static(data_type.as_str()) else {
+                                return;
+                            };
+                            if suid_map.contains_key(dt_static) {
+                                direct_rates.insert(dt_static, 0.0);
+                                if dt_static == "ambient_light" {
+                                    *last_als_lux = None;
+                                }
+                                sync_host_sensor(
+                                    dt_static,
+                                    Some(0.0),
+                                    sock,
+                                    txn,
+                                    mag_cal_subscribed,
+                                    host_subscribed,
+                                );
+                            } else if dt_static == "device_orient" {
+                                virtual_subs.insert("device_orient", 0.0);
+                                *last_orient = None;
+                                on_log("armed APSS fusion 'device_orient' (on-change, backed by host SSC accel)");
+                                sync_fusion_deps(
+                                    sock,
+                                    txn,
+                                    mag_cal_subscribed,
+                                    direct_rates,
+                                    virtual_subs,
+                                    host_subscribed,
+                                );
                             }
                         }
                         SensorSubCommand::Disable { data_type } => {
-                            let Some(&suid) = suid_map.get(data_type.as_str()) else {
+                            let Some(dt_static) = known_static(data_type.as_str()) else {
                                 return;
                             };
-                            let Some(&dt_static) = suid_to_type.get(&suid) else {
-                                return;
-                            };
-                            let _ = send_sns_req(
-                                sock,
-                                svc_node,
-                                svc_port,
-                                txn,
-                                suid,
-                                SNS_CLIENT_MSGID_DISABLE,
-                                &[],
-                            );
-                            active_rates.remove(dt_static);
+                            direct_rates.remove(dt_static);
+                            virtual_subs.remove(dt_static);
+                            if dt_static == "device_orient" {
+                                *last_orient = None;
+                            }
+                            if dt_static == "accel"
+                                || dt_static == "gyro"
+                                || matches!(
+                                    dt_static,
+                                    "device_orient"
+                                        | "gravity"
+                                        | "linear_acceleration"
+                                        | "game_rv"
+                                        | "rotv"
+                                )
+                            {
+                                sync_fusion_deps(
+                                    sock,
+                                    txn,
+                                    mag_cal_subscribed,
+                                    direct_rates,
+                                    virtual_subs,
+                                    host_subscribed,
+                                );
+                            } else {
+                                sync_host_sensor(
+                                    dt_static,
+                                    None,
+                                    sock,
+                                    txn,
+                                    mag_cal_subscribed,
+                                    host_subscribed,
+                                );
+                            }
                         }
                     }
                 };
@@ -426,7 +618,11 @@ impl HostSensorBridge {
                     &sock,
                     &mut txn,
                     &mut mag_cal_subscribed,
-                    &mut active_rates,
+                    &mut direct_rates,
+                    &mut virtual_subs,
+                    &mut host_subscribed,
+                    &mut last_orient,
+                    &mut last_als_lux,
                 );
 
                 let mut buf = [0u8; 8192];
@@ -437,11 +633,15 @@ impl HostSensorBridge {
                             &sock,
                             &mut txn,
                             &mut mag_cal_subscribed,
-                            &mut active_rates,
+                            &mut direct_rates,
+                            &mut virtual_subs,
+                            &mut host_subscribed,
+                            &mut last_orient,
+                            &mut last_als_lux,
                         );
                     }
 
-                    let timeout_ms = if active_rates.is_empty() { 120 } else { 25 };
+                    let timeout_ms = if host_subscribed.is_empty() { 120 } else { 25 };
                     let Ok(Some(n)) = sock.recv_timeout(&mut buf, timeout_ms) else {
                         continue;
                     };
@@ -466,15 +666,9 @@ impl HostSensorBridge {
                         continue;
                     }
 
-                    if !active_rates.contains_key(dt) {
+                    if !host_subscribed.contains_key(dt) {
                         continue;
                     }
-                    let rate_hz = active_rates.get(dt).copied().unwrap_or(0.0);
-                    let min_interval = if rate_hz > 0.0 {
-                        Duration::from_secs_f32((0.9 / rate_hz).clamp(0.016, 1.0))
-                    } else {
-                        Duration::from_millis(0)
-                    };
 
                     for (msg_id, payload) in events {
                         if dt == "proximity" {
@@ -492,9 +686,193 @@ impl HostSensorBridge {
                             continue;
                         }
 
-                        if msg_id != SNS_STD_SENSOR_MSGID_EVENT {
+                        if dt == "device_orient" && msg_id == SNS_DEVICE_ORIENT_MSGID_EVENT {
+                            if let Some(state) = parse_device_orient_event(payload) {
+                                on_sample(dt, HostSensorSample::DeviceOrient { state });
+                            }
                             continue;
                         }
+
+                        if msg_id != SNS_STD_SENSOR_MSGID_EVENT {
+                            if dt == "ambient_light" && als_unknown_log_budget > 0 {
+                                als_unknown_log_budget -= 1;
+                                on_log(&format!(
+                                    "ambient_light event msg_id={} len={}",
+                                    msg_id,
+                                    payload.len()
+                                ));
+                            }
+                            continue;
+                        }
+
+                        let Some((mut vals, status)) = parse_std_sensor_event(payload) else {
+                            continue;
+                        };
+                        let acc_status = if status == 0 { 3 } else { status };
+
+                        if dt == "ambient_light" {
+                            let lux = vals.first().copied().unwrap_or(0.0).max(0.0);
+                            let changed = match last_als_lux {
+                                None => true,
+                                Some(prev) => {
+                                    let diff = (lux - prev).abs();
+                                    diff >= 1.0
+                                        || diff >= prev * 0.03
+                                        || last_als_emit
+                                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                            .unwrap_or(true)
+                                }
+                            };
+                            if changed && direct_rates.contains_key("ambient_light") {
+                                last_als_lux = Some(lux);
+                                last_als_emit = Some(Instant::now());
+                                if vals.is_empty() {
+                                    vals.push(lux);
+                                } else {
+                                    vals[0] = lux;
+                                }
+                                on_sample(
+                                    "ambient_light",
+                                    HostSensorSample::Std {
+                                        values: vals,
+                                        status: acc_status,
+                                    },
+                                );
+                            }
+                            continue;
+                        }
+
+                        if dt == "gyro" && vals.len() >= 3 {
+                            let now = Instant::now();
+                            if let Some(prev) = last_gyro_ts {
+                                let dt_s = now.duration_since(prev).as_secs_f32().clamp(0.0, 0.2);
+                                yaw_rad = (yaw_rad + vals[2] * dt_s)
+                                    .rem_euclid(std::f32::consts::TAU);
+                            }
+                            last_gyro_ts = Some(now);
+                        }
+
+                        if dt == "accel" && vals.len() >= 3 {
+                            let ax = vals[0];
+                            let ay = vals[1];
+                            let az = vals[2];
+                            let g = match grav {
+                                Some([gx, gy, gz]) => {
+                                    const ALPHA: f32 = 0.78;
+                                    [
+                                        ALPHA * gx + (1.0 - ALPHA) * ax,
+                                        ALPHA * gy + (1.0 - ALPHA) * ay,
+                                        ALPHA * gz + (1.0 - ALPHA) * az,
+                                    ]
+                                }
+                                None => [ax, ay, az],
+                            };
+                            grav = Some(g);
+
+                            // Synthesize `device_orient` (Auto-Rotate!) from live physical accel
+                            if virtual_subs.contains_key("device_orient") {
+                                let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+                                if norm > 4.0 {
+                                    let flat = (g[2].abs() / norm) > 0.84;
+                                    if last_orient.is_none() {
+                                        let init_state = if flat {
+                                            0
+                                        } else {
+                                            classify_orient(g[0], g[1]).unwrap_or(0)
+                                        };
+                                        last_orient = Some(init_state);
+                                        candidate_orient = None;
+                                        on_sample(
+                                            "device_orient",
+                                            HostSensorSample::DeviceOrient { state: init_state },
+                                        );
+                                    } else if !flat {
+                                        if let Some(new_state) = classify_orient(g[0], g[1]) {
+                                            if Some(new_state) != last_orient {
+                                                let now = Instant::now();
+                                                match candidate_orient {
+                                                    Some((st, since)) if st == new_state => {
+                                                        if now.duration_since(since)
+                                                            >= Duration::from_millis(180)
+                                                        {
+                                                            last_orient = Some(new_state);
+                                                            candidate_orient = None;
+                                                            on_sample(
+                                                                "device_orient",
+                                                                HostSensorSample::DeviceOrient {
+                                                                    state: new_state,
+                                                                },
+                                                            );
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        candidate_orient = Some((new_state, now));
+                                                    }
+                                                }
+                                            } else {
+                                                candidate_orient = None;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(&vhz) = virtual_subs.get("gravity") {
+                                let iv = Duration::from_secs_f32((0.9 / vhz.max(10.0)).clamp(0.016, 0.2));
+                                if last_emit.get("gravity").map(|t| t.elapsed() >= iv).unwrap_or(true) {
+                                    last_emit.insert("gravity", Instant::now());
+                                    on_sample(
+                                        "gravity",
+                                        HostSensorSample::Std {
+                                            values: vec![g[0], g[1], g[2]],
+                                            status: acc_status,
+                                        },
+                                    );
+                                }
+                            }
+                            if let Some(&vhz) = virtual_subs.get("linear_acceleration") {
+                                let iv = Duration::from_secs_f32((0.9 / vhz.max(10.0)).clamp(0.016, 0.2));
+                                if last_emit
+                                    .get("linear_acceleration")
+                                    .map(|t| t.elapsed() >= iv)
+                                    .unwrap_or(true)
+                                {
+                                    last_emit.insert("linear_acceleration", Instant::now());
+                                    on_sample(
+                                        "linear_acceleration",
+                                        HostSensorSample::Std {
+                                            values: vec![ax - g[0], ay - g[1], az - g[2]],
+                                            status: acc_status,
+                                        },
+                                    );
+                                }
+                            }
+                            for &rv_dt in &["game_rv", "rotv"] {
+                                if let Some(&vhz) = virtual_subs.get(rv_dt) {
+                                    let iv = Duration::from_secs_f32((0.9 / vhz.max(10.0)).clamp(0.016, 0.2));
+                                    if last_emit.get(rv_dt).map(|t| t.elapsed() >= iv).unwrap_or(true) {
+                                        last_emit.insert(rv_dt, Instant::now());
+                                        let q = quat_from_gravity_and_yaw(g, yaw_rad);
+                                        on_sample(
+                                            rv_dt,
+                                            HostSensorSample::Std {
+                                                values: q.to_vec(),
+                                                status: acc_status,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        let Some(&rate_hz) = direct_rates.get(dt) else {
+                            continue;
+                        };
+                        let min_interval = if rate_hz > 0.0 {
+                            Duration::from_secs_f32((0.9 / rate_hz).clamp(0.016, 1.0))
+                        } else {
+                            Duration::from_millis(0)
+                        };
                         if !min_interval.is_zero() {
                             if let Some(prev) = last_emit.get(dt) {
                                 if prev.elapsed() < min_interval {
@@ -502,9 +880,6 @@ impl HostSensorBridge {
                                 }
                             }
                         }
-                        let Some((mut vals, status)) = parse_std_sensor_event(payload) else {
-                            continue;
-                        };
                         if dt == "mag" && vals.len() >= 3 {
                             let cal = mag_cal.apply([vals[0], vals[1], vals[2]]);
                             vals[0] = cal[0];
@@ -516,7 +891,7 @@ impl HostSensorBridge {
                             dt,
                             HostSensorSample::Std {
                                 values: vals,
-                                status: if status == 0 { 3 } else { status },
+                                status: acc_status,
                             },
                         );
                     }
@@ -530,6 +905,44 @@ impl HostSensorBridge {
     pub fn send_command(&self, cmd: SensorSubCommand) {
         let _ = self.tx.send(cmd);
     }
+}
+
+/// Map physical Android-frame gravity `(gx, gy)` to `sns_device_orient_event_type`:
+/// `0 = portrait (+Y)`, `1 = landscape-left (+X)`, `2 = reverse-portrait (-Y)`,
+/// `3 = landscape-right (-X)`, returning `None` inside the ±12° diagonal hysteresis band.
+fn classify_orient(gx: f32, gy: f32) -> Option<u32> {
+    let angle = gx.atan2(gy).to_degrees(); // -180..180, 0 = +Y (portrait)
+    if angle.abs() <= 33.0 {
+        Some(0)
+    } else if (57.0..=123.0).contains(&angle) {
+        Some(1)
+    } else if angle.abs() >= 147.0 {
+        Some(2)
+    } else if (-123.0..=-57.0).contains(&angle) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Build an Android-convention unit rotation quaternion `[qx, qy, qz, qw]` from the
+/// filtered gravity vector and integrated yaw angle.
+fn quat_from_gravity_and_yaw(g: [f32; 3], yaw: f32) -> [f32; 4] {
+    let norm = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt().max(1e-3);
+    let gx = g[0] / norm;
+    let gy = g[1] / norm;
+    let gz = g[2] / norm;
+    let pitch = gy.atan2((gx * gx + gz * gz).sqrt());
+    let roll = (-gx).atan2(gz);
+    let (sp, cp) = (pitch * 0.5).sin_cos();
+    let (sr, cr) = (roll * 0.5).sin_cos();
+    let (sy, cy) = (yaw * 0.5).sin_cos();
+    let qx = sp * cr * cy + cp * sr * sy;
+    let qy = cp * sr * cy - sp * cr * sy;
+    let qz = cp * cr * sy + sp * sr * cy;
+    let qw = cp * cr * cy - sp * sr * sy;
+    let qn = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-6);
+    [qx / qn, qy / qn, qz / qn, qw / qn]
 }
 
 fn discover_host_suids(
@@ -898,6 +1311,22 @@ fn parse_mag_cal_event(data: &[u8]) -> Option<MagCal> {
         matrix: mat,
         valid: true,
     })
+}
+
+fn parse_device_orient_event(data: &[u8]) -> Option<u32> {
+    let mut pos = 0usize;
+    let mut state = None;
+    while pos < data.len() {
+        let tag = pb_read_varint(data, &mut pos)?;
+        let fnum = (tag >> 3) as u32;
+        let wtype = (tag & 7) as u32;
+        if fnum == 1 && wtype == 0 {
+            state = Some(pb_read_varint(data, &mut pos)? as u32);
+        } else {
+            skip_field(data, &mut pos, wtype)?;
+        }
+    }
+    state
 }
 
 fn pb_read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {

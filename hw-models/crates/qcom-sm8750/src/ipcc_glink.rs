@@ -240,7 +240,9 @@ const SNS_RESAMPLER_MSGID_CONFIG: u32 = 512;
 const SNS_STD_SENSOR_MSGID_CONFIG: u32 = 513;
 const SNS_STD_SENSOR_MSGID_ON_CHANGE_CONFIG: u32 = 514;
 const SNS_SUID_MSGID_EVENT: u32 = 768;
+const SNS_DEVICE_ORIENT_MSGID_EVENT: u32 = 768;
 const SNS_PROXIMITY_MSGID_EVENT: u32 = 769;
+const SNS_CAL_MSGID_EVENT: u32 = 1022;
 const SNS_STD_SENSOR_MSGID_EVENT: u32 = 1025;
 const SNS_STD_MSGID_ATTR_REQ: u32 = 1;
 const SNS_STD_MSGID_ATTR_EVENT: u32 = 128;
@@ -255,6 +257,47 @@ pub enum SensorSubCommand {
     Disable { data_type: String },
 }
 
+/// AudioReach GPR v0 data-plane buffer request extracted from `adsp_apps`.
+#[derive(Debug, Clone)]
+pub enum GprAudioEvent {
+    WriteBuffer {
+        src_domain: u8,
+        dst_domain: u8,
+        src_port: u32,
+        dst_port: u32,
+        token: u32,
+        data_addr_lsw: u32,
+        data_addr_msw: u32,
+        data_handle: u32,
+        guest_pa: u64,
+        data_size: u32,
+        md_addr_lsw: u32,
+        md_addr_msw: u32,
+        md_handle: u32,
+        sample_rate: u32,
+        channels: u16,
+        bits: u16,
+    },
+    ReadBuffer {
+        src_domain: u8,
+        dst_domain: u8,
+        src_port: u32,
+        dst_port: u32,
+        token: u32,
+        data_addr_lsw: u32,
+        data_addr_msw: u32,
+        data_handle: u32,
+        guest_pa: u64,
+        data_size: u32,
+        md_addr_lsw: u32,
+        md_addr_msw: u32,
+        md_handle: u32,
+        sample_rate: u32,
+        channels: u16,
+        bits: u16,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct GuestSensorSub {
     src_node: u32,
@@ -265,7 +308,7 @@ struct GuestSensorSub {
     rate_hz: f32,
 }
 
-// SNS attribute IDs (`sns_std_sensor_attr_id`)
+// SNS attribute IDs (`sns_std_sensor_attr_id`, exact SM8750 `libsnsapi.so` enum values)
 const ATTR_NAME: i32 = 0;
 const ATTR_VENDOR: i32 = 1;
 const ATTR_TYPE: i32 = 2;
@@ -278,13 +321,16 @@ const ATTR_FIFO_SIZE: i32 = 8;
 const ATTR_ACTIVE_CURRENT: i32 = 9;
 const ATTR_SLEEP_CURRENT: i32 = 10;
 const ATTR_RANGES: i32 = 11;
-const ATTR_STREAM_TYPE: i32 = 14;
-const ATTR_DRI: i32 = 16;
-const ATTR_STREAM_SYNC: i32 = 17;
-const ATTR_EVENT_SIZE: i32 = 18;
+const ATTR_OP_MODES: i32 = 12;
+const ATTR_DRI: i32 = 13;
+const ATTR_STREAM_SYNC: i32 = 14;
+const ATTR_EVENT_SIZE: i32 = 15;
+const ATTR_STREAM_TYPE: i32 = 16;
+const ATTR_DYNAMIC: i32 = 17;
+const ATTR_RIGID_BODY: i32 = 19;
 const ATTR_PHYSICAL_SENSOR: i32 = 21;
-const ATTR_SELECTED_RESOLUTION: i32 = 25;
-const ATTR_SELECTED_RANGE: i32 = 26;
+const ATTR_SELECTED_RESOLUTION: i32 = 23;
+const ATTR_SELECTED_RANGE: i32 = 24;
 
 #[derive(Debug, Clone)]
 struct VirtualSensorSpec {
@@ -485,6 +531,48 @@ const VIRTUAL_SENSORS: &[VirtualSensorSpec] = &[
         rate_hz: 25.0,
         physical: true,
     },
+    VirtualSensorSpec {
+        data_type: "accel_cal",
+        suid_low: 0x0100_0000_0000_000e,
+        suid_high: 0x511c_a000_0000_000e,
+        name: "Accel Calibration",
+        vendor: "Qualcomm",
+        proto_api: "sns_cal.proto",
+        stream_type: 1,
+        min_range: -1.0,
+        max_range: 1.0,
+        resolution: 0.0001,
+        rate_hz: 1.0,
+        physical: false,
+    },
+    VirtualSensorSpec {
+        data_type: "gyro_cal",
+        suid_low: 0x0100_0000_0000_000f,
+        suid_high: 0x511c_a000_0000_000f,
+        name: "Gyro Calibration",
+        vendor: "Qualcomm",
+        proto_api: "sns_cal.proto",
+        stream_type: 1,
+        min_range: -1.0,
+        max_range: 1.0,
+        resolution: 0.0001,
+        rate_hz: 1.0,
+        physical: false,
+    },
+    VirtualSensorSpec {
+        data_type: "mag_cal",
+        suid_low: 0x0100_0000_0000_0010,
+        suid_high: 0x511c_a000_0000_0010,
+        name: "Mag Calibration",
+        vendor: "Qualcomm",
+        proto_api: "sns_cal.proto",
+        stream_type: 1,
+        min_range: -1.0,
+        max_range: 1.0,
+        resolution: 0.0001,
+        rate_hz: 1.0,
+        physical: false,
+    },
 ];
 
 /// Qualcomm SM8750 IPCC v1 MMIO doorbell controller (`qcom,ipcc@406000`).
@@ -611,6 +699,9 @@ pub struct GlinkQrtrSensorHub {
     next_client_id: u64,
     next_ind_txn: u16,
     next_mem_map_handle: u32,
+    mem_map_regions: HashMap<u32, (u64, u32)>,
+    port_media_fmt: HashMap<u32, (u32, u16, u16)>,
+    pending_audio_events: Vec<GprAudioEvent>,
     moisture_detection_en: u32,
     host_batt: HostBatteryCache,
     boot_instant: Instant,
@@ -655,6 +746,9 @@ impl GlinkQrtrSensorHub {
             next_client_id: 1,
             next_ind_txn: 1,
             next_mem_map_handle: 0x1000_0001,
+            mem_map_regions: HashMap::new(),
+            port_media_fmt: HashMap::new(),
+            pending_audio_events: Vec::new(),
             moisture_detection_en: 0,
             host_batt: HostBatteryCache::default(),
             boot_instant: Instant::now(),
@@ -676,8 +770,34 @@ impl GlinkQrtrSensorHub {
         std::mem::take(&mut self.pending_sensor_cmds)
     }
 
+    pub fn take_audio_events(&mut self) -> Vec<GprAudioEvent> {
+        std::mem::take(&mut self.pending_audio_events)
+    }
+
+    /// Queue an asynchronously completed AudioReach GPR response packet onto `adsp_apps`.
+    pub fn push_gpr_response(&mut self, pkt: Vec<u8>) {
+        self.pending_gpr_tx.push_back(pkt);
+    }
+
     fn qtimer_ticks_now(&self) -> u64 {
-        // SM8750 QTimer runs at 19.2 MHz (19_200_000 ticks/sec = ns * 192 / 10_000).
+        // Gunyah exposes the host SM8750's 19.2 MHz ARM generic counter (`CNTVCT_EL0`)
+        // directly to the guest (`CNTVOFF_EL2 = 0`), and guest `sensors.qsh.so` converts
+        // QSH event timestamps against its own `CNTVCT_EL0` read. Reading `cntvct_el0`
+        // directly on aarch64 aligns every sensor timestamp to the exact hardware tick.
+        #[cfg(target_arch = "aarch64")]
+        {
+            let ticks: u64;
+            unsafe {
+                std::arch::asm!(
+                    "mrs {}, cntvct_el0",
+                    out(reg) ticks,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            if ticks > 0 {
+                return ticks;
+            }
+        }
         let ns = self.boot_instant.elapsed().as_nanos();
         ((ns.saturating_mul(192)) / 10_000).max(1_000_000) as u64
     }
@@ -691,6 +811,7 @@ impl GlinkQrtrSensorHub {
         values: &[f32],
         status: u32,
         proximity: Option<(bool, u32)>,
+        device_orient_state: Option<u32>,
     ) -> bool {
         if !self.remote_ipcrtr_acked || self.pending_qrtr_tx.len() >= 48 {
             return false;
@@ -713,6 +834,11 @@ impl GlinkQrtrSensorHub {
             pb_write_varint_field(&mut p, 2, u64::from(raw_adc));
             pb_write_varint_field(&mut p, 3, 3);
             (SNS_PROXIMITY_MSGID_EVENT, p)
+        } else if let Some(state) = device_orient_state {
+            let mut p = Vec::with_capacity(8);
+            // `sns_device_orient_event`: field 1 = state (sns_device_orient_event_type)
+            pb_write_varint_field(&mut p, 1, u64::from(state));
+            (SNS_DEVICE_ORIENT_MSGID_EVENT, p)
         } else {
             let mut p = Vec::with_capacity(values.len() * 5 + 4);
             for &v in values {
@@ -746,8 +872,8 @@ impl GlinkQrtrSensorHub {
         true
     }
 
-    /// Flush queued RX frames (e.g., async host sensor indications) into the guest GLINK
-    /// RX FIFO without draining TX. Returns `true` if bytes were written and IPCC should ring.
+    /// Flush queued RX frames (async host sensor indications & completed GPR audio
+    /// buffers) into the guest GLINK RX FIFO without draining TX.
     pub fn flush_rx_only<R, W>(
         &mut self,
         desc_pa: u64,
@@ -760,11 +886,12 @@ impl GlinkQrtrSensorHub {
         R: Fn(u64, &mut [u8]) -> bool,
         W: Fn(u64, &[u8]) -> bool,
     {
-        if self.pending_qrtr_tx.is_empty() || !self.remote_ipcrtr_acked {
+        if self.pending_qrtr_tx.is_empty() && self.pending_gpr_tx.is_empty() {
             return false;
         }
         let mut out_frames: Vec<Vec<u8>> = Vec::new();
         self.flush_pending_qrtr(&mut out_frames);
+        self.flush_pending_gpr(&mut out_frames);
         if out_frames.is_empty() {
             return false;
         }
@@ -1090,12 +1217,6 @@ impl GlinkQrtrSensorHub {
         }
     }
 
-    /// Handle a Qualcomm AudioReach GPR v0 packet on `adsp_apps`.
-    /// Responds to `APM_CMD_GET_SPF_STATE` (`0x0100_1021`) with `APM_CMD_RSP_GET_SPF_STATE`
-    /// (`0x0200_1007`, `status = 1` READY) and acknowledges all other GPR commands with
-    /// `GPR_IBASIC_RSP_RESULT` (`0x0200_1005`, `status = 0` AR_EOK) so `spf_core_dlkm.ko`,
-    /// `audio_pkt_dlkm.ko` (`/dev/aud_pasthru_adsp`), `libar-gpr.so`, `libagm.so`, and
-    /// `audiohalservice.qti` register `IConfig/default` + `IModule/default` cleanly.
     fn handle_gpr_packet(&mut self, pkt: &[u8]) {
         if pkt.len() < 24 {
             return;
@@ -1106,23 +1227,183 @@ impl GlinkQrtrSensorHub {
         let dst_port = u32::from_le_bytes(pkt[12..16].try_into().unwrap());
         let token = u32::from_le_bytes(pkt[16..20].try_into().unwrap());
         let opcode = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
+        let body = &pkt[24..];
         self.total_gpr_reqs += 1;
 
-        const APM_CMD_GET_SPF_STATE: u32 = 0x0100_1021;
-        const APM_CMD_RSP_GET_SPF_STATE: u32 = 0x0200_1007;
         const APM_CMD_SHARED_MEM_MAP_REGIONS: u32 = 0x0100_100c;
-        const APM_CMD_RSP_SHARED_MEM_MAP_REGIONS: u32 = 0x0200_1001;
+        const APM_CMD_SHARED_MEM_UNMAP_REGIONS: u32 = 0x0100_100d;
+        const PRM_CMD_REQUEST_HW_RSC: u32 = 0x0100_100f;
+        const PRM_CMD_RELEASE_HW_RSC: u32 = 0x0100_1010;
+        const APM_CMD_GET_SPF_STATE: u32 = 0x0100_1021;
         const APM_CMD_SHARED_MEM_MAP_REGIONS_V2: u32 = 0x0100_102d;
-        const APM_CMD_RSP_SHARED_MEM_MAP_REGIONS_V2: u32 = 0x0200_1009;
+        const APM_CMD_RSP_SHARED_MEM_MAP_REGIONS: u32 = 0x0200_1001;
+        const PRM_CMD_RSP_REQUEST_HW_RSC: u32 = 0x0200_1002;
+        const PRM_CMD_RSP_RELEASE_HW_RSC: u32 = 0x0200_1003;
         const GPR_IBASIC_RSP_RESULT: u32 = 0x0200_1005;
+        const APM_CMD_RSP_GET_SPF_STATE: u32 = 0x0200_1007;
+        const APM_CMD_RSP_SHARED_MEM_MAP_REGIONS_V2: u32 = 0x0200_1009;
+        const DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT: u32 = 0x0400_1001;
+        const DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2: u32 = 0x0400_100a;
+        const DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2: u32 = 0x0400_100b;
+
+        if opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT && body.len() >= 28 {
+            let sr = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            let bw = u16::from_le_bytes(body[16..18].try_into().unwrap());
+            let ch = u16::from_le_bytes(body[26..28].try_into().unwrap());
+            if (8000..=192_000).contains(&sr) && (1..=8).contains(&ch) {
+                self.port_media_fmt.insert(dst_port, (sr, ch, bw));
+                if self.qmi_traces.len() < 120 {
+                    self.qmi_traces.push(format!(
+                        "GPR MEDIA_FMT dst={:#x} rate={} ch={} bits={}",
+                        dst_port, sr, ch, bw
+                    ));
+                }
+            }
+            // Fall through to emit `GPR_IBASIC_RSP_RESULT(AR_EOK)`
+        }
+
+        if opcode == DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2 && body.len() >= 16 {
+            let data_addr_lsw = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let data_addr_msw = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            let data_handle = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            let data_size = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            let (md_addr_lsw, md_addr_msw, md_handle) = if body.len() >= 40 {
+                (
+                    u32::from_le_bytes(body[28..32].try_into().unwrap()),
+                    u32::from_le_bytes(body[32..36].try_into().unwrap()),
+                    u32::from_le_bytes(body[36..40].try_into().unwrap()),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let raw_addr = u64::from(data_addr_lsw) | (u64::from(data_addr_msw) << 32);
+            let guest_pa = if raw_addr >= 0x4000_0000 {
+                raw_addr
+            } else if let Some(&(base, _)) = self.mem_map_regions.get(&data_handle) {
+                base.wrapping_add(raw_addr)
+            } else {
+                raw_addr
+            };
+            let (sample_rate, channels, bits) = self
+                .port_media_fmt
+                .get(&dst_port)
+                .copied()
+                .unwrap_or((48_000, 2, 16));
+            self.pending_audio_events.push(GprAudioEvent::WriteBuffer {
+                src_domain,
+                dst_domain,
+                src_port,
+                dst_port,
+                token,
+                data_addr_lsw,
+                data_addr_msw,
+                data_handle,
+                guest_pa,
+                data_size,
+                md_addr_lsw,
+                md_addr_msw,
+                md_handle,
+                sample_rate,
+                channels,
+                bits,
+            });
+            return;
+        }
+
+        if opcode == DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2 && body.len() >= 16 {
+            let data_addr_lsw = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let data_addr_msw = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            let data_handle = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            let data_size = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            let (md_addr_lsw, md_addr_msw, md_handle) = if body.len() >= 28 {
+                (
+                    u32::from_le_bytes(body[16..20].try_into().unwrap()),
+                    u32::from_le_bytes(body[20..24].try_into().unwrap()),
+                    u32::from_le_bytes(body[24..28].try_into().unwrap()),
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let raw_addr = u64::from(data_addr_lsw) | (u64::from(data_addr_msw) << 32);
+            let guest_pa = if raw_addr >= 0x4000_0000 {
+                raw_addr
+            } else if let Some(&(base, _)) = self.mem_map_regions.get(&data_handle) {
+                base.wrapping_add(raw_addr)
+            } else {
+                raw_addr
+            };
+            let (sample_rate, channels, bits) = self
+                .port_media_fmt
+                .get(&dst_port)
+                .copied()
+                .unwrap_or((48_000, 1, 16));
+            self.pending_audio_events.push(GprAudioEvent::ReadBuffer {
+                src_domain,
+                dst_domain,
+                src_port,
+                dst_port,
+                token,
+                data_addr_lsw,
+                data_addr_msw,
+                data_handle,
+                guest_pa,
+                data_size,
+                md_addr_lsw,
+                md_addr_msw,
+                md_handle,
+                sample_rate,
+                channels,
+                bits,
+            });
+            return;
+        }
 
         let (rsp_opcode, payload): (u32, Vec<u8>) = if opcode == APM_CMD_GET_SPF_STATE {
             (APM_CMD_RSP_GET_SPF_STATE, 1u32.to_le_bytes().to_vec()) // SPF_STATUS_READY = 1
+        } else if opcode == PRM_CMD_REQUEST_HW_RSC || opcode == PRM_CMD_RELEASE_HW_RSC {
+            let param_id = if body.len() >= 20 {
+                u32::from_le_bytes(body[16..20].try_into().unwrap())
+            } else {
+                0x0800_102b
+            };
+            let mut p = Vec::with_capacity(8);
+            p.extend_from_slice(&param_id.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes()); // AR_EOK
+            let rsp_op = if opcode == PRM_CMD_REQUEST_HW_RSC {
+                PRM_CMD_RSP_REQUEST_HW_RSC
+            } else {
+                PRM_CMD_RSP_RELEASE_HW_RSC
+            };
+            (rsp_op, p)
         } else if opcode == APM_CMD_SHARED_MEM_MAP_REGIONS
             || opcode == APM_CMD_SHARED_MEM_MAP_REGIONS_V2
         {
             let handle = self.next_mem_map_handle;
             self.next_mem_map_handle = self.next_mem_map_handle.wrapping_add(1).max(1);
+            // `apm_cmd_shared_mem_map_regions_t` (`0x0100_100c`) has an 8-byte header
+            // (`mem_pool_id: u16`, `num_regions: u16`, `property_flag: u32`) followed
+            // immediately by `apm_shared_map_region_payload_t` at `[8..20]`.
+            // `V2` (`0x0100_102d`) prepends an 8-byte satellite/master header (`[16..28]`).
+            let region_off = if opcode == APM_CMD_SHARED_MEM_MAP_REGIONS_V2 && body.len() >= 28 {
+                16usize
+            } else {
+                8usize
+            };
+            if body.len() >= region_off + 12 {
+                let lsw = u32::from_le_bytes(body[region_off..region_off + 4].try_into().unwrap());
+                let msw =
+                    u32::from_le_bytes(body[region_off + 4..region_off + 8].try_into().unwrap());
+                let sz =
+                    u32::from_le_bytes(body[region_off + 8..region_off + 12].try_into().unwrap());
+                let addr = u64::from(lsw) | (u64::from(msw) << 32);
+                self.mem_map_regions.insert(handle, (addr, sz));
+                if self.qmi_traces.len() < 120 {
+                    self.qmi_traces.push(format!(
+                        "GPR MEM_MAP h={handle} base={addr:#x} size={sz} body={}B",
+                        body.len()
+                    ));
+                }
+            }
             let rsp = if opcode == APM_CMD_SHARED_MEM_MAP_REGIONS_V2 {
                 APM_CMD_RSP_SHARED_MEM_MAP_REGIONS_V2
             } else {
@@ -1130,25 +1411,25 @@ impl GlinkQrtrSensorHub {
             };
             (rsp, handle.to_le_bytes().to_vec())
         } else {
+            if opcode == APM_CMD_SHARED_MEM_UNMAP_REGIONS && body.len() >= 4 {
+                let h = u32::from_le_bytes(body[0..4].try_into().unwrap());
+                self.mem_map_regions.remove(&h);
+            }
             let mut p = Vec::with_capacity(8);
             p.extend_from_slice(&opcode.to_le_bytes());
             p.extend_from_slice(&0u32.to_le_bytes()); // AR_EOK
             (GPR_IBASIC_RSP_RESULT, p)
         };
 
-        let total_len = (24 + payload.len()) as u32;
-        // GPR header word0: version[3:0]=0, hdr_size_words[7:4]=6 (24 B), packet_size[23:8]=total_len
-        let w0 = (6u32 << 4) | ((total_len & 0xffff) << 8);
-        let mut rsp = Vec::with_capacity(total_len as usize);
-        rsp.extend_from_slice(&w0.to_le_bytes());
-        rsp.push(dst_domain); // new src_domain
-        rsp.push(src_domain); // new dst_domain
-        rsp.extend_from_slice(&0u16.to_le_bytes());
-        rsp.extend_from_slice(&dst_port.to_le_bytes()); // new src_port
-        rsp.extend_from_slice(&src_port.to_le_bytes()); // new dst_port
-        rsp.extend_from_slice(&token.to_le_bytes());
-        rsp.extend_from_slice(&rsp_opcode.to_le_bytes());
-        rsp.extend_from_slice(&payload);
+        let rsp = build_gpr_packet(
+            dst_domain,
+            src_domain,
+            dst_port,
+            src_port,
+            token,
+            rsp_opcode,
+            &payload,
+        );
 
         if self.qmi_traces.len() < 120 {
             self.qmi_traces.push(format!(
@@ -1728,6 +2009,39 @@ impl GlinkQrtrSensorHub {
                         }
                     };
                 if let Some(dt) = target_dt {
+                    if matches!(dt, "accel_cal" | "gyro_cal" | "mag_cal") {
+                        // Host `HostSensorBridge` already delivers calibrated values; emit an
+                        // immediate zero-bias `sns_cal_event` (`status = ACCURACY_HIGH = 3`)
+                        // so `sensors.qsh.so` unlocks calibrated Gyro/Accel/Mag immediately.
+                        let mut cal_pb = Vec::with_capacity(32);
+                        for _ in 0..3 {
+                            pb_write_float(&mut cal_pb, 1, 0.0); // bias = [0, 0, 0]
+                        }
+                        for _ in 0..3 {
+                            pb_write_float(&mut cal_pb, 2, 1.0); // scale_factor = [1, 1, 1]
+                        }
+                        pb_write_varint_field(&mut cal_pb, 4, 3); // status = HIGH
+                        let ev_pb = encode_sns_client_event_envelope_ts(
+                            suid_lo,
+                            suid_hi,
+                            SNS_CAL_MSGID_EVENT,
+                            self.qtimer_ticks_now(),
+                            &cal_pb,
+                        );
+                        let ind_txn = self.next_ind_txn;
+                        self.next_ind_txn = self.next_ind_txn.wrapping_add(1).max(1);
+                        let ind = encode_sns_client_ind(ind_txn, client_id, &ev_pb);
+                        self.pending_qrtr_tx.push_back(encode_qrtr_v1(
+                            QRTR_TYPE_DATA,
+                            QRTR_NODE_ADSP,
+                            QRTR_PORT_SNS_CLIENT,
+                            0,
+                            src_node,
+                            src_port,
+                            &ind,
+                        ));
+                        return;
+                    }
                     self.active_subs.insert(
                         (src_node, src_port, suid_lo, suid_hi),
                         GuestSensorSub {
@@ -1807,7 +2121,112 @@ impl Default for GlinkQrtrSensorHub {
     }
 }
 
-// --- GLINK / FIFO / QRTR / QMI / Protobuf wire helpers ---
+// --- GLINK / FIFO / QRTR / QMI / GPR / Protobuf wire helpers ---
+
+pub fn build_gpr_packet(
+    src_domain: u8,
+    dst_domain: u8,
+    src_port: u32,
+    dst_port: u32,
+    token: u32,
+    opcode: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let total_len = (24 + payload.len()) as u32;
+    let w0 = (6u32 << 4) | ((total_len & 0xffff) << 8);
+    let mut rsp = Vec::with_capacity(total_len as usize);
+    rsp.extend_from_slice(&w0.to_le_bytes());
+    rsp.push(src_domain);
+    rsp.push(dst_domain);
+    rsp.extend_from_slice(&0u16.to_le_bytes());
+    rsp.extend_from_slice(&src_port.to_le_bytes());
+    rsp.extend_from_slice(&dst_port.to_le_bytes());
+    rsp.extend_from_slice(&token.to_le_bytes());
+    rsp.extend_from_slice(&opcode.to_le_bytes());
+    rsp.extend_from_slice(payload);
+    rsp
+}
+
+/// Build `DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2` (`0x0500_1004`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_gpr_wr_done_v2(
+    src_domain: u8,
+    dst_domain: u8,
+    src_port: u32,
+    dst_port: u32,
+    token: u32,
+    data_addr_lsw: u32,
+    data_addr_msw: u32,
+    data_handle: u32,
+    md_addr_lsw: u32,
+    md_addr_msw: u32,
+    md_handle: u32,
+) -> Vec<u8> {
+    const DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2: u32 = 0x0500_1004;
+    let mut p = Vec::with_capacity(32);
+    p.extend_from_slice(&data_addr_lsw.to_le_bytes());
+    p.extend_from_slice(&data_addr_msw.to_le_bytes());
+    p.extend_from_slice(&data_handle.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // data_status = AR_EOK
+    p.extend_from_slice(&md_addr_lsw.to_le_bytes());
+    p.extend_from_slice(&md_addr_msw.to_le_bytes());
+    p.extend_from_slice(&md_handle.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // md_status = AR_EOK
+    build_gpr_packet(
+        src_domain,
+        dst_domain,
+        src_port,
+        dst_port,
+        token,
+        DATA_CMD_RSP_WR_SH_MEM_EP_DATA_BUFFER_DONE_V2,
+        &p,
+    )
+}
+
+/// Build `DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_DONE_V2` (`0x0500_1005`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_gpr_rd_done_v2(
+    src_domain: u8,
+    dst_domain: u8,
+    src_port: u32,
+    dst_port: u32,
+    token: u32,
+    data_addr_lsw: u32,
+    data_addr_msw: u32,
+    data_handle: u32,
+    data_size: u32,
+    md_addr_lsw: u32,
+    md_addr_msw: u32,
+    md_handle: u32,
+) -> Vec<u8> {
+    const DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_DONE_V2: u32 = 0x0500_1005;
+    let mut p = Vec::with_capacity(64);
+    p.extend_from_slice(&0u32.to_le_bytes()); // status = AR_EOK
+    p.extend_from_slice(&0u32.to_le_bytes()); // data_status = AR_EOK
+    p.extend_from_slice(&data_addr_lsw.to_le_bytes());
+    p.extend_from_slice(&data_addr_msw.to_le_bytes());
+    p.extend_from_slice(&data_handle.to_le_bytes());
+    p.extend_from_slice(&data_size.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // offset = 0
+    p.extend_from_slice(&0u32.to_le_bytes()); // timestamp_lsw
+    p.extend_from_slice(&0u32.to_le_bytes()); // timestamp_msw
+    p.extend_from_slice(&0u32.to_le_bytes()); // flags
+    p.extend_from_slice(&0u32.to_le_bytes()); // num_frames
+    p.extend_from_slice(&0u32.to_le_bytes()); // md_status = AR_EOK
+    p.extend_from_slice(&md_addr_lsw.to_le_bytes());
+    p.extend_from_slice(&md_addr_msw.to_le_bytes());
+    p.extend_from_slice(&md_handle.to_le_bytes());
+    p.extend_from_slice(&0u32.to_le_bytes()); // md_size = 0
+    build_gpr_packet(
+        src_domain,
+        dst_domain,
+        src_port,
+        dst_port,
+        token,
+        DATA_CMD_RSP_RD_SH_MEM_EP_DATA_BUFFER_DONE_V2,
+        &p,
+    )
+}
 
 fn align8(n: usize) -> usize {
     (n + 7) & !7
@@ -2245,6 +2664,16 @@ fn encode_attr_value_float(f: f32) -> Vec<u8> {
     wrap
 }
 
+fn encode_attr_value_floats(vals: &[f32]) -> Vec<u8> {
+    let mut wrap = Vec::new();
+    for &f in vals {
+        let mut val = Vec::new();
+        pb_write_float(&mut val, 3, f);
+        pb_write_len_delim(&mut wrap, 1, &val);
+    }
+    wrap
+}
+
 fn encode_attr_value_range(min_v: f32, max_v: f32) -> Vec<u8> {
     let mut v1 = Vec::new();
     pb_write_float(&mut v1, 3, min_v);
@@ -2275,7 +2704,15 @@ fn encode_attr_event_msg(spec: &VirtualSensorSpec) -> Vec<u8> {
     push_attr(&mut attrs, ATTR_AVAILABLE, &encode_attr_value_bool(true));
     push_attr(&mut attrs, ATTR_VERSION, &encode_attr_value_int(1));
     push_attr(&mut attrs, ATTR_API, &encode_attr_value_str(spec.proto_api));
-    push_attr(&mut attrs, ATTR_RATES, &encode_attr_value_float(spec.rate_hz));
+    if spec.stream_type == 0 {
+        let rates: Vec<f32> = [5.0, 10.0, 25.0, 50.0, spec.rate_hz]
+            .into_iter()
+            .filter(|&r| r <= spec.rate_hz)
+            .collect();
+        push_attr(&mut attrs, ATTR_RATES, &encode_attr_value_floats(&rates));
+    } else {
+        push_attr(&mut attrs, ATTR_RATES, &encode_attr_value_float(spec.rate_hz));
+    }
     push_attr(&mut attrs, ATTR_RESOLUTIONS, &encode_attr_value_float(spec.resolution));
     push_attr(&mut attrs, ATTR_FIFO_SIZE, &encode_attr_value_int(64));
     push_attr(&mut attrs, ATTR_ACTIVE_CURRENT, &encode_attr_value_int(150));
@@ -2285,10 +2722,14 @@ fn encode_attr_event_msg(spec: &VirtualSensorSpec) -> Vec<u8> {
         ATTR_RANGES,
         &encode_attr_value_range(spec.min_range, spec.max_range),
     );
-    push_attr(&mut attrs, ATTR_STREAM_TYPE, &encode_attr_value_int(spec.stream_type));
+    push_attr(&mut attrs, ATTR_OP_MODES, &encode_attr_value_str("NORMAL"));
     push_attr(&mut attrs, ATTR_DRI, &encode_attr_value_bool(false));
     push_attr(&mut attrs, ATTR_STREAM_SYNC, &encode_attr_value_bool(false));
     push_attr(&mut attrs, ATTR_EVENT_SIZE, &encode_attr_value_int(16));
+    push_attr(&mut attrs, ATTR_STREAM_TYPE, &encode_attr_value_int(spec.stream_type));
+    push_attr(&mut attrs, ATTR_DYNAMIC, &encode_attr_value_bool(false));
+    // `SNS_STD_SENSOR_RIGID_BODY_TYPE_DISPLAY = 0` (mandatory for `sensors.qsh.so` pairing)
+    push_attr(&mut attrs, ATTR_RIGID_BODY, &encode_attr_value_int(0));
     push_attr(
         &mut attrs,
         ATTR_PHYSICAL_SENSOR,

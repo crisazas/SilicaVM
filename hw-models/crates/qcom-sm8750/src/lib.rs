@@ -7,6 +7,7 @@
 
 pub mod cmd_db;
 pub mod geni_i2c;
+pub mod host_audio;
 pub mod host_buttons;
 pub mod host_sensors;
 pub mod host_touch;
@@ -31,12 +32,14 @@ pub use geni_i2c::{
     ATMEL_MXT_I2C_ADDR, SM8750_GENI_I2C0_BASE, SM8750_GENI_I2C0_SIZE, SM8750_QUPV3_1_BASE,
     SM8750_QUPV3_1_SIZE,
 };
+pub use host_audio::{CaptureRequest, HapticPulse, HostAudioBridge, PlaybackSubmission};
 pub use host_buttons::{spawn_host_button_bridge, HostButton};
 pub use host_sensors::{HostSensorBridge, HostSensorSample};
 pub use host_touch::{discover_host_touchscreen, spawn_host_touch_bridge, wake_host_touchscreen};
 pub use ipcc_glink::{
-    GlinkQrtrSensorHub, SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK,
-    SM8750_IPCC_BASE, SM8750_IPCC_SIZE,
+    build_gpr_rd_done_v2, build_gpr_wr_done_v2, GlinkQrtrSensorHub, GprAudioEvent,
+    SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, SM8750_IPCC_BASE,
+    SM8750_IPCC_SIZE,
 };
 pub use keymint_ta::Sm8750KeyMintTa;
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};

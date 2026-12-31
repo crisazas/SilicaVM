@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use core_bus::{AccessWidth, MmioDevice, MmioRange};
 
+use crate::host_audio::HapticPulse;
+
 pub const SM8750_QUPV3_1_BASE: u64 = 0x00ac_0000;
 pub const SM8750_QUPV3_1_SIZE: u64 = 0x0000_2000;
 
@@ -17,6 +19,8 @@ pub const SM8750_GENI_I2C0_SIZE: u64 = 0x0000_4000;
 
 pub const ATMEL_MXT_I2C_ADDR: u8 = 0x4a;
 pub const CS40L25A_I2C_ADDR: u8 = 0x40;
+pub const CS35L45_L_I2C_ADDR: u8 = 0x30;
+pub const CS35L45_R_I2C_ADDR: u8 = 0x31;
 
 // QUPv3 wrapper register offsets
 const QUP_HW_VER_REG: u64 = 0x0004;
@@ -443,6 +447,7 @@ pub struct Cs40l25aVibrator {
     ym_unpacked: HashMap<u32, u32>,
     basic_heartbeat: u32,
     halo_heartbeat: u32,
+    pending_pulses: Vec<HapticPulse>,
 }
 
 const CS40L25_DEVID: u32 = 0x0000_0000;
@@ -496,7 +501,12 @@ impl Cs40l25aVibrator {
             ym_unpacked: HashMap::new(),
             basic_heartbeat: 1,
             halo_heartbeat: 1,
+            pending_pulses: Vec::new(),
         }
+    }
+
+    pub fn take_pending_pulses(&mut self) -> Vec<HapticPulse> {
+        std::mem::take(&mut self.pending_pulses)
     }
 
     fn active_fw_id(&self) -> u32 {
@@ -580,7 +590,26 @@ impl Cs40l25aVibrator {
                 }
             }
             CS40L25_MBOX_1 | CS40L25_MBOX_2 => {
-                // Playback trigger/index virtual mailboxes ACK immediately with 0xffff_ffff (-1)
+                // Playback trigger/index virtual mailboxes ACK immediately with 0xffff_ffff (-1).
+                // Emit a crisp physical LRA haptic pulse when starting a waveform
+                // (ignore stop=0x0500_0000, hibernate=0x0500_0001, zero, and 0xffff_ffff).
+                let is_non_trigger =
+                    val == 0 || val == 0xffff_ffff || (val >> 24) == 0x05;
+                if !is_non_trigger {
+                    let wave_idx = val & 0xffff;
+                    let (duration_ms, amplitude, freq_hz) = if wave_idx <= 4 {
+                        (18, 0.72, 185.0) // crisp UI tap / keyboard click
+                    } else if wave_idx <= 16 {
+                        (35, 0.80, 175.0) // medium confirmation / back gesture
+                    } else {
+                        (70, 0.85, 165.0) // stronger oneshot / notification buzz
+                    };
+                    self.pending_pulses.push(HapticPulse {
+                        duration_ms,
+                        amplitude,
+                        freq_hz,
+                    });
+                }
                 self.regs.insert(addr, 0xffff_ffff);
             }
             CS40L25_MBOX_4 => {
@@ -706,6 +735,87 @@ impl Cs40l25aVibrator {
     }
 }
 
+/// Clean-room Cirrus Logic CS35L45 (`cirrus,cs35l45`) stereo smart speaker amplifier
+/// I2C register model (32-bit big-endian address + 32-bit big-endian value regmap).
+///
+/// Allows stock `cirrus_cs35l45.ko` to probe cleanly for both `L` (`0x30`) and `R` (`0x31`)
+/// instances so `machine_dlkm.ko`'s `msm_codec_conf` (`L`/`R` prefixes) binds exclusively to
+/// the two amplifiers rather than leaking `"L "` onto `lpass-cdc`.
+pub struct Cs35l45Amp {
+    reg_ptr: u32,
+    regs: HashMap<u32, u32>,
+}
+
+const CS35L45_DEVID: u32 = 0x0000_0000;
+const CS35L45_REVID: u32 = 0x0000_0004;
+const CS35L45_RELID: u32 = 0x0000_000c;
+const CS35L45_OTPID: u32 = 0x0000_0010;
+const CS35L45_IRQ1_EINT_4: u32 = 0x0000_e01c;
+
+impl Cs35l45Amp {
+    pub fn new() -> Self {
+        let mut regs = HashMap::new();
+        regs.insert(CS35L45_IRQ1_EINT_4, 0x0000_0002); // OTP_BOOT_DONE
+        Self { reg_ptr: 0, regs }
+    }
+
+    fn read_reg(&self, addr: u32) -> u32 {
+        match addr {
+            CS35L45_DEVID => 0x0035_a450,
+            CS35L45_REVID => 0x0000_00b2,
+            CS35L45_RELID => 0x0000_0001,
+            CS35L45_OTPID => 0x0000_0001,
+            CS35L45_IRQ1_EINT_4 => self.regs.get(&addr).copied().unwrap_or(0x0000_0002),
+            _ => self.regs.get(&addr).copied().unwrap_or(0),
+        }
+    }
+
+    fn write_reg(&mut self, addr: u32, val: u32) {
+        if addr == CS35L45_IRQ1_EINT_4 {
+            // Keep OTP_BOOT_DONE sticky if re-initialized on resume
+            self.regs.insert(addr, 0x0000_0002);
+        } else {
+            self.regs.insert(addr, val);
+        }
+    }
+
+    pub fn i2c_write(&mut self, data: &[u8]) {
+        if data.len() < 4 {
+            return;
+        }
+        let mut addr = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        self.reg_ptr = addr;
+        let payload = &data[4..];
+        let mut off = 0usize;
+        while off + 4 <= payload.len() {
+            let val = u32::from_be_bytes([
+                payload[off],
+                payload[off + 1],
+                payload[off + 2],
+                payload[off + 3],
+            ]);
+            self.write_reg(addr, val);
+            addr = addr.wrapping_add(4);
+            off += 4;
+        }
+    }
+
+    pub fn i2c_read(&mut self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut addr = self.reg_ptr;
+        let mut off = 0usize;
+        while off < len {
+            let val = self.read_reg(addr).to_be_bytes();
+            let n = (len - off).min(4);
+            out[off..off + n].copy_from_slice(&val[..n]);
+            addr = addr.wrapping_add(4);
+            off += 4;
+        }
+        self.reg_ptr = addr;
+        out
+    }
+}
+
 /// Pending SE-DMA request exported to the VMM adapter (which has `GuestMemory` access).
 #[derive(Debug, Clone, Copy)]
 pub enum GeniDmaOp {
@@ -719,6 +829,8 @@ pub struct Sm8750GeniI2c {
     size: u64,
     touch: Arc<Mutex<AtmelMxtTouch>>,
     vibrator: Cs40l25aVibrator,
+    amp_l: Cs35l45Amp,
+    amp_r: Cs35l45Amp,
     regs: HashMap<u64, u32>,
     dma_mode: bool,
     tx_trans_len: usize,
@@ -747,6 +859,8 @@ impl Sm8750GeniI2c {
             size,
             touch,
             vibrator: Cs40l25aVibrator::new(),
+            amp_l: Cs35l45Amp::new(),
+            amp_r: Cs35l45Amp::new(),
             regs: HashMap::new(),
             dma_mode: false,
             tx_trans_len: 0,
@@ -777,8 +891,15 @@ impl Sm8750GeniI2c {
         self.pending_dma.take()
     }
 
+    pub fn take_haptic_pulses(&mut self) -> Vec<HapticPulse> {
+        self.vibrator.take_pending_pulses()
+    }
+
     fn has_slave(addr: u8) -> bool {
-        addr == ATMEL_MXT_I2C_ADDR || addr == CS40L25A_I2C_ADDR
+        addr == ATMEL_MXT_I2C_ADDR
+            || addr == CS40L25A_I2C_ADDR
+            || addr == CS35L45_L_I2C_ADDR
+            || addr == CS35L45_R_I2C_ADDR
     }
 
     /// Complete an SE-DMA transfer executed by the VMM adapter against `GuestMemory`.
@@ -791,6 +912,12 @@ impl Sm8750GeniI2c {
             self.m_irq_status |= M_CMD_DONE_EN;
         } else if slave_addr == CS40L25A_I2C_ADDR {
             self.vibrator.i2c_write(data);
+            self.m_irq_status |= M_CMD_DONE_EN;
+        } else if slave_addr == CS35L45_L_I2C_ADDR {
+            self.amp_l.i2c_write(data);
+            self.m_irq_status |= M_CMD_DONE_EN;
+        } else if slave_addr == CS35L45_R_I2C_ADDR {
+            self.amp_r.i2c_write(data);
             self.m_irq_status |= M_CMD_DONE_EN;
         } else {
             self.m_irq_status |= M_CMD_DONE_EN | M_GP_IRQ_1_EN;
@@ -811,6 +938,12 @@ impl Sm8750GeniI2c {
         } else if slave_addr == CS40L25A_I2C_ADDR {
             self.m_irq_status |= M_CMD_DONE_EN;
             return Some(self.vibrator.i2c_read(len));
+        } else if slave_addr == CS35L45_L_I2C_ADDR {
+            self.m_irq_status |= M_CMD_DONE_EN;
+            return Some(self.amp_l.i2c_read(len));
+        } else if slave_addr == CS35L45_R_I2C_ADDR {
+            self.m_irq_status |= M_CMD_DONE_EN;
+            return Some(self.amp_r.i2c_read(len));
         } else {
             self.m_irq_status |= M_CMD_DONE_EN | M_GP_IRQ_1_EN;
         }
@@ -844,6 +977,14 @@ impl Sm8750GeniI2c {
                 self.vibrator.i2c_write(&self.tx_buf);
                 self.m_irq_status &= !M_TX_FIFO_WATERMARK_EN;
                 self.m_irq_status |= M_CMD_DONE_EN;
+            } else if addr == CS35L45_L_I2C_ADDR {
+                self.amp_l.i2c_write(&self.tx_buf);
+                self.m_irq_status &= !M_TX_FIFO_WATERMARK_EN;
+                self.m_irq_status |= M_CMD_DONE_EN;
+            } else if addr == CS35L45_R_I2C_ADDR {
+                self.amp_r.i2c_write(&self.tx_buf);
+                self.m_irq_status &= !M_TX_FIFO_WATERMARK_EN;
+                self.m_irq_status |= M_CMD_DONE_EN;
             } else {
                 self.m_irq_status &= !M_TX_FIFO_WATERMARK_EN;
                 self.m_irq_status |= M_CMD_DONE_EN | M_GP_IRQ_1_EN;
@@ -864,6 +1005,10 @@ impl Sm8750GeniI2c {
             }
         } else if slave_addr == CS40L25A_I2C_ADDR {
             self.vibrator.i2c_read(self.rx_trans_len)
+        } else if slave_addr == CS35L45_L_I2C_ADDR {
+            self.amp_l.i2c_read(self.rx_trans_len)
+        } else if slave_addr == CS35L45_R_I2C_ADDR {
+            self.amp_r.i2c_read(self.rx_trans_len)
         } else {
             self.m_irq_status |= M_CMD_DONE_EN | M_GP_IRQ_1_EN;
             self.irq_pulse = true;

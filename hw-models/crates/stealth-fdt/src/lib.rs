@@ -1404,6 +1404,8 @@ impl FdtBlob {
         const PHANDLE_UFS_CLK: u32 = 0x5001;
         const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
         const PHANDLE_SUN_TLMM: u32 = 0x5017;
+        const PHANDLE_CS35L45_L: u32 = 0x503d;
+        const PHANDLE_CS35L45_R: u32 = 0x503e;
         let soc = self.root.ensure_child_mut("soc");
         if soc.child("qcom,qupv3_1_geni_se@ac0000").is_some() {
             return;
@@ -1470,6 +1472,22 @@ impl FdtBlob {
         vib.set_prop_u32_cells("interrupts", &[66, 2]);
         vib.set_prop_str("status", "okay");
         i2c.children.push(vib);
+
+        // Native Cirrus Logic CS35L45 stereo smart speaker amplifiers (`cirrus_cs35l45.ko`)
+        // on the same GENI I2C0 bus so `sun-asoc-snd`'s `msm_codec_conf` (`L` / `R`) binds
+        // exclusively to `cs35l45@30` and `cs35l45@31` instead of prefixing `lpass-cdc`.
+        for (name, addr, dsp_name, ph) in [
+            ("cs35l45@30", 0x30u32, "L-cs35l45", PHANDLE_CS35L45_L),
+            ("cs35l45@31", 0x31u32, "R-cs35l45", PHANDLE_CS35L45_R),
+        ] {
+            let mut amp = FdtNode::new(name);
+            amp.set_prop_str("compatible", "cirrus,cs35l45");
+            amp.set_prop_u32_cells("reg", &[addr]);
+            amp.set_prop_u32_cells("phandle", &[ph]);
+            amp.set_prop_str("cirrus,dsp-part-name", dsp_name);
+            amp.set_prop_str("status", "okay");
+            i2c.children.push(amp);
+        }
 
         qup.children.push(i2c);
         soc.children.push(qup);
@@ -1617,6 +1635,12 @@ impl FdtBlob {
             audpkt.set_prop_str("qcom,audiopkt-ch-name", "apr_audio_svc");
             gpr.children.push(audpkt);
 
+            let mut prm = FdtNode::new("q6prm");
+            prm.set_prop_str("compatible", "qcom,audio_prm");
+            prm.set_prop_u32_cells("reg", &[0x07]); // GPR_SVC_PRM = 7
+            prm.set_prop_u32_cells("qcom,sleep-api-supported", &[1]);
+            gpr.children.push(prm);
+
             edge.children.push(gpr);
 
             // PMIC GLINK RPMSG channel (`PMIC_RTR_ADSP_APPS`) for `qti_pmic_glink.ko`
@@ -1659,10 +1683,168 @@ impl FdtBlob {
             soc.children.push(notify);
         }
 
+        // Native SM8750 AudioReach ALSA sound card (`lpass_cdc_dlkm.ko` + macro codecs +
+        // `machine_dlkm.ko` `qcom,sun-asoc-snd`) exposing `CODEC_DMA-LPAIF_WSA-RX-0` (stereo
+        // speaker), `CODEC_DMA-LPAIF_RXTX-TX-3` (mic), `CODEC_DMA-LPAIF_RXTX-RX-0..5`, and
+        // `MI2S`/`AUXPCM` backend PCMs so guest `PAL`/`AGM`/`GSL` stream real audio over GPR
+        // (`adsp_apps`) with zero `virtio-snd` traces.
+        const PHANDLE_LPASS_CDC: u32 = 0x503b;
+        const PHANDLE_WSA_DISABLED: u32 = 0x503c;
+        const PHANDLE_CS35L45_L: u32 = 0x503d;
+        const PHANDLE_CS35L45_R: u32 = 0x503e;
+        const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
+        if soc.child("qcom,msm-stub-codec").is_none() {
+            let mut stub_codec = FdtNode::new("qcom,msm-stub-codec");
+            stub_codec.set_prop_str("compatible", "qcom,msm-stub-codec");
+            stub_codec.set_prop_u32_cells("phandle", &[PHANDLE_STUB_CODEC]);
+            stub_codec.set_prop_str("status", "okay");
+            soc.children.push(stub_codec);
+        }
+
+        if soc.child("wsa-codec-disabled").is_none() {
+            let mut wsa_dis = FdtNode::new("wsa-codec-disabled");
+            wsa_dis.set_prop_u32_cells("phandle", &[PHANDLE_WSA_DISABLED]);
+            wsa_dis.set_prop_str("status", "disabled");
+            soc.children.push(wsa_dis);
+        }
+
         if soc.child("spf_core_platform").is_none() {
             let mut spf_plat = FdtNode::new("spf_core_platform");
             spf_plat.set_prop_str("compatible", "qcom,spf-core-platform");
             spf_plat.set_prop_str("status", "okay");
+
+            // LPASS CDC parent + 4 codec macro children (MMIO backed by VMM scratch windows)
+            let mut lpass_cdc = FdtNode::new("lpass-cdc");
+            lpass_cdc.set_prop_str("compatible", "qcom,lpass-cdc");
+            lpass_cdc.set_prop_u32_cells("phandle", &[PHANDLE_LPASS_CDC]);
+            lpass_cdc.set_prop_u32_cells("#address-cells", &[1]);
+            lpass_cdc.set_prop_u32_cells("#size-cells", &[1]);
+            lpass_cdc.set_prop_u32_cells("qcom,lpass-cdc-version", &[7]);
+            lpass_cdc.set_prop_u32_cells("qcom,num-macros", &[4]);
+            lpass_cdc.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK, PHANDLE_UFS_CLK]);
+            lpass_cdc.properties.insert(
+                "clock-names".to_string(),
+                b"lpass_core_hw_vote\0lpass_audio_hw_vote\0".to_vec(),
+            );
+            lpass_cdc.set_prop_str("status", "okay");
+
+            let mut clk_mngr = FdtNode::new("lpass-cdc-clk-rsc-mngr");
+            clk_mngr.set_prop_str("compatible", "qcom,lpass-cdc-clk-rsc-mngr");
+            clk_mngr.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK; 8]);
+            clk_mngr.properties.insert(
+                "clock-names".to_string(),
+                b"tx_core_clk\0rx_core_clk\0wsa_core_clk\0wsa2_core_clk\0rx_tx_core_clk\0wsa_tx_core_clk\0wsa2_tx_core_clk\0va_core_clk\0".to_vec(),
+            );
+            clk_mngr.set_prop_u32_cells(
+                "qcom,fs-gen-sequence",
+                &[
+                    0x3000, 1, 1,
+                    0x3004, 3, 3,
+                    0x3004, 3, 1,
+                    0x3080, 2, 2,
+                ],
+            );
+            clk_mngr.set_prop_u32_cells("qcom,rx_mclk_mode_muxsel", &[0x06be_c0d8]);
+            clk_mngr.set_prop_u32_cells("qcom,wsa_mclk_mode_muxsel", &[0x06be_c0e0]);
+            clk_mngr.set_prop_str("status", "okay");
+            lpass_cdc.children.push(clk_mngr);
+
+            let mut wsa_macro = FdtNode::new("wsa-macro@6B00000");
+            wsa_macro.set_prop_str("compatible", "qcom,lpass-cdc-wsa-macro");
+            wsa_macro.set_prop_u32_cells("reg", &[0x06b0_0000, 0x0]);
+            wsa_macro.set_prop_u32_cells("wsa_data_fs_ctl_reg", &[0x06b6_f000]);
+            wsa_macro.set_prop_u32_cells("qcom,is-used-swr-gpio", &[0]);
+            wsa_macro.set_prop_u32_cells("qcom,default-clk-id", &[6]);
+            wsa_macro.set_prop_u32_cells("#cooling-cells", &[2]);
+            wsa_macro.set_prop_u32_cells("qcom,noise-gate-mode", &[2]);
+            wsa_macro.set_prop_u32_cells("qcom,thermal-max-state", &[11]);
+            wsa_macro.set_prop_u32_cells("qcom,wsa-rloads", &[2, 2]);
+            wsa_macro.set_prop_u32_cells("qcom,wsa-system-gains", &[0, 9, 0, 9]);
+            wsa_macro.set_prop_u32_cells("qcom,wsa-bat-cfgs", &[4, 4]);
+            wsa_macro.set_prop_str("status", "okay");
+            lpass_cdc.children.push(wsa_macro);
+
+            let mut rx_macro = FdtNode::new("rx-macro@6AC0000");
+            rx_macro.set_prop_str("compatible", "qcom,lpass-cdc-rx-macro");
+            rx_macro.set_prop_u32_cells("reg", &[0x06ac_0000, 0x0]);
+            rx_macro.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            rx_macro.set_prop_str("clock-names", "rx_mclk2_2x_clk");
+            rx_macro.set_prop_u32_cells("qcom,rx_mclk_mode_muxsel", &[0x06be_c0d8]);
+            rx_macro.set_prop_u32_cells("qcom,is-used-swr-gpio", &[0]);
+            rx_macro.set_prop_u32_cells("qcom,default-clk-id", &[5]);
+            rx_macro.set_prop_str("status", "okay");
+            lpass_cdc.children.push(rx_macro);
+
+            let mut tx_macro = FdtNode::new("tx-macro@6AE0000");
+            tx_macro.set_prop_str("compatible", "qcom,lpass-cdc-tx-macro");
+            tx_macro.set_prop_u32_cells("reg", &[0x06ae_0000, 0x0]);
+            tx_macro.set_prop_u32_cells("qcom,is-used-swr-gpio", &[0]);
+            tx_macro.set_prop_u32_cells("qcom,default-clk-id", &[0]);
+            tx_macro.set_prop_str("status", "okay");
+            lpass_cdc.children.push(tx_macro);
+
+            let mut va_macro = FdtNode::new("va-macro@7660000");
+            va_macro.set_prop_str("compatible", "qcom,lpass-cdc-va-macro");
+            va_macro.set_prop_u32_cells("reg", &[0x0766_0000, 0x0]);
+            va_macro.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            va_macro.set_prop_str("clock-names", "lpass_audio_hw_vote");
+            va_macro.set_prop_u32_cells("va-vdd-micb-supply", &[PHANDLE_UFS_REG_1P8]);
+            va_macro.set_prop_u32_cells("qcom,va-vdd-micb-voltage", &[1_800_000, 1_800_000]);
+            va_macro.set_prop_u32_cells("qcom,va-vdd-micb-current", &[1500]);
+            va_macro.set_prop_u32_cells("qcom,va-dmic-clk-div-factor", &[16, 16, 16, 16]);
+            va_macro.set_prop_u32_cells("qcom,is-used-swr-gpio", &[0]);
+            va_macro.set_prop_u32_cells("qcom,use-clk-id", &[3]);
+            va_macro.set_prop_u32_cells("qcom,default-clk-id", &[0]);
+            va_macro.set_prop_str("status", "okay");
+            lpass_cdc.children.push(va_macro);
+
+            spf_plat.children.push(lpass_cdc);
+
+            let mut snd = FdtNode::new("sound");
+            snd.set_prop_str("compatible", "qcom,sun-asoc-snd");
+            snd.set_prop_str("qcom,model", "sun-qrd-snd-card");
+            snd.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            snd.set_prop_str("clock-names", "lpass_audio_hw_vote");
+            snd.set_prop_u32_cells("qcom,wcd-disabled", &[1]);
+            snd.set_prop_u32_cells("qcom,wsa-max-devs", &[0]);
+            snd.properties
+                .insert("swr-haptics-unsupported".to_string(), Vec::new());
+            snd.set_prop_u32_cells("qcom,auxpcm-audio-intf", &[1]);
+            snd.set_prop_u32_cells("qcom,mi2s-audio-intf", &[1]);
+            snd.set_prop_u32_cells("qcom,tdm-audio-intf", &[0]);
+            snd.set_prop_u32_cells("qcom,ext-disp-audio-rx", &[0]);
+            snd.set_prop_u32_cells("qcom,wcn-bt", &[0]);
+            snd.set_prop_u32_cells(
+                "asoc-codec",
+                &[
+                    PHANDLE_STUB_CODEC,
+                    PHANDLE_LPASS_CDC,
+                    PHANDLE_CS35L45_L,
+                    PHANDLE_CS35L45_R,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                    PHANDLE_WSA_DISABLED,
+                ],
+            );
+            snd.properties.insert(
+                "asoc-codec-names".to_string(),
+                b"msm-stub-codec.1\0lpass-cdc\0cs35l45_l\0cs35l45_r\0wsa-codec1\0wsa-codec2\0wsa-codec3\0wsa-codec4\0wcd939x_codec\0wcd9378_codec\0swr-dmic.01\0swr-dmic.02\0swr-dmic.03\0swr-dmic.04\0swr-haptics\0".to_vec(),
+            );
+            snd.properties.insert(
+                "qcom,audio-routing".to_string(),
+                b"TX DMIC0\0Digital Mic0\0TX DMIC1\0Digital Mic1\0".to_vec(),
+            );
+            snd.set_prop_str("status", "okay");
+            spf_plat.children.push(snd);
+
             soc.children.push(spf_plat);
         }
 
@@ -1694,8 +1876,11 @@ impl FdtBlob {
             aion.properties.insert("qcom,non-hyp-assign".to_string(), Vec::new());
             aion.properties.insert("qcom,smmu-enabled".to_string(), Vec::new());
             aion.set_prop_u32_cells("qcom,smmu-version", &[2]);
-            aion.set_prop_u64_cells("qcom,smmu-sid-mask", &[0x0f]);
-            aion.set_prop_u32_cells("iommus", &[PHANDLE_AUDIO_IOMMU_STUB, 0x1001, 0x80]);
+            // Keep SID mask 0 so `msm_audio_ion` does not OR `(sid << 32)` onto DMA32
+            // guest physical addresses (`0x8000_0000..0xffff_ffff`), preserving exact GPAs
+            // for VMM AudioReach GPR shared-memory buffer reads/writes.
+            aion.set_prop_u64_cells("qcom,smmu-sid-mask", &[0x00]);
+            aion.set_prop_u32_cells("iommus", &[PHANDLE_AUDIO_IOMMU_STUB, 0x1000, 0x80]);
             aion.set_prop_str("status", "okay");
             soc.children.push(aion);
         }
@@ -1707,30 +1892,6 @@ impl FdtBlob {
             aion_cma.properties.insert("qcom,non-hyp-assign".to_string(), Vec::new());
             aion_cma.set_prop_str("status", "okay");
             soc.children.push(aion_cma);
-        }
-
-        // Native SM8750 ALSA stub sound card (`stub_dlkm.ko` + `machine_dlkm.ko`)
-        // exposing `/dev/snd/controlC0`, `/proc/asound/cards`, and `/sys/kernel/snd_card/card_state`
-        // so `vendor.audio-hal-aidl` (`audiohalservice.qti`), `audioserver`, and `AudioService`
-        // initialize cleanly with zero virtio-snd traces.
-        if soc.child("qcom,msm-stub-codec").is_none() {
-            let mut stub_codec = FdtNode::new("qcom,msm-stub-codec");
-            stub_codec.set_prop_str("compatible", "qcom,msm-stub-codec");
-            stub_codec.set_prop_u32_cells("phandle", &[PHANDLE_STUB_CODEC]);
-            stub_codec.set_prop_str("status", "okay");
-            soc.children.push(stub_codec);
-        }
-
-        if soc.child("sound").is_none() {
-            let mut snd = FdtNode::new("sound");
-            snd.set_prop_str("compatible", "qcom,sun-asoc-snd-stub");
-            snd.set_prop_str("qcom,model", "sun-mtp-snd-card");
-            snd.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
-            snd.set_prop_str("clock-names", "lpass_audio_hw_vote");
-            snd.set_prop_u32_cells("asoc-codec", &[PHANDLE_STUB_CODEC]);
-            snd.set_prop_str("asoc-codec-names", "msm-stub-codec.1");
-            snd.set_prop_str("status", "okay");
-            soc.children.push(snd);
         }
 
         // Inject authentic Snapdragon 8 Elite (SM8750) 6+2 Oryon CPU topology (`/cpus/cpu-map`)
