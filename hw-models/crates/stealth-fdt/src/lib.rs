@@ -511,7 +511,8 @@ impl FdtBlob {
         if soc.child("tsens0@c228000").is_none() {
             let mut tsens0 = FdtNode::new("tsens0@c228000");
             tsens0.set_prop_str("compatible", "qcom,tsens-v2");
-            tsens0.set_prop_u64_cells("reg", &[0x0c22_8000, 0x1000]);
+            // reg[0] = TM bank (+0x000), reg[1] = SROT bank (+0x200, TSENS_EN = 1)
+            tsens0.set_prop_u64_cells("reg", &[0x0c22_8000, 0x200, 0x0c22_8200, 0x200]);
             tsens0.set_prop_u32_cells("#qcom,sensors", &[15]);
             tsens0.set_prop_u32_cells("#thermal-sensor-cells", &[1]);
             tsens0.set_prop_str("status", "okay");
@@ -521,11 +522,20 @@ impl FdtBlob {
         if soc.child("tsens1@c229000").is_none() {
             let mut tsens1 = FdtNode::new("tsens1@c229000");
             tsens1.set_prop_str("compatible", "qcom,tsens-v2");
-            tsens1.set_prop_u64_cells("reg", &[0x0c22_9000, 0x1000]);
+            tsens1.set_prop_u64_cells("reg", &[0x0c22_9000, 0x200, 0x0c22_9200, 0x200]);
             tsens1.set_prop_u32_cells("#qcom,sensors", &[7]);
             tsens1.set_prop_u32_cells("#thermal-sensor-cells", &[1]);
             tsens1.set_prop_str("status", "okay");
             soc.children.push(tsens1);
+        }
+
+        if soc.child("tcsr-mutex@1f40000").is_none() {
+            let mut tcsr = FdtNode::new("tcsr-mutex@1f40000");
+            tcsr.set_prop_str("compatible", "qcom,tcsr-mutex");
+            tcsr.set_prop_u64_cells("reg", &[0x01f4_0000, 0x20000]);
+            tcsr.set_prop_u32_cells("#hwlock-cells", &[1]);
+            tcsr.set_prop_str("status", "okay");
+            soc.children.push(tcsr);
         }
 
         if soc.child("ufsphy_mem@1d80000").is_none() {
@@ -581,8 +591,16 @@ impl FdtBlob {
 
         if soc.child("qcom,kgsl-3d0@3d00000").is_none() {
             let mut gpu = FdtNode::new("qcom,kgsl-3d0@3d00000");
-            gpu.set_prop_str("compatible", "qcom,kgsl-3d0");
-            gpu.set_prop_u64_cells("reg", &[0x03d0_0000, 0x10_0000]);
+            gpu.properties.insert(
+                "compatible".to_string(),
+                b"qcom,adreno-gpu-gen8-0-1\0qcom,kgsl-3d0\0".to_vec(),
+            );
+            gpu.set_prop_u64_cells("reg", &[0x03d0_0000, 0x40000]);
+            gpu.set_prop_str("reg-names", "kgsl_3d0_reg_memory");
+            gpu.set_prop_u32_cells("qcom,chipid", &[0x4405_0001]);
+            gpu.set_prop_str("qcom,gpu-model", "Adreno830v2");
+            gpu.set_prop_u32_cells("qcom,ubwc-mode", &[5]);
+            gpu.set_prop_u32_cells("qcom,min-access-length", &[0x20]);
             gpu.set_prop_str("status", "okay");
             soc.children.push(gpu);
         }

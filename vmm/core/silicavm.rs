@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use adreno_kgsl_proxy::mmio::SM8750_KGSL_MMIO_BASE;
 use adreno_kgsl_proxy::Adreno830MmioProxy;
+use adreno_kgsl_proxy::HostKgslDevice;
 use core_bus::AccessWidth;
 use core_bus::MmioDevice;
 use devices::Bus;
@@ -40,9 +41,11 @@ use devices::IrqLevelEvent;
 use devices::Suspendable;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750RpmhStub;
+use qcom_sm8750::Sm8750TcsrMutex;
 use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
 use qcom_sm8750::Sm8750UfsPhyStub;
+use qcom_sm8750::SM8750_TCSR_MUTEX_BASE;
 use qcom_sm8750::UfsLun;
 use qcom_sm8750::SM8750_UFS_PHY_MMIO_BASE;
 use resources::SystemAllocator;
@@ -584,7 +587,36 @@ pub fn register_platform_devices(
                 )
                 .map_err(|e| format!("failed to insert sm8750-ufs-aux: {e}"))?;
 
-            let gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
+            let tcsr = Sm8750TcsrMutex::new(SM8750_TCSR_MUTEX_BASE);
+            let tcsr_range = tcsr.mmio_range();
+            mmio_bus
+                .insert(
+                    Arc::new(Mutex::new(MmioDeviceAdapter::new(tcsr))),
+                    tcsr_range.base,
+                    tcsr_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-tcsr-mutex: {e}"))?;
+
+            let mut gpu = Adreno830MmioProxy::new(SM8750_KGSL_MMIO_BASE);
+            match HostKgslDevice::open() {
+                Ok(host_dev) => {
+                    let p = host_dev.properties().clone();
+                    gpu.attach_host_kgsl(host_dev);
+                    base::info!(
+                        "SilicaVM: attached physical host /dev/kgsl-3d0 ({}, chip_id={:#x}, {}-bit SMMU, GMEM={} KiB)",
+                        p.gpu_model,
+                        p.chip_id,
+                        p.bitness,
+                        p.gmem_size_bytes / 1024
+                    );
+                }
+                Err(e) => {
+                    base::warn!(
+                        "SilicaVM: host /dev/kgsl-3d0 unavailable ({}); Adreno830 MMIO running in register-only mode",
+                        e
+                    );
+                }
+            }
             let gpu_range = gpu.mmio_range();
             mmio_bus
                 .insert(

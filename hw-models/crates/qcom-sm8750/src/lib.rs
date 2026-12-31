@@ -7,6 +7,7 @@
 
 pub mod qsee_smc;
 pub mod rpmh;
+pub mod tcsr_mutex;
 pub mod thermal;
 pub mod uart;
 pub mod ufs_ice;
@@ -14,6 +15,7 @@ pub mod ufs_phy;
 
 pub use qsee_smc::Sm8750QseeSmc;
 pub use rpmh::Sm8750RpmhStub;
+pub use tcsr_mutex::{Sm8750TcsrMutex, SM8750_TCSR_MUTEX_BASE, SM8750_TCSR_MUTEX_SIZE};
 pub use thermal::Sm8750ThermalStub;
 pub use uart::Sm8750GeniUart;
 pub use ufs_ice::{Sm8750UfsIceStub, UfsLun};

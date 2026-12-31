@@ -7,3 +7,4 @@ description = "Same-silicon Qualcomm Adreno 830 MMIO/GMU model, PM4 packet rewri
 
 [dependencies]
 core-bus = { path = "../core-bus" }
+libc = "0.2"

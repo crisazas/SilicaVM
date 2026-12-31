@@ -611,6 +611,7 @@ case "${SUBCMD}" in
   install-ksu-hugepage) cmd_install_ksu_hugepage "$@" ;;
   load-mods)            cmd_load_mods "$@" ;;
   smoke-test)           cmd_smoke_test "$@" ;;
+  probe-phase2)         cmd_ctl_passthrough probe-phase2 "$@" ;;
   images)               cmd_ctl_passthrough images "$@" ;;
   instances)            cmd_ctl_passthrough instances "$@" ;;
   start)                cmd_start "$@" ;;

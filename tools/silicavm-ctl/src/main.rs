@@ -40,7 +40,11 @@ fn usage() {
                             [--vcpus 8] [--thermal auto] [--strongbox emu-keybox] [--keybox <path>]\n\
            instances resize --id <instance_id> --storage-gb <new_gb>\n\
            instances reset --id <instance_id>\n\
-           instances delete --id <instance_id>\n"
+           instances delete --id <instance_id>\n\
+         \n\
+         Hardware Phase-2 diagnostics:\n\
+           probe-phase2 [--json]   Verify physical Adreno 830 /dev/kgsl-3d0 PM4 execution,\n\
+                                   Qualcomm SDE KMS /dev/dri/card0, and evdev multitouch\n"
     );
 }
 
@@ -520,6 +524,100 @@ fn cmd_instances_delete(root: &Path, args: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn cmd_probe_phase2(json: bool) -> io::Result<()> {
+    use adreno_kgsl_proxy::{HostDrmDisplay, HostKgslDevice, HostTouchBridge};
+
+    let kgsl_report = match HostKgslDevice::open() {
+        Ok(mut dev) => {
+            let props = dev.properties().clone();
+            let pm4_res = dev.self_test_pm4_memwrite();
+            serde_json::json!({
+                "ok": pm4_res.is_ok(),
+                "chip_id": format!("0x{:08x}", props.chip_id),
+                "gpu_id": props.gpu_id,
+                "gpu_model": props.gpu_model,
+                "mmu_enabled": props.mmu_enabled,
+                "bitness": props.bitness,
+                "gmem_bytes": props.gmem_size_bytes,
+                "pm4_memwrite": match pm4_res {
+                    Ok((ts, val)) => serde_json::json!({
+                        "status": "PASS",
+                        "timestamp": ts,
+                        "observed": format!("0x{:08x}", val),
+                    }),
+                    Err(e) => serde_json::json!({
+                        "status": "FAIL",
+                        "error": e.to_string(),
+                    }),
+                }
+            })
+        }
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "error": e.to_string(),
+        }),
+    };
+
+    let drm_report = match HostDrmDisplay::open() {
+        Ok(drm) => {
+            let panels: Vec<_> = drm
+                .connectors
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "connector_id": c.connector_id,
+                        "connector_type": c.connector_type,
+                        "crtc_id": c.crtc_id,
+                        "mode": c.preferred_mode.name_str(),
+                        "width": c.preferred_mode.hdisplay,
+                        "height": c.preferred_mode.vdisplay,
+                        "refresh_hz": c.preferred_mode.vrefresh,
+                        "mode_count": c.mode_count,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "ok": !panels.is_empty(),
+                "connected_panels": panels,
+            })
+        }
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "error": e.to_string(),
+        }),
+    };
+
+    let touch_report = match HostTouchBridge::discover() {
+        Ok(info) => serde_json::json!({
+            "ok": true,
+            "device": info.path.display().to_string(),
+            "name": info.name,
+            "max_x": info.max_x,
+            "max_y": info.max_y,
+        }),
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "error": e.to_string(),
+        }),
+    };
+
+    let out = serde_json::json!({
+        "kgsl": kgsl_report,
+        "display_kms": drm_report,
+        "touch_evdev": touch_report,
+    });
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+    } else {
+        println!("=== SilicaVM Phase-2 Same-Silicon Hardware Probe ===");
+        println!("GPU (/dev/kgsl-3d0): {}", serde_json::to_string_pretty(&kgsl_report).unwrap());
+        println!("Display (/dev/dri/card0): {}", serde_json::to_string_pretty(&drm_report).unwrap());
+        println!("Touch (/dev/input): {}", serde_json::to_string_pretty(&touch_report).unwrap());
+    }
+    Ok(())
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.is_empty() || raw_args[0] == "-h" || raw_args[0] == "--help" {
@@ -545,6 +643,7 @@ fn main() {
     };
 
     let res = match (group, action) {
+        ("probe-phase2", _) => cmd_probe_phase2(has_flag(&raw_args[idx + 1..], "--json")),
         ("images", "list") => cmd_images_list(&root, has_flag(rest, "--json")),
         ("images", "adopt-legacy") => cmd_images_adopt_legacy(&root, rest),
         ("images", "import") => cmd_images_import(&root, rest),
