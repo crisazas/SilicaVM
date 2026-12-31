@@ -1,6 +1,6 @@
 # Implementation Roadmap
 
-This roadmap tracks the incremental milestones to bring up an **untouched Samsung Galaxy S25 stock guest (`SM8750` / Adreno 830)** on a **Galaxy S25 host (`SM-S931B`) over `/dev/gunyah`**, and then generalize across additional hosts and emulated chips.
+This roadmap tracks the incremental milestones to bring up an **untouched stock `SM8750` / Adreno 830 Android guest** on a **Galaxy S25 host (`SM-S931B`) over `/dev/gunyah`** — starting with **Sony Xperia 1 VII (`sony-xperia-1-vii-stock`)** for clean near-AOSP Qualcomm bring-up (same `SM8750`, same Adreno 830, exact `1080×2340@120Hz` resolution, zero Samsung Knox/UH overhead) before adding the **Samsung Galaxy S25 (`samsung-s25-stock`)** delta, an on-device **Material 3 Expressive** launcher app, and additional hosts/chips.
 
 ---
 
@@ -16,16 +16,21 @@ This roadmap tracks the incremental milestones to bring up an **untouched Samsun
 ---
 
 ## Phase 1 — Stealth Gunyah Bring-up & Headless Stock Kernel Boot
-- [ ] Boot a minimal ARM64 Linux/GKI test kernel over `/dev/gunyah` on `samsung-s25-pa1q` using `crosvm` + `gh-hugepage-reserve` + real GICv3 SPIs.
+### Phase 1A — MVP #1: Sony Xperia 1 VII (`sony-xperia-1-vii-stock`)
+- [ ] Probe connected Galaxy S25 host (`SM-S931B`, `dfroot`/KernelSU) and validate `gh_hugepage_reserve` + `gunyah_host_share` + `udmabuf` loading + RAM harvesting pipeline.
+- [ ] Unpack local Xperia 1 VII stock firmware (`boot.img`, `init_boot.img`, `vendor_boot.img`, `dtbo.img`, `vbmeta.img`, `super.img`), inspect its real `SM8750` DTB, and lock SHA-256 hashes in `firmware.lock`.
 - [ ] Implement the **Stealth FDT Builder** (`vmm/core/`) that strips all `virtio`/`crosvm` DT nodes and loads the authentic `SM8750` Device Tree layout.
-- [ ] Implement Phase-1 `hw-models/soc/qcom-sm8750/` MMIO + SMC stubs required for the **untouched Samsung S25 stock kernel** to reach `init` and `logcat` over emulated UART/ramconsole:
-  - GICv3 + ARM Generic Timer (19.2 MHz native `SM8750` frequency — zero scaling needed on same-silicon!).
-  - Essential `SCM` / `QSEE` / Samsung hypervisor (`UH`/`RKP`) SMC/HVC trap handlers.
+- [ ] Implement Phase-1 `hw-models/soc/qcom-sm8750/` MMIO + SMC stubs required for the **untouched Xperia 1 VII stock kernel** to reach `init` and `logcat` over emulated UART/ramconsole:
+  - GICv3 + ARM Generic Timer (`19.2 MHz` native `SM8750` frequency — zero scaling needed on same-silicon!).
+  - Essential `SCM` / `QSEE` SMC/HVC trap handlers.
   - Clock/RPMh/regulator/interconnect stub MMIO models.
   - Emulated **UFS + ICE (Inline Crypto Engine)** controller backed by local raw disk images (`super`, `userdata`, `metadata`, `vbmeta`, `vendor_boot`).
   - Thermal zone stubs (`sysfs` thermal hierarchy).
 
-**Exit Criteria**: Untouched Samsung S25 stock kernel boots under `/dev/gunyah`, mounts `dm-verity` partitions with `SELinux Enforcing`, and reaches Android `init` / `servicemanager` with zero `virtio` entries in `/sys` or `/dev`.
+### Phase 1B — MVP #2: Samsung Galaxy S25 (`samsung-s25-stock`) Delta
+- [ ] Reuse 100% of `qcom-sm8750` models from Phase 1A and add Samsung-specific stubs (Samsung hypervisor `UH`/`RKP`/`KDP` probes, `PROCA`/`FIVE`/`DEFEX` checks, Samsung thermal/TSP nodes).
+
+**Exit Criteria**: Untouched `SM8750` stock kernel boots under `/dev/gunyah`, mounts `dm-verity` partitions with `SELinux Enforcing`, and reaches Android `init` / `servicemanager` with zero `virtio` entries in `/sys` or `/dev`.
 
 ---
 
@@ -51,7 +56,8 @@ This roadmap tracks the incremental milestones to bring up an **untouched Samsun
 
 ---
 
-## Phase 4 — Multi-Host Expansion
+## Phase 4 — On-Device Material 3 Expressive App & Multi-Host Expansion
+- [ ] Build **`android-app/`** (Kotlin + Jetpack Compose + **Material 3 Expressive**): VM profile gallery, pre-flight KernelSU/Gunyah/hugepage/thermal diagnostics, 1-tap launch/restart/safe-return controls, and stealth audit viewer.
 - [ ] Add verified `host.toml` support for **Galaxy S25 Ultra (`samsung-s25-ultra-pa3q`)** over the shared `sm8750` host stack.
 - [ ] Add **KVM backend** (`vmm/backends/kvm/`) and `hosts/socs/s5e8835/` for **Galaxy Tab S10 Lite** (`Exynos 1380` with unlocked custom RKP-free kernel) + `mali-jm-proxy` for Mali-G68 MP5.
 

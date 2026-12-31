@@ -24,9 +24,11 @@ The core design goal is to run **unmodified stock Android kernels and ROMs** wit
 
 | Role | Target | Key Stack |
 | :--- | :--- | :--- |
-| **Host Device** | `samsung-s25-pa1q` (Galaxy S25 `SM-S931B`, Snapdragon 8 Elite `SM8750`, Adreno 830, locked bootloader + temp-root / KernelSU) | `/dev/gunyah`, `gh-hugepage-reserve`, `gunyah-host-share`, Qualcomm SDE KMS, `/dev/kgsl-3d0` |
+| **Host Device** | `samsung-s25-pa1q` (Galaxy S25 `SM-S931B`, Snapdragon 8 Elite `SM8750`, Adreno 830, locked bootloader + temp-root / KernelSU) | `/dev/gunyah`, `gh-hugepage-reserve`, `gunyah-host-share`, Qualcomm SDE KMS, `/dev/kgsl-3d0`, Gunyah RAM harvester |
 | **VMM Core** | `crosvm` (Rust, pinned in `VERSIONS.env`) | Custom Rust MMIO `BusDevice`s, GICv3 edge/level SPIs, stealth FDT builder |
-| **Guest Profile** | `samsung-s25-stock` (unmodified Samsung S25 stock kernel + ROM, `SM8750` / Adreno 830) | Zero guest patches, native `msm_kgsl` via Adreno KGSL proxy, pluggable StrongBox |
+| **Guest Profile #1 (MVP)** | `sony-xperia-1-vii-stock` (unmodified Sony Xperia 1 VII stock kernel + ROM, `SM8750` / Adreno 830, `1080×2340@120Hz`) | Near-AOSP Qualcomm GKI (zero Samsung Knox/UH overhead), 1:1 native display resolution, native `msm_kgsl` via Adreno KGSL proxy |
+| **Guest Profile #2** | `samsung-s25-stock` (unmodified Samsung S25 stock kernel + ROM, `SM8750` / Adreno 830) | Reuses 100% of `qcom-sm8750` models + adds Samsung hypervisor/Knox delta |
+| **On-Device UI** | `android-app/` (Kotlin + Jetpack Compose + **Material 3 Expressive**) | Zero-PC VM launcher, live RAM/hugepage/thermal telemetry, profile picker, stealth audit dashboard |
 
 ---
 

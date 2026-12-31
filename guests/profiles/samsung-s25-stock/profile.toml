@@ -9,7 +9,7 @@ codename = "pa1q"
 marketing_name = "Samsung Galaxy S25 (Stock Untouched)"
 android_version = 16
 stock_untouched = true
-status = "mvp-primary"
+status = "mvp-secondary"
 
 [display]
 width = 1080

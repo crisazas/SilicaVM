@@ -1,0 +1,28 @@
+# Emulated Guest Profile: Sony Xperia 1 VII Stock (XQ-FS54 / XQ-FS72)
+
+schema_version = 1
+id = "sony-xperia-1-vii-stock"
+platform = "qcom-sm8750"
+oem = "sony"
+model = "XQ-FS54"
+codename = "pdx256"
+marketing_name = "Sony Xperia 1 VII (Stock Untouched)"
+android_version = 15
+stock_untouched = true
+status = "mvp-primary"
+
+[display]
+width = 1080
+height = 2340
+dpi = 396
+refresh_hz = 120
+
+[security]
+# Running a Sony guest on a Samsung host requires emulated StrongBox with a local keybox.
+strongbox_mode = "emu-keybox"
+synthetic_identity = true
+
+[firmware]
+lock_file = "firmware.lock"
+local_dir = "firmware/sony-xperia-1-vii-stock"
+patch_dir = "patches"

@@ -56,9 +56,13 @@ Traditional emulator forks nest guest configs inside host folders (`hypervisor/h
 - **Target SoCs**: Snapdragon 8 Elite (`SM8750`) and other Gunyah-enabled Qualcomm SoCs.
 - **Privilege Mode**: Native hardware **EL1/EL0** execution via `crosvm` (`--protected-vm-pseudo-unprotected`), requiring temp-root/KernelSU on a **locked-bootloader** host (no bootloader unlock, no partition flashing, Knox e-fuse intact).
 - **Required Host Kernel Support (`hosts/socs/sm8750/`)**:
-  - `gh-hugepage-reserve` (contiguous guest RAM pool, avoiding CMA/kswapd contention).
-  - `gunyah-host-share` / `udmabuf` (host/guest zero-copy DMA-BUF memory sharing).
+  - `gh-hugepage-reserve` (contiguous 2 MiB guest RAM pool, avoiding CMA/kswapd contention).
+  - `gunyah-host-share` / `gh-unmovable` / `udmabuf` (host/guest zero-copy DMA-BUF memory sharing + coalesced 512 MiB parcels).
   - Real GICv3 edge/level SPI injection to guest vCPUs.
+- **SM8750 Gunyah RAM Maximization Pipeline**:
+  - Clean host One UI stop order (`zygote` before `surfaceflinger` + Samsung `bootchecker` guard) to prevent 9.5-minute `sysrq` watchdog reboots while reclaiming maximum contiguous RAM.
+  - RAM-Plus-agnostic `zram0` reset during harvest followed by a temporary RAM-only `zram0` (`10 GiB`) for `crosvm` Phase 2, capping 2 MiB THP/`MADV_COLLAPSE` to `gh_hugepage_reserve` `pool_avail` while coalescing up to `COALESCE_MB=1024` via `512 MiB` Gunyah parcels (`HOST_RESERVE_MB=1792` kept non-CMA free for Adreno KGSL, `msm_vidc`, and host Wi-Fi/kernel).
+  - Achieves ~7.1–9.0 GiB usable guest RAM on a 12 GiB Galaxy S25 host with zero `[kswapd0]` thrashing.
 - **Stealth FDT Builder (`vmm/core/`)**:
   - Instead of letting `crosvm` emit standard `virtio,mmio` nodes, the stealth FDT builder starts from the guest platform's real SoC Device Tree layout and injects only authentic MMIO addresses, interrupts, clocks, and thermal zones.
   - No `virtio`, `crosvm`, `qemu`, or `android,firmware/vbmeta` anomalies appear in `/proc/device-tree`, `/sys`, or `/dev`.
@@ -129,3 +133,16 @@ Every host, guest platform, and guest profile is declared in TOML and validated 
 1. Reuse an existing `guests/platforms/<soc>.toml` or create one if it is a new SoC.
 2. Create `guests/profiles/<new-guest>/profile.toml` and `firmware.lock` (SHA-256 hashes of the OEM firmware files).
 3. Run `./scripts/validate-manifests.py` and `./scripts/build.sh --host <host> --guest <new-guest>`.
+
+---
+
+## 7. On-Device Control Plane (`android-app/`)
+
+To launch, configure, and monitor VMs directly from the phone without a PC, the repository includes an Android companion app under `android-app/` built with **Kotlin + Jetpack Compose + Material 3 Expressive**:
+
+- **Zero-logic duplication**: Reads the exact same host/guest metadata format generated at staging time; delegates privileged Gunyah lifecycle operations (`ram-harvest`, `crosvm`, sentinel, return-to-host) to the standalone root helper scripts/binaries in `staging.device_dir`.
+- **Core screens**:
+  1. **VM Library**: Adaptive cards for staged guest profiles (`Sony Xperia 1 VII`, `Samsung S25`, etc.) showing SoC match badge (`Same-Silicon Adreno 830`), RAM allocation, StrongBox mode, and firmware SHA-256 verification status.
+  2. **Pre-Flight & Live Telemetry**: Checks root (`KernelSU`/`dfroot`), `/dev/gunyah`, loaded GKI modules (`gh_hugepage_reserve`, `gunyah_host_share`, `udmabuf`), available 2 MiB hugepage pool, and battery/thermal headroom before switching.
+  3. **Launch & Safe Return Controls**: 1-tap launch, configurable RAM/CPU/thermal profiles (`auto`/`cool`/`max`), return mode selector (`reboot` / `soft-reboot` / `fast`), and `Vol+ + Vol-` hardware exit chord status.
+  4. **Stealth & Integrity Audit Log**: Displays last session logs and `audit-stealth` results.

@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Local OEM firmware integrity lock for: sony-xperia-1-vii-stock (XQ-FS54 / XQ-FS72)
+# Fetch official firmware via XperiFirm, extract .sin images into
+# firmware/sony-xperia-1-vii-stock/, and replace PENDING_SHA256 entries before staging.
+# Never commit proprietary OEM firmware or binaries.
+
+[metadata]
+profile = "sony-xperia-1-vii-stock"
+build_id = "PENDING_BUILD_ID"
+security_patch = "PENDING_PATCH_DATE"
+
+[[artifacts]]
+name = "boot.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "init_boot.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "vendor_boot.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "dtbo.img"
+required = false
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "vbmeta.img"
+required = true
+sha256 = "PENDING_SHA256"
+
+[[artifacts]]
+name = "super.img"
+required = true
+sha256 = "PENDING_SHA256"

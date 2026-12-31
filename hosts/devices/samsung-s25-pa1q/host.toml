@@ -20,8 +20,10 @@ ltpo_vrr = true
 total_ram_mb = 12288
 host_reserve_mb = 1792
 coalesce_mb = 1024
+gunyah_parcel_mb = 512
+temp_zram_mb = 10240
 default_guest_ram_mb = 6144
-max_guest_ram_mb = 7168
+max_guest_ram_mb = 9216
 
 [hardware]
 has_uwb = false
