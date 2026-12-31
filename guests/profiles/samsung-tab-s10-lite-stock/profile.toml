@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Emulated Guest Profile: Samsung Galaxy Tab S10 Lite Stock (SM-X400 / gts10lite)
+
+schema_version = 1
+id = "samsung-tab-s10-lite-stock"
+platform = "exynos-s5e8835"
+oem = "samsung"
+model = "SM-X400"
+codename = "gts10lite"
+marketing_name = "Samsung Galaxy Tab S10 Lite (Stock Untouched)"
+android_version = 16
+stock_untouched = true
+status = "bringup-ready"
+
+[display]
+width = 2112
+height = 1320
+dpi = 240
+refresh_hz = 90
+
+[security]
+# Unlocked-bootloader KVM host uses emulated StrongBox with a local gitignored keybox.
+strongbox_mode = "emu-keybox"
+synthetic_identity = true
+
+[firmware]
+lock_file = "firmware.lock"
+local_dir = "firmware/samsung-tab-s10-lite-stock"
+patch_dir = "patches"

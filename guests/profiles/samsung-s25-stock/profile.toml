@@ -7,9 +7,9 @@ oem = "samsung"
 model = "SM-S931B"
 codename = "pa1q"
 marketing_name = "Samsung Galaxy S25 (Stock Untouched)"
-android_version = 16
+android_version = 17
 stock_untouched = true
-status = "mvp-secondary"
+status = "bringup-ready"
 
 [display]
 width = 1080
