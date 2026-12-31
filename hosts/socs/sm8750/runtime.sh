@@ -8,15 +8,15 @@
 # 10 GiB RAM-only temp zram0 + 512 MiB Gunyah coalesced parcels respecting HOST_RESERVE_MB).
 #
 # Subcommands:
-#   status [--json]             Read-only telemetry (root, Gunyah, KSU hugepage module, RAM/CMA)
+#   status [--json]             Read-only telemetry (root, Gunyah, DRM, touch, KSU module, RAM/CMA)
 #   install-ksu-hugepage        Install staged gh-hugepage-reserve into /data/adb/modules/
 #   load-mods                   Load staged GKI 6.6 Gunyah modules (non-destructive)
 #   smoke-test                  Verify staged crosvm binary, /dev/gunyah, and modules (non-destructive)
+#   stealth-audit [--json]      Audit emitted DTB, guest log, and VMM telemetry for zero virtio traces
 #   images <list|import|adopt-legacy|delete> [...]     Manage shared read-only base images
 #   instances <list|create|resize|reset|delete> [...]  Manage isolated SilicaCoW containers
-#   start --instance <id> [...] Full container launch with Auto-Max RAM harvest
-#   start --guest <id> [...]    Legacy profile launch (still supported)
-#   stop                        Cleanly stop running crosvm instance
+#   start --instance <id> [...] Full container launch with Auto-Max RAM + DRM display + touch bridge
+#   stop [--restore-host]       Cleanly stop running crosvm instance (and optionally restore One UI)
 
 set -eu
 export PATH="/data/adb/ksu/bin:/system/bin:/vendor/bin:/sbin:${PATH}"
@@ -36,6 +36,8 @@ CROSVM_SOCK="${STAGE_DIR}/crosvm.sock"
 PID_FILE="${STAGE_DIR}/crosvm.pid"
 ACTIVE_INST_FILE="${STAGE_DIR}/active_instance"
 GUARD_PID_FILE="${STAGE_DIR}/guard.pid"
+SAVED_BRIGHTNESS_FILE="${STAGE_DIR}/host_brightness.saved"
+BACKLIGHT_PATH="/sys/class/backlight/panel0-backlight/brightness"
 
 # Auto-Max Gunyah RAM policy (proven on 12 GiB Galaxy S25 / SM8750)
 MAX_MEM_MIB="${MAX_MEM_MIB:-9216}"        # 9.0 GiB ceiling
@@ -101,6 +103,28 @@ compute_auto_ram_mib() {
   echo "${mem_mb}"
 }
 
+detect_host_touch_dev() {
+  local idx name_path name lower fallback=""
+  for idx in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    name_path="/sys/class/input/event${idx}/device/name"
+    [ -r "${name_path}" ] || continue
+    name="$(cat "${name_path}" 2>/dev/null | tr -d '\r\n')"
+    lower="$(printf '%s' "${name}" | tr 'A-Z' 'a-z')"
+    case "${lower}" in
+      *touchpad*|*proximity*) continue ;;
+      *sec_touchscreen*|*fts*|*goodix*|*synaptics*|*touchscreen*)
+        printf '/dev/input/event%s (%s)' "${idx}" "${name}"
+        return 0
+        ;;
+      *touch*)
+        [ -z "${fallback}" ] && fallback="/dev/input/event${idx} (${name})"
+        ;;
+    esac
+  done
+  [ -n "${fallback}" ] && printf '%s' "${fallback}"
+  return 0
+}
+
 cmd_status() {
   local json=0
   [ "${1:-}" = "--json" ] && json=1
@@ -115,13 +139,15 @@ cmd_status() {
   vb_state="$(getprop ro.boot.verifiedbootstate 2>/dev/null || echo unknown)"
   bl_state="$(getprop ro.boot.vbmeta.device_state 2>/dev/null || echo unknown)"
 
-  local has_root="false" has_gunyah="false" has_kgsl="false" has_crosvm="false" has_ctl="false" vm_running="false"
-  local active_inst=""
+  local has_root="false" has_gunyah="false" has_kgsl="false" has_drm="false" has_crosvm="false" has_ctl="false" vm_running="false"
+  local active_inst="" touch_dev=""
   local m_hp="false" m_share="false" m_unmov="false" m_udma="false"
   local ksu_hp_installed="false" ksu_hp_staged="false"
   [ "$(id -u)" -eq 0 ] && has_root="true"
   [ -c /dev/gunyah ] && has_gunyah="true"
   [ -c /dev/kgsl-3d0 ] && has_kgsl="true"
+  [ -c /dev/dri/card0 ] && has_drm="true"
+  touch_dev="$(detect_host_touch_dev)"
   [ -x "${CROSVM_BIN}" ] && has_crosvm="true"
   [ -x "${CTL_BIN}" ] && has_ctl="true"
   if is_vm_running; then
@@ -163,6 +189,8 @@ cmd_status() {
     printf '  "root_active": %s,\n' "${has_root}"
     printf '  "gunyah_ready": %s,\n' "${has_gunyah}"
     printf '  "kgsl_ready": %s,\n' "${has_kgsl}"
+    printf '  "drm_ready": %s,\n' "${has_drm}"
+    printf '  "touch_dev": "%s",\n' "${touch_dev}"
     printf '  "crosvm_staged": %s,\n' "${has_crosvm}"
     printf '  "ctl_staged": %s,\n' "${has_ctl}"
     printf '  "crosvm_version": "%s",\n' "${crosvm_ver}"
@@ -193,7 +221,8 @@ cmd_status() {
     echo "Host       : ${model} (${device} / ${soc})"
     echo "OS / Kernel: Android ${android} (${patch}) / ${kernel}"
     echo "Security   : verified_boot=${vb_state} bootloader=${bl_state} root=${has_root}"
-    echo "Nodes      : /dev/gunyah=${has_gunyah} /dev/kgsl-3d0=${has_kgsl}"
+    echo "Nodes      : /dev/gunyah=${has_gunyah} /dev/kgsl-3d0=${has_kgsl} /dev/dri/card0=${has_drm}"
+    echo "Touch      : ${touch_dev:-unavailable}"
     echo "VMM        : crosvm_staged=${has_crosvm} (${crosvm_ver}) vm_running=${vm_running}"
     echo "KSU Module : gh-hugepage-reserve installed=${ksu_hp_installed} staged=${ksu_hp_staged}"
     echo "Modules    : hugepage=${m_hp} host_share=${m_share} unmovable=${m_unmov} udmabuf=${m_udma}"
@@ -285,10 +314,24 @@ harvest_max_ram_full() {
     ')"
   fi
 
+  # Preserve host panel brightness so stop --restore-host can restore it cleanly
+  if [ -r "${BACKLIGHT_PATH}" ]; then
+    local cur_bl
+    cur_bl="$(cat "${BACKLIGHT_PATH}" 2>/dev/null || echo 0)"
+    if [ "${cur_bl}" -gt 0 ] 2>/dev/null; then
+      echo "${cur_bl}" > "${SAVED_BRIGHTNESS_FILE}" 2>/dev/null || true
+    fi
+  fi
+
   setprop ctl.stop zygote 2>/dev/null || true
   setprop ctl.stop zygote_secondary 2>/dev/null || true
   sleep 1
   setprop ctl.stop surfaceflinger 2>/dev/null || true
+  # Release /dev/dri/card0 DRM master so SilicaVM can present native UBWC v5.0 frames
+  for comp in $(getprop | sed -n 's/^\[init\.svc\.\([^]]*display\.composer[^]]*\)\]: \[running\]$/\1/p' || true); do
+    setprop ctl.stop "${comp}" 2>/dev/null || true
+  done
+  setprop ctl.stop vendor.qti.hardware.display.composer 2>/dev/null || true
   [ -n "${child_pids}" ] && kill -9 ${child_pids} 2>/dev/null || true
 
   # Disarm Samsung bootchecker & softdog watchdog
@@ -395,6 +438,13 @@ harvest_max_ram_full() {
 }
 
 cmd_stop() {
+  local restore_host=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --restore-host) restore_host=1; shift ;;
+      *) shift ;;
+    esac
+  done
   if [ -S "${CROSVM_SOCK}" ]; then
     timeout 4 "${CROSVM_BIN}" stop "${CROSVM_SOCK}" >/dev/null 2>&1 || true
   fi
@@ -415,6 +465,101 @@ cmd_stop() {
     [ -n "${gpid}" ] && kill -9 "${gpid}" 2>/dev/null || true
     rm -f "${GUARD_PID_FILE}"
   fi
+  if [ "${restore_host}" = "1" ] || [ "${SILICAVM_RESTORE_HOST_DISPLAY:-0}" = "1" ]; then
+    echo "==> Restoring host display composer, backlight, and One UI..."
+    if [ -r "${SAVED_BRIGHTNESS_FILE}" ] && [ -w "${BACKLIGHT_PATH}" ]; then
+      cat "${SAVED_BRIGHTNESS_FILE}" > "${BACKLIGHT_PATH}" 2>/dev/null || true
+    fi
+    setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
+    sleep 1
+    setprop ctl.start surfaceflinger 2>/dev/null || true
+    setprop ctl.start zygote 2>/dev/null || true
+    echo "[OK] Host display restoration requested."
+  fi
+}
+
+cmd_stealth_audit() {
+  local json=0 target_inst=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json=1; shift ;;
+      --instance) target_inst="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+
+  local dtb_path="" klog_path="" vmm_log_path=""
+  if [ -n "${target_inst}" ]; then
+    [ -f "${LOGS_DIR}/${target_inst}-emitted.dtb" ] && dtb_path="${LOGS_DIR}/${target_inst}-emitted.dtb"
+    [ -f "${LOGS_DIR}/${target_inst}-latest.log" ] && klog_path="${LOGS_DIR}/${target_inst}-latest.log"
+    [ -f "${LOGS_DIR}/${target_inst}-vmm.log" ] && vmm_log_path="${LOGS_DIR}/${target_inst}-vmm.log"
+  fi
+  [ -z "${dtb_path}" ] && dtb_path="$(ls -1t "${LOGS_DIR}"/*.dtb 2>/dev/null | head -n 1 || true)"
+  [ -z "${klog_path}" ] && klog_path="$(ls -1t "${LOGS_DIR}"/*-latest.log "${LOGS_DIR}"/boot90.log "${LOGS_DIR}"/test.log 2>/dev/null | head -n 1 || true)"
+  [ -z "${vmm_log_path}" ] && vmm_log_path="$(ls -1t "${LOGS_DIR}"/*-vmm.log "${LOGS_DIR}"/vmm90.log "${LOGS_DIR}"/vmm.log 2>/dev/null | head -n 1 || true)"
+
+  local dtb_clean="unknown" dtb_leaks=0
+  if [ -n "${dtb_path}" ] && [ -f "${dtb_path}" ]; then
+    dtb_leaks="$(strings "${dtb_path}" 2>/dev/null | grep -i -E 'virtio|qemu|crosvm|droidvm' | wc -l | tr -d ' ')"
+    if [ "${dtb_leaks}" = "0" ]; then dtb_clean="pass"; else dtb_clean="fail"; fi
+  fi
+
+  local avb_ok="false" selinux_ok="false" vb_green="false" ufs_ok="false" touch_ok="false"
+  local gpu_ok="false" gpu_errs=0 ubwc_commits=0 dsi_timeouts=0
+  if [ -n "${klog_path}" ] && [ -f "${klog_path}" ]; then
+    grep -q "Returning avb_handle with status: Success" "${klog_path}" 2>/dev/null && avb_ok="true"
+    grep -q -E "SELinux:.*enforcing|selinux.*enforcing=1|androidboot\.selinux" "${klog_path}" 2>/dev/null && selinux_ok="true"
+    grep -q "androidboot.verifiedbootstate=green" "${klog_path}" 2>/dev/null && vb_green="true"
+    grep -q "1d84000.ufshc" "${klog_path}" 2>/dev/null && ufs_ok="true"
+    grep -q "Atmel maXTouch Touchscreen" "${klog_path}" 2>/dev/null && touch_ok="true"
+    dsi_timeouts="$(grep -c "dsi_ctrl_dma_cmd_wait_for_done" "${klog_path}" 2>/dev/null || true)"
+    dsi_timeouts="${dsi_timeouts:-0}"
+  fi
+  if [ -n "${vmm_log_path}" ] && [ -f "${vmm_log_path}" ]; then
+    grep -q "attached physical host /dev/kgsl-3d0" "${vmm_log_path}" 2>/dev/null && gpu_ok="true"
+    gpu_errs="$(grep -c "EXEC ERR" "${vmm_log_path}" 2>/dev/null || true)"
+    gpu_errs="${gpu_errs:-0}"
+    ubwc_commits="$(grep -c "host DRM UBWC-HW present OK" "${vmm_log_path}" 2>/dev/null || true)"
+    ubwc_commits="${ubwc_commits:-0}"
+  fi
+
+  local overall="pass"
+  if [ "${dtb_clean}" = "fail" ] || [ "${gpu_errs}" -gt 0 ] 2>/dev/null || [ "${dsi_timeouts}" -gt 0 ] 2>/dev/null; then
+    overall="fail"
+  elif [ "${dtb_clean}" = "unknown" ] || [ "${avb_ok}" != "true" ]; then
+    overall="warn"
+  fi
+
+  if [ "${json}" -eq 1 ]; then
+    printf '{\n'
+    printf '  "overall": "%s",\n' "${overall}"
+    printf '  "dtb_path": "%s",\n' "${dtb_path}"
+    printf '  "dtb_clean": "%s",\n' "${dtb_clean}"
+    printf '  "dtb_forbidden_hits": %s,\n' "${dtb_leaks}"
+    printf '  "klog_path": "%s",\n' "${klog_path}"
+    printf '  "vmm_log_path": "%s",\n' "${vmm_log_path}"
+    printf '  "avb_success": %s,\n' "${avb_ok}"
+    printf '  "selinux_enforcing": %s,\n' "${selinux_ok}"
+    printf '  "verified_boot_green": %s,\n' "${vb_green}"
+    printf '  "native_ufs": %s,\n' "${ufs_ok}"
+    printf '  "native_touch": %s,\n' "${touch_ok}"
+    printf '  "native_gpu_kgsl": %s,\n' "${gpu_ok}"
+    printf '  "gpu_exec_errors": %s,\n' "${gpu_errs}"
+    printf '  "ubwc_drm_commits": %s,\n' "${ubwc_commits}"
+    printf '  "dsi_dma_timeouts": %s\n' "${dsi_timeouts}"
+    printf '}\n'
+  else
+    echo "=== SilicaVM On-Device Stealth & Integrity Audit ==="
+    echo "Overall       : ${overall}"
+    echo "Emitted DTB   : ${dtb_path:-none} (clean=${dtb_clean}, forbidden_hits=${dtb_leaks})"
+    echo "Guest Log     : ${klog_path:-none}"
+    echo "VMM Log       : ${vmm_log_path:-none}"
+    echo "AVB 2.0       : ${avb_ok} | Verified Boot Green: ${vb_green} | SELinux Enforcing: ${selinux_ok}"
+    echo "Native I/O    : UFS=${ufs_ok} | Touch(maXTouch)=${touch_ok} | GPU(Adreno830)=${gpu_ok}"
+    echo "Display/GPU   : UBWC-HW commits=${ubwc_commits} | GPU EXEC ERR=${gpu_errs} | DSI timeouts=${dsi_timeouts}"
+  fi
+  [ "${overall}" = "fail" ] && return 1
+  return 0
 }
 
 json_str() {
@@ -520,6 +665,9 @@ cmd_start() {
 
   if [ "${switch_mode}" = "full" ]; then
     harvest_max_ram_full
+    export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-1}"
+  else
+    export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-0}"
   fi
 
   local auto_mem_mib
@@ -529,11 +677,12 @@ cmd_start() {
     auto_mem_mib="$(compute_auto_ram_mib)"
   fi
 
-  echo "==> Launching ${run_label} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, return=${return_mode})..."
+  echo "==> Launching ${run_label} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, display=${SILICAVM_DISPLAY_PRESENT}, return=${return_mode})..."
   local log_file="${LOGS_DIR}/${run_label}-latest.log"
+  local vmm_log_file="${LOGS_DIR}/${run_label}-vmm.log"
   local uart_log="${LOGS_DIR}/${run_label}-geni-uart.log"
   local emitted_dtb="${LOGS_DIR}/${run_label}-emitted.dtb"
-  rm -f "${uart_log}" "${emitted_dtb}" "${CROSVM_SOCK}"
+  rm -f "${uart_log}" "${emitted_dtb}" "${CROSVM_SOCK}" "${vmm_log_file}"
 
   export SILICAVM_PLATFORM="${platform}"
   export SILICAVM_UART_LOG="${uart_log}"
@@ -597,10 +746,10 @@ cmd_start() {
     set -- "$@" --serial "type=file,path=${log_file},hardware=serial,earlycon=true"
   fi
 
-  "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" &
+  "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" >"${vmm_log_file}" 2>&1 &
   echo "$!" > "${PID_FILE}"
   echo "${run_label}" > "${ACTIVE_INST_FILE}"
-  echo "[OK] crosvm started (pid=$!, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, overlay=${ufs_overlay:-none})"
+  echo "[OK] crosvm started (pid=$!, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, display=${SILICAVM_DISPLAY_PRESENT}, overlay=${ufs_overlay:-none})"
 }
 
 SUBCMD="${1:-status}"
@@ -611,13 +760,14 @@ case "${SUBCMD}" in
   install-ksu-hugepage) cmd_install_ksu_hugepage "$@" ;;
   load-mods)            cmd_load_mods "$@" ;;
   smoke-test)           cmd_smoke_test "$@" ;;
+  stealth-audit)        cmd_stealth_audit "$@" ;;
   probe-phase2)         cmd_ctl_passthrough probe-phase2 "$@" ;;
   images)               cmd_ctl_passthrough images "$@" ;;
   instances)            cmd_ctl_passthrough instances "$@" ;;
   start)                cmd_start "$@" ;;
   stop)                 cmd_stop "$@" ;;
   *)
-    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|images ...|instances ...|start --instance <id>|stop}" >&2
+    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|stealth-audit [--json]|images ...|instances ...|start --instance <id>|stop [--restore-host]}" >&2
     exit 2
     ;;
 esac
