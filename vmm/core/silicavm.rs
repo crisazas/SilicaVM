@@ -73,21 +73,25 @@ use qcom_sm8750::HostButton;
 use qcom_sm8750::HostSensorBridge;
 use qcom_sm8750::HostSensorSample;
 use qcom_sm8750::PlaybackSubmission;
+use qcom_sm8750::Sm8750BtGeniUart;
 use qcom_sm8750::Sm8750GeniI2c;
 use qcom_sm8750::Sm8750GeniUart;
 use qcom_sm8750::Sm8750Ipcc;
 use qcom_sm8750::Sm8750QupWrapper;
+use qcom_sm8750::Sm8750XhciNet;
 use qcom_sm8750::IPCC_CLIENT_LPASS;
 use qcom_sm8750::IPCC_SIGNAL_GLINK;
 use qcom_sm8750::SM8750_ADSP_GLINK_DESC_PA;
 use qcom_sm8750::SM8750_ADSP_GLINK_RX_FIFO_PA;
 use qcom_sm8750::SM8750_ADSP_GLINK_TX_FIFO_PA;
+use qcom_sm8750::SM8750_BT_UART_BASE;
 use qcom_sm8750::SM8750_GENI_I2C0_BASE;
 use qcom_sm8750::SM8750_GENI_I2C0_SIZE;
 use qcom_sm8750::SM8750_IPCC_BASE;
 use qcom_sm8750::SM8750_IPCC_SIZE;
 use qcom_sm8750::SM8750_QUPV3_1_BASE;
 use qcom_sm8750::SM8750_QUPV3_1_SIZE;
+use qcom_sm8750::SM8750_XHCI_BASE;
 use qcom_sm8750::SMEM_ADSP_GLINK_FIFO_SIZE;
 use qcom_sm8750::Sm8750IceEngine;
 use qcom_sm8750::Sm8750Llcc;
@@ -163,6 +167,8 @@ static ALLOCATED_MDSS_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_TLMM_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_I2C0_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_IPCC_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_XHCI_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_BT_UART_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static SMC_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Default ARM64 GKI 6.6 (39-bit VA) `FIX_EARLYCON_MEM_BASE` constant virtual address.
@@ -1780,6 +1786,162 @@ impl Suspendable for IpccGlinkAdapter {
     }
 }
 
+/// Live USB xHCI 1.10 Host Controller + Virtual CDC-ECM Ethernet Adapter (`generic-xhci`)
+/// backed by `UserspaceNatGateway` (zero-virtio, HAL-free Internet for stock ROMs).
+struct XhciNetAdapter {
+    xhci: Sm8750XhciNet,
+    mem: GuestMemory,
+    irq_evt: IrqLevelEvent,
+    last_irq: bool,
+}
+
+impl XhciNetAdapter {
+    fn new(xhci: Sm8750XhciNet, mem: GuestMemory, irq_evt: IrqLevelEvent) -> Self {
+        Self {
+            xhci,
+            mem,
+            irq_evt,
+            last_irq: false,
+        }
+    }
+
+    fn sync_irq(&mut self, asserted: bool) {
+        if asserted && !self.last_irq {
+            let _ = self.irq_evt.trigger();
+        }
+        self.last_irq = asserted;
+    }
+
+    fn poll_nat_async(&mut self) -> bool {
+        let mem = &self.mem;
+        let prev_tx = self.xhci.total_tx_frames;
+        let asserted = self.xhci.pump(
+            &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
+            &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
+        );
+        self.sync_irq(asserted);
+        self.xhci.total_tx_frames > prev_tx
+    }
+}
+
+impl BusDevice for XhciNetAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.xhci.debug_label().to_string()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let width = width_from_len(data.len());
+        let val = self.xhci.read(info.offset, width);
+        write_le_value(val, data);
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let width = width_from_len(data.len());
+        let val = read_le_value(data);
+        self.xhci.write(info.offset, width, val);
+        if self.xhci.has_pending_work() {
+            let mem = &self.mem;
+            let asserted = self.xhci.pump(
+                &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
+                &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
+            );
+            self.sync_irq(asserted);
+        } else {
+            self.sync_irq(self.xhci.irq_asserted());
+        }
+    }
+}
+
+impl Suspendable for XhciNetAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Live SM8750 GENI HS-UART (`qcom,msm-geni-serial-hs`, `/dev/ttyHS0`) backed by
+/// our clean-room QCA WCN7850 (`peach`) Bluetooth 5.4 H4 + IBS HCI controller.
+struct BtGeniUartAdapter {
+    uart: Sm8750BtGeniUart,
+    mem: GuestMemory,
+    irq_evt: IrqLevelEvent,
+    last_irq: bool,
+}
+
+impl BtGeniUartAdapter {
+    fn new(uart: Sm8750BtGeniUart, mem: GuestMemory, irq_evt: IrqLevelEvent) -> Self {
+        Self {
+            uart,
+            mem,
+            irq_evt,
+            last_irq: false,
+        }
+    }
+
+    fn sync_irq(&mut self, asserted: bool) {
+        if asserted && !self.last_irq {
+            let _ = self.irq_evt.trigger();
+        }
+        self.last_irq = asserted;
+    }
+}
+
+impl BusDevice for BtGeniUartAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.uart.debug_label().to_string()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let width = width_from_len(data.len());
+        let val = self.uart.read(info.offset, width);
+        write_le_value(val, data);
+        self.sync_irq(self.uart.irq_asserted());
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let width = width_from_len(data.len());
+        let val = read_le_value(data);
+        self.uart.write(info.offset, width, val);
+        let mem = &self.mem;
+        let asserted = self.uart.pump(
+            &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
+            &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
+        );
+        self.sync_irq(asserted);
+    }
+}
+
+impl Suspendable for BtGeniUartAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
 /// Live Adreno 830 + Gen8 GMU HFI adapter: walks `kgsl-smmu` ARM64 LPAE page tables
 /// on `HOST2GMU_INTR_SET`, drains `CMDQ`, writes `HFI_F2H_MSG_ACK` into `MSGQ`, and
 /// signals `gmu_hfi_evt` / `kgsl_evt` GICv3 SPIs.
@@ -3032,6 +3194,59 @@ pub fn register_platform_devices(
                 )
                 .map_err(|e| format!("failed to insert sm8750-ipcc: {e}"))?;
 
+            // Block 4A: Zero-VirtIO, HAL-free Internet via USB xHCI 1.10 (`generic-xhci`) +
+            // virtual USB 2.0 CDC-ECM Ethernet (`cdc_ether` -> `eth0`) + Userspace NAT gateway.
+            let container_ident = SyntheticIdentity::from_env();
+            let (xhci_spi, xhci_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "sm8750-xhci-net")?;
+            ALLOCATED_XHCI_SPI.store(xhci_spi, Ordering::SeqCst);
+            let xhci_dev = Sm8750XhciNet::new(SM8750_XHCI_BASE, container_ident.wifi_mac);
+            let xhci_range = xhci_dev.mmio_range();
+            let xhci_adapter = Arc::new(Mutex::new(XhciNetAdapter::new(
+                xhci_dev,
+                mem.clone(),
+                xhci_evt,
+            )));
+            {
+                let xhci_poller = Arc::downgrade(&xhci_adapter);
+                let _ = std::thread::Builder::new()
+                    .name("silicavm-nat-poll".to_string())
+                    .spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        let Some(dev) = xhci_poller.upgrade() else {
+                            break;
+                        };
+                        let _ = dev.lock().poll_nat_async();
+                    });
+            }
+            mmio_bus
+                .insert(
+                    Arc::clone(&xhci_adapter) as Arc<Mutex<dyn BusDevice>>,
+                    xhci_range.base,
+                    xhci_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-xhci-net: {e}"))?;
+
+            // Block 4B: Zero-VirtIO Bluetooth 5.4 HCI via SM8750 GENI HS-UART (`ttyHS0`)
+            // + QCA WCN7850 (`peach`) H4/IBS controller exposing container's `bt_mac`.
+            let (bt_uart_spi, bt_uart_evt) =
+                allocate_level_spi(irq_chip, system_allocator, "sm8750-bt-geni-uart")?;
+            ALLOCATED_BT_UART_SPI.store(bt_uart_spi, Ordering::SeqCst);
+            let bt_uart_dev = Sm8750BtGeniUart::new(SM8750_BT_UART_BASE, container_ident.bt_mac);
+            let bt_uart_range = bt_uart_dev.mmio_range();
+            let bt_uart_adapter = Arc::new(Mutex::new(BtGeniUartAdapter::new(
+                bt_uart_dev,
+                mem.clone(),
+                bt_uart_evt,
+            )));
+            mmio_bus
+                .insert(
+                    bt_uart_adapter as Arc<Mutex<dyn BusDevice>>,
+                    bt_uart_range.base,
+                    bt_uart_range.size,
+                )
+                .map_err(|e| format!("failed to insert sm8750-bt-geni-uart: {e}"))?;
+
             // Install Gunyah in-RAM __arm_smccc_smc -> GENI MMIO mailbox trampoline
             // (keeps 100% of UFS disk / AVB 2.0 / dm-verity / SELinux untouched stock).
             match install_gunyah_smc_bridge(mem) {
@@ -3343,6 +3558,14 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
         if ipcc_spi != u32::MAX {
             blob.inject_qcom_sm8750_ipcc_glink(ipcc_spi);
         }
+        let xhci_spi = ALLOCATED_XHCI_SPI.load(Ordering::SeqCst);
+        if xhci_spi != u32::MAX {
+            blob.inject_qcom_sm8750_xhci_net(xhci_spi);
+        }
+        let bt_uart_spi = ALLOCATED_BT_UART_SPI.load(Ordering::SeqCst);
+        if bt_uart_spi != u32::MAX {
+            blob.inject_qcom_sm8750_bt_hci(bt_uart_spi);
+        }
     }
 
     let mut cfg = StealthConfig::default();
@@ -3385,6 +3608,13 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
         .push(format!("androidboot.wifimacaddr={wifi_mac_str}"));
     cfg.extra_bootargs
         .push(format!("androidboot.btmacaddr={bt_mac_str}"));
+    if let Ok(vbmeta_digest) = std::env::var("SILICAVM_VBMETA_DIGEST") {
+        let trimmed = vbmeta_digest.trim();
+        if trimmed.len() == 64 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            cfg.extra_bootargs
+                .push(format!("androidboot.vbmeta.digest={}", trimmed.to_ascii_lowercase()));
+        }
+    }
     if platform == "qcom-sm8750" {
         cfg.extra_bootargs
             .push("msm_drm.dsi_display0=qcom,mdss_dsi_sim_video:".to_string());

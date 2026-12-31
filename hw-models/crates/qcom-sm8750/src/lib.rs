@@ -5,6 +5,7 @@
 //! Shared across all `qcom-sm8750` guests (Sony Xperia 1 VII, Samsung Galaxy S25,
 //! Samsung Galaxy S25 Ultra, etc.).
 
+pub mod bt_hci;
 pub mod cmd_db;
 pub mod geni_i2c;
 pub mod host_audio;
@@ -12,10 +13,12 @@ pub mod host_buttons;
 pub mod host_sensors;
 pub mod host_touch;
 pub mod ipcc_glink;
+pub mod keymint_crypto;
 pub mod keymint_ta;
 pub mod llcc;
 pub mod mdss_sde;
 pub mod mink_qtee;
+pub mod net_nat;
 pub mod qsee_smc;
 pub mod rpmh;
 pub mod smem;
@@ -25,6 +28,11 @@ pub mod thermal;
 pub mod uart;
 pub mod ufs_ice;
 pub mod ufs_phy;
+pub mod xhci_net;
+
+pub use bt_hci::{
+    BtUartDmaOp, QcaPeachHciEngine, Sm8750BtGeniUart, SM8750_BT_UART_BASE, SM8750_BT_UART_SIZE,
+};
 
 pub use cmd_db::{build_sm8750_cmd_db_image, SM8750_CMD_DB_GUEST_ADDR, SM8750_CMD_DB_SIZE};
 pub use geni_i2c::{
@@ -41,7 +49,7 @@ pub use ipcc_glink::{
     SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, SM8750_IPCC_BASE,
     SM8750_IPCC_SIZE,
 };
-pub use keymint_ta::Sm8750KeyMintTa;
+pub use keymint_ta::{KeyMintConfig, Sm8750KeyMintTa};
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
 pub use mdss_sde::{
     CommittedFrame, MdssIrqBankState, Sm8750MdssSde, SM8750_DPU_HW_VERSION,
@@ -66,4 +74,6 @@ pub use tcsr_mutex::{Sm8750TcsrMutex, SM8750_TCSR_MUTEX_BASE, SM8750_TCSR_MUTEX_
 pub use thermal::Sm8750ThermalStub;
 pub use uart::Sm8750GeniUart;
 pub use ufs_ice::{Sm8750IceEngine, Sm8750UfsIceStub, UfsLun};
+pub use net_nat::{UserspaceNatGateway, GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
 pub use ufs_phy::{Sm8750UfsPhyStub, SM8750_UFS_PHY_MMIO_BASE};
+pub use xhci_net::{Sm8750XhciNet, SM8750_XHCI_BASE, SM8750_XHCI_SIZE};

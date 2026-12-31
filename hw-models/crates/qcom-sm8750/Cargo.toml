@@ -7,4 +7,5 @@ description = "Phase-1 Snapdragon 8 Elite (SM8750) MMIO and SMC hardware models 
 
 [dependencies]
 core-bus = { path = "../core-bus" }
+security = { path = "../security" }
 libc = "0.2"

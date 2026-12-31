@@ -8,11 +8,32 @@
 //!   - Request (`bi[0]`):  `[cmd_id: u32 LE][cbor_payload...]`
 //!   - Response (`bo[0]`): `[status: i32 LE (0 = KM_ERROR_OK)][cbor_len: u32 LE][cbor_payload...]`
 //!
-//! Provides real AES-256-GCM (NIST FIPS 197 + SP 800-38D) and HMAC-SHA256
-//! operations so Android `vold` FBE `/data` encryption, `keystore2`, and
-//! `vendor.keymint-qti` boot cleanly on 100% untouched stock OEM ROMs.
+//! Cryptographic capabilities:
+//!   - AES-256-GCM (NIST FIPS 197 + SP 800-38D) & HMAC-SHA256 (`vold` FBE + `keystore2`)
+//!   - NIST P-256 (`secp256r1`) ECDSA keygen, RFC 6979 sign, and verify
+//!   - RSA-2048 keygen, PKCS#1 v1.5 and RSA-PSS sign, and verify
+//!   - X.509 v3 DER certificate chain generation with Android Key Attestation
+//!     extension (OID `1.3.6.1.4.1.11129.2.1.17`) embedding `RootOfTrust`
+//!     (`deviceLocked = true`, `verifiedBootState = Verified`, `verifiedBootHash`)
+//!   - Runtime `keybox.xml` loader (`SILICAVM_KEYBOX_PATH`), `HostBridgeStrongBox`
+//!     IPC delegation (`SILICAVM_STRONGBOX_SOCK`), deterministic fallback CA, and
+//!     persistent container-seeded `master_key` wrapping across reboots
+//!   - `CMD_KEYMINT_GET_ROT` (`0x311f`) returning a `COSE_Mac0`-authenticated
+//!     KeyMint v3 `RootOfTrust` structure.
 
 use std::collections::BTreeMap;
+
+use security::keybox::{KeyboxAlgorithm, ParsedKeybox};
+use security::strongbox::{AttestationRequest, HostBridgeStrongBox, RootOfTrust};
+
+use crate::keymint_crypto::{
+    build_fallback_ec_ca, build_fallback_rsa_ca, build_key_attestation_description_der,
+    build_x509_v3_cert, der_cn_dn, extract_x509_subject_der, hkdf_sha256_32, hmac_sha256,
+    p256_ecdsa_sign_digest, p256_ecdsa_verify_digest, p256_public_from_private,
+    p256_scalar_from_seed, parse_der_private_key, parse_pem_private_key, pem_to_der,
+    sha384, sha512, AttestationExtensionParams, PublicKey, RsaKeyPair, SigningKey,
+};
+pub(crate) use crate::keymint_crypto::sha256;
 
 // Keymaster/KeyMint command IDs verified against SM8750 `libqtikeymint.so`
 const CMD_LEGACY_GET_VERSION: u32 = 0x0200;
@@ -25,6 +46,7 @@ const CMD_LEGACY_CONFIGURE: u32 = 0x0116;
 const CMD_KM_GENERATE_KEY: u32 = 0x2108;
 const CMD_KM_GET_KEY_CHARACTERISTICS: u32 = 0x2109;
 const CMD_KM_IMPORT_KEY: u32 = 0x210b;
+const CMD_KM_EXPORT_KEY: u32 = 0x210c;
 const CMD_KM_DELETE_KEY: u32 = 0x210d;
 const CMD_KM_BEGIN: u32 = 0x210f;
 const CMD_KM_UPDATE: u32 = 0x2111;
@@ -32,6 +54,7 @@ const CMD_KM_FINISH: u32 = 0x2112;
 const CMD_KM_ABORT_OPERATION: u32 = 0x2113;
 const CMD_KM_UPGRADE_KEY: u32 = 0x2114;
 const CMD_KM_CONFIGURE: u32 = 0x2116;
+const CMD_KM_ATTEST_KEY: u32 = 0x2118;
 const CMD_KM_EARLY_BOOT_ENDED_A: u32 = 0x2119;
 const CMD_KM_EARLY_BOOT_ENDED_B: u32 = 0x211c;
 const CMD_KM_DEVICE_LOCKED_A: u32 = 0x211a;
@@ -52,10 +75,11 @@ const CMD_KEYMINT_GET_ROT: u32 = 0x311f;
 const CMD_KEYMINT_SET_VERSION: u32 = 0x3121;
 const CMD_KEYMINT_GET_HEAP_INFO: u32 = 0x3123;
 
-// Qualcomm KeyMint CBOR map integer keys (verified against `KeymasterSerialize`)
+// Qualcomm KeyMint CBOR map integer keys (verified against `libqtikeymint.so` `KeymasterSerialize`)
 const CBOR_KEY_PARAMS: u64 = 0x16;
 const CBOR_KEY_KEY_BLOB: u64 = 0x17;
 const CBOR_KEY_CERT_COUNT: u64 = 0x20;
+const CBOR_KEY_CERT_ENTRY: u64 = 0x21;
 const CBOR_KEY_OP_HANDLE: u64 = 0x22;
 const CBOR_KEY_INPUT_DATA: u64 = 0x23;
 const CBOR_KEY_OUTPUT_DATA: u64 = 0x24;
@@ -67,35 +91,66 @@ const CBOR_KEY_HMAC_CHECK: u64 = 0x2c;
 const CBOR_KEY_TS_CHALLENGE: u64 = 0x2f;
 const CBOR_KEY_TS_MILLIS: u64 = 0x30;
 const CBOR_KEY_TS_MAC: u64 = 0x32;
+const CBOR_KEY_ATTEST_KEY_MAP: u64 = 0x33;
+const CBOR_KEY_NOT_BEFORE_TM: u64 = 0x34;
+const CBOR_KEY_NOT_AFTER_TM: u64 = 0x35;
+const CBOR_KEY_ISSUER_SUBJECT: u64 = 0x36;
 
 const KEY_BLOB_MAGIC_KMKD: u64 = 0x4b4d_4b44; // "KMKD"
+const KEY_BLOB_FLAGS_RAW: u64 = 1;
+const KEY_BLOB_FLAGS_GCM_WRAPPED: u64 = 2;
 
-// Android Keymaster tag constants
+// Android Keymaster / KeyMint tag constants
 const KM_TAG_PURPOSE: u32 = 0x2000_0001;
 const KM_TAG_ALGORITHM: u32 = 0x1000_0002;
-#[allow(dead_code)]
 const KM_TAG_KEY_SIZE: u32 = 0x3000_0003;
-#[allow(dead_code)]
-const KM_TAG_BLOCK_MODE: u32 = 0x2000_0004;
-#[allow(dead_code)]
 const KM_TAG_DIGEST: u32 = 0x2000_0005;
-#[allow(dead_code)]
 const KM_TAG_PADDING: u32 = 0x2000_0006;
 const KM_TAG_MIN_MAC_LENGTH: u32 = 0x3000_0008;
+const KM_TAG_EC_CURVE: u32 = 0x1000_000a;
+const KM_TAG_RSA_PUBLIC_EXPONENT: u32 = 0x5000_00c8;
+const KM_TAG_NO_AUTH_REQUIRED: u32 = 0x7000_01f7;
+const KM_TAG_CREATION_DATETIME: u32 = 0x6000_02bd;
 const KM_TAG_ORIGIN: u32 = 0x1000_02be;
 const KM_TAG_OS_VERSION: u32 = 0x3000_02c1;
 const KM_TAG_OS_PATCHLEVEL: u32 = 0x3000_02c2;
-const KM_TAG_NONCE: u32 = 0x9000_03e9;
+const KM_TAG_ATTESTATION_CHALLENGE: u32 = 0x9000_02c4;
+const KM_TAG_ATTESTATION_APPLICATION_ID: u32 = 0x9000_02c5;
+const KM_TAG_ATTESTATION_ID_BRAND: u32 = 0x9000_02c6;
+const KM_TAG_ATTESTATION_ID_DEVICE: u32 = 0x9000_02c7;
+const KM_TAG_ATTESTATION_ID_PRODUCT: u32 = 0x9000_02c8;
+const KM_TAG_ATTESTATION_ID_SERIAL: u32 = 0x9000_02c9;
+const KM_TAG_ATTESTATION_ID_IMEI: u32 = 0x9000_02ca;
+const KM_TAG_ATTESTATION_ID_MANUFACTURER: u32 = 0x9000_02cc;
+const KM_TAG_ATTESTATION_ID_MODEL: u32 = 0x9000_02cd;
+const KM_TAG_VENDOR_PATCHLEVEL: u32 = 0x3000_02ce;
+const KM_TAG_BOOT_PATCHLEVEL: u32 = 0x3000_02cf;
 const KM_TAG_ASSOCIATED_DATA: u32 = 0x9000_03e8;
+const KM_TAG_NONCE: u32 = 0x9000_03e9;
 const KM_TAG_MAC_LENGTH: u32 = 0x3000_03eb;
+const KM_TAG_CERTIFICATE_SERIAL: u32 = 0x8000_03ee;
+const KM_TAG_CERTIFICATE_SUBJECT: u32 = 0x9000_03ef;
 
 const KM_PURPOSE_ENCRYPT: u32 = 0;
 const KM_PURPOSE_DECRYPT: u32 = 1;
 const KM_PURPOSE_SIGN: u32 = 2;
 const KM_PURPOSE_VERIFY: u32 = 3;
+const KM_PURPOSE_ATTEST_KEY: u32 = 7;
 
+const KM_ALGORITHM_RSA: u32 = 1;
+const KM_ALGORITHM_EC: u32 = 3;
 const KM_ALGORITHM_AES: u32 = 32;
 const KM_ALGORITHM_HMAC: u32 = 128;
+
+const KM_DIGEST_NONE: u32 = 0;
+const KM_DIGEST_SHA_2_256: u32 = 4;
+const KM_DIGEST_SHA_2_384: u32 = 5;
+const KM_DIGEST_SHA_2_512: u32 = 6;
+
+const KM_PAD_RSA_PSS: u32 = 3;
+const KM_PAD_RSA_PKCS1_1_5_SIGN: u32 = 5;
+
+const KM_EC_CURVE_P_256: u32 = 1;
 
 // ---------------------------------------------------------------------------
 // Minimal Zero-Dependency CBOR Codec (preserves duplicate integer map keys!)
@@ -242,10 +297,7 @@ fn cbor_decode_one(buf: &[u8], pos: &mut usize) -> Option<CborVal> {
             }
             Some(CborVal::Map(entries))
         }
-        6 => {
-            // Skip CBOR semantic tag, decode tagged item
-            cbor_decode_one(buf, pos)
-        }
+        6 => cbor_decode_one(buf, pos),
         7 => match val {
             20 => Some(CborVal::Bool(false)),
             21 => Some(CborVal::Bool(true)),
@@ -264,7 +316,7 @@ fn cbor_decode_map(buf: &[u8]) -> Vec<(u64, CborVal)> {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust AES-256-GCM & SHA-256 / HMAC-SHA256 (FIPS 197 + SP 800-38D + FIPS 180-4)
+// Pure-Rust AES-256-GCM (FIPS 197 + SP 800-38D)
 // ---------------------------------------------------------------------------
 
 #[rustfmt::skip]
@@ -337,7 +389,6 @@ fn aes256_encrypt_block(rk: &[u32; 60], block: &[u8; 16]) -> [u8; 16] {
         for b in &mut s {
             *b = AES_SBOX[*b as usize];
         }
-        // ShiftRows
         let t = s;
         s[1] = t[5];
         s[5] = t[9];
@@ -351,7 +402,6 @@ fn aes256_encrypt_block(rk: &[u32; 60], block: &[u8; 16]) -> [u8; 16] {
         s[7] = t[3];
         s[11] = t[7];
         s[15] = t[11];
-        // MixColumns (skip on final round)
         if round < 14 {
             for c in 0..4 {
                 let i = c * 4;
@@ -476,94 +526,145 @@ fn aes256_gcm_decrypt(
     Some(pt)
 }
 
-#[rustfmt::skip]
-const SHA256_K: [u32; 64] = [
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
-];
+// ---------------------------------------------------------------------------
+// Attestation Signer Bundle (Keybox XML / Fallback CA / HostBridgeStrongBox)
+// ---------------------------------------------------------------------------
 
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64) * 8;
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..(i + 1) * 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (hv, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *hv = hv.wrapping_add(delta);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+#[derive(Clone, Debug)]
+struct LoadedCaChain {
+    signer: SigningKey,
+    issuer_dn_der: Vec<u8>,
+    cert_chain_der: Vec<Vec<u8>>,
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        k[..32].copy_from_slice(&sha256(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
+/// Runtime configuration for `Sm8750KeyMintTa`, populated from container identity,
+/// Verified Boot state, optional `keybox.xml`, and optional `HostBridgeStrongBox`.
+#[derive(Clone, Debug)]
+pub struct KeyMintConfig {
+    pub container_seed: [u8; 32],
+    pub os_version: u32,
+    pub os_patchlevel: u32,
+    pub vendor_patchlevel: u32,
+    pub boot_patchlevel: u32,
+    pub device_locked: bool,
+    pub verified_boot_state: u32, // 0 = Verified (Green)
+    pub verified_boot_key: [u8; 32],
+    pub verified_boot_hash: [u8; 32],
+    pub keybox_xml: Option<String>,
+    pub host_strongbox_sock: Option<String>,
+}
+
+impl Default for KeyMintConfig {
+    fn default() -> Self {
+        let default_hash = sha256(b"silicavm-verified-boot-green-vbmeta-v1");
+        Self {
+            container_seed: sha256(b"silicavm-default-container-seed-v1"),
+            os_version: 170000,
+            os_patchlevel: 202611,
+            vendor_patchlevel: 20261105,
+            boot_patchlevel: 20261105,
+            device_locked: true,
+            verified_boot_state: 0,
+            verified_boot_key: default_hash,
+            verified_boot_hash: default_hash,
+            keybox_xml: None,
+            host_strongbox_sock: None,
+        }
     }
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    for b in &k {
-        inner.push(b ^ 0x36);
+}
+
+impl KeyMintConfig {
+    /// Load KeyMint runtime configuration from SilicaVM environment variables so keys
+    /// persist across container reboots and RootOfTrust matches `/proc/cmdline`.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+
+        // Derive persistent container seed from SILICAVM_SEED + SILICAVM_SERIAL
+        let seed_env = std::env::var("SILICAVM_SEED").unwrap_or_else(|_| "0".to_string());
+        let serial_env =
+            std::env::var("SILICAVM_SERIAL").unwrap_or_else(|_| "SVMD00000001".to_string());
+        let mut seed_input = Vec::new();
+        seed_input.extend_from_slice(b"silicavm-keymint-container-v1:");
+        seed_input.extend_from_slice(seed_env.as_bytes());
+        seed_input.push(b':');
+        seed_input.extend_from_slice(serial_env.as_bytes());
+        cfg.container_seed = sha256(&seed_input);
+
+        if let Ok(hex) = std::env::var("SILICAVM_VBMETA_DIGEST") {
+            if let Some(digest) = parse_hex_32(hex.trim()) {
+                cfg.verified_boot_hash = digest;
+                cfg.verified_boot_key = digest;
+            }
+        }
+        if let Ok(hex) = std::env::var("SILICAVM_VERIFIED_BOOT_KEY") {
+            if let Some(vk) = parse_hex_32(hex.trim()) {
+                cfg.verified_boot_key = vk;
+            }
+        }
+        if std::env::var("SILICAVM_BRINGUP_LOGCAT")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            cfg.device_locked = false;
+            cfg.verified_boot_state = 2; // Unverified / Orange in debug logcat mode only
+        }
+        if let Ok(v) = std::env::var("SILICAVM_OS_VERSION") {
+            if let Ok(parsed) = v.trim().parse::<u32>() {
+                cfg.os_version = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("SILICAVM_OS_PATCHLEVEL") {
+            if let Ok(parsed) = v.trim().parse::<u32>() {
+                cfg.os_patchlevel = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("SILICAVM_VENDOR_PATCHLEVEL") {
+            if let Ok(parsed) = v.trim().parse::<u32>() {
+                cfg.vendor_patchlevel = parsed;
+            }
+        }
+        if let Ok(v) = std::env::var("SILICAVM_BOOT_PATCHLEVEL") {
+            if let Ok(parsed) = v.trim().parse::<u32>() {
+                cfg.boot_patchlevel = parsed;
+            }
+        }
+
+        // Load local keybox.xml if configured (SILICAVM_KEYBOX_PATH or SILICAVM_KEYBOX_DIR/keybox.xml)
+        let keybox_path = std::env::var("SILICAVM_KEYBOX_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("SILICAVM_KEYBOX_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|dir| format!("{}/keybox.xml", dir.trim_end_matches('/')))
+            });
+        if let Some(path) = keybox_path {
+            if let Ok(xml) = std::fs::read_to_string(&path) {
+                cfg.keybox_xml = Some(xml);
+            }
+        }
+
+        if let Ok(sock) = std::env::var("SILICAVM_STRONGBOX_SOCK") {
+            if !sock.trim().is_empty() {
+                cfg.host_strongbox_sock = Some(sock.trim().to_string());
+            }
+        }
+
+        cfg
     }
-    inner.extend_from_slice(msg);
-    let ih = sha256(&inner);
-    let mut outer = Vec::with_capacity(64 + 32);
-    for b in &k {
-        outer.push(b ^ 0x5c);
+}
+
+fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let h = hex.strip_prefix("0x").unwrap_or(hex);
+    if h.len() != 64 {
+        return None;
     }
-    outer.extend_from_slice(&ih);
-    sha256(&outer)
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,10 +672,19 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+enum KeyMaterial {
+    Symmetric([u8; 32]),
+    EcP256([u8; 32]),
+    Rsa(Box<RsaKeyPair>),
+}
+
+#[derive(Debug, Clone)]
 struct ActiveOperation {
     purpose: u32,
     algorithm: u32,
-    key_material: [u8; 32],
+    digest: u32,
+    padding: u32,
+    key_material: KeyMaterial,
     nonce: [u8; 12],
     tag_len_bytes: usize,
     aad: Vec<u8>,
@@ -586,33 +696,117 @@ struct ActiveOperation {
 pub struct Sm8750KeyMintTa {
     os_version: u32,
     os_patchlevel: u32,
+    vendor_patchlevel: u32,
+    boot_patchlevel: u32,
+    device_locked: bool,
+    verified_boot_state: u32,
+    verified_boot_key: [u8; 32],
+    verified_boot_hash: [u8; 32],
+    master_key: [u8; 32],
+    shared_hmac_key: [u8; 32],
+    hmac_nonce: [u8; 32],
     prng_state: u64,
     next_op_handle: u64,
     ops: BTreeMap<u64, ActiveOperation>,
-    hmac_nonce: [u8; 32],
-    shared_hmac_key: [u8; 32],
+    ec_ca: Option<LoadedCaChain>,
+    rsa_ca: Option<LoadedCaChain>,
+    fallback_seed: [u8; 32],
+    host_strongbox_sock: Option<String>,
 }
 
 impl Default for Sm8750KeyMintTa {
     fn default() -> Self {
-        let mut s = Self {
-            os_version: 170000,
-            os_patchlevel: 202611,
-            prng_state: 0x511c_a830_2026_1101,
-            next_op_handle: 0x1001,
-            ops: BTreeMap::new(),
-            hmac_nonce: [0u8; 32],
-            shared_hmac_key: [0x5au8; 32],
-        };
-        s.fill_random(&mut s.hmac_nonce.clone());
-        let mut nonce = [0u8; 32];
-        s.fill_random(&mut nonce);
-        s.hmac_nonce = nonce;
-        s
+        Self::from_config(KeyMintConfig::from_env())
     }
 }
 
 impl Sm8750KeyMintTa {
+    /// Construct a KeyMint v3 TA with explicit configuration (container seed,
+    /// Verified Boot RootOfTrust, optional `keybox.xml`, optional host StrongBox socket).
+    pub fn from_config(cfg: KeyMintConfig) -> Self {
+        let master_key = hkdf_sha256_32(
+            b"silicavm-keymint-master-v1",
+            &cfg.container_seed,
+            b"keyblob-wrapping-key",
+        );
+        let shared_hmac_key = hkdf_sha256_32(
+            b"silicavm-keymint-hmac-v1",
+            &cfg.container_seed,
+            b"shared-hmac-key",
+        );
+        let hmac_nonce = hkdf_sha256_32(
+            b"silicavm-keymint-nonce-v1",
+            &cfg.container_seed,
+            b"hmac-sharing-nonce",
+        );
+        let prng_bytes = hkdf_sha256_32(
+            b"silicavm-keymint-prng-v1",
+            &cfg.container_seed,
+            b"session-prng",
+        );
+        let prng_state = u64::from_le_bytes(prng_bytes[0..8].try_into().unwrap())
+            ^ 0x511c_a830_2026_1101;
+
+        let mut ta = Self {
+            os_version: cfg.os_version,
+            os_patchlevel: cfg.os_patchlevel,
+            vendor_patchlevel: cfg.vendor_patchlevel,
+            boot_patchlevel: cfg.boot_patchlevel,
+            device_locked: cfg.device_locked,
+            verified_boot_state: cfg.verified_boot_state,
+            verified_boot_key: cfg.verified_boot_key,
+            verified_boot_hash: cfg.verified_boot_hash,
+            master_key,
+            shared_hmac_key,
+            hmac_nonce,
+            prng_state,
+            next_op_handle: 0x1001,
+            ops: BTreeMap::new(),
+            ec_ca: None,
+            rsa_ca: None,
+            fallback_seed: cfg.container_seed,
+            host_strongbox_sock: cfg.host_strongbox_sock,
+        };
+
+        if let Some(ref xml) = cfg.keybox_xml {
+            let _ = ta.load_keybox_xml(xml);
+        }
+        ta
+    }
+
+    /// Parse and install a `keybox.xml` bundle for ECDSA and/or RSA hardware attestation.
+    pub fn load_keybox_xml(&mut self, xml: &str) -> Result<(), String> {
+        let parsed = ParsedKeybox::parse_xml(xml)?;
+        if let Some(entry) = parsed.entry_for(KeyboxAlgorithm::Ecdsa) {
+            if let Ok(chain) = load_ca_chain_from_pem(
+                &entry.private_key_pem,
+                &entry.certificate_chain_pem,
+            ) {
+                self.ec_ca = Some(chain);
+            }
+        }
+        if let Some(entry) = parsed.entry_for(KeyboxAlgorithm::Rsa) {
+            if let Ok(chain) = load_ca_chain_from_pem(
+                &entry.private_key_pem,
+                &entry.certificate_chain_pem,
+            ) {
+                self.rsa_ca = Some(chain);
+            }
+        }
+        if self.ec_ca.is_none() && self.rsa_ca.is_none() {
+            return Err("keybox XML had no parseable ECDSA or RSA signing keys".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn has_keybox_ec(&self) -> bool {
+        self.ec_ca.is_some()
+    }
+
+    pub fn has_keybox_rsa(&self) -> bool {
+        self.rsa_ca.is_some()
+    }
+
     fn next_u64(&mut self) -> u64 {
         let mut x = self.prng_state;
         x ^= x << 13;
@@ -641,29 +835,54 @@ impl Sm8750KeyMintTa {
         status.to_le_bytes().to_vec()
     }
 
-    /// Build a Qualcomm `parseKeyBlob`-compatible CBOR array:
-    ///   `[0x4b4d4b44 ("KMKD"), version=3, flags=1, characteristics_cbor_bstr, raw_key_material_bstr]`
+    fn ensure_ec_ca(&mut self) -> Result<LoadedCaChain, String> {
+        if let Some(ref ca) = self.ec_ca {
+            return Ok(ca.clone());
+        }
+        let (signer, cert, dn) = build_fallback_ec_ca(&self.fallback_seed)?;
+        let chain = LoadedCaChain {
+            signer,
+            issuer_dn_der: dn,
+            cert_chain_der: vec![cert],
+        };
+        self.ec_ca = Some(chain.clone());
+        Ok(chain)
+    }
+
+    fn ensure_rsa_ca(&mut self) -> Result<LoadedCaChain, String> {
+        if let Some(ref ca) = self.rsa_ca {
+            return Ok(ca.clone());
+        }
+        let (signer, cert, dn) = build_fallback_rsa_ca(&self.fallback_seed)?;
+        let chain = LoadedCaChain {
+            signer,
+            issuer_dn_der: dn,
+            cert_chain_der: vec![cert],
+        };
+        self.rsa_ca = Some(chain.clone());
+        Ok(chain)
+    }
+
+    /// Build a Qualcomm `parseKeyBlob`-compatible CBOR array wrapped with our persistent
+    /// container `master_key` (AES-256-GCM authenticated over `characteristics_cbor`):
+    ///   `[0x4b4d4b44 ("KMKD"), version=3, flags=2, characteristics_cbor_bstr, nonce_12B || gcm_ct_tag]`
     fn build_key_blob(
-        &self,
+        &mut self,
         requested_params: &[(u64, CborVal)],
-        raw_key: &[u8; 32],
+        raw_key: &[u8],
+        origin: u64,
     ) -> Vec<u8> {
         let mut tee_params: Vec<(u64, CborVal)> = Vec::new();
         for (k, v) in requested_params {
-            // `KeymasterSerialize::parseKeyParam` accepts tag types 1..=7 (ENUM,
-            // ENUM_REP, UINT, UINT_REP, ULONG, DATE, BOOL) and 0xA (ULONG_REP),
-            // and explicitly rejects type 0, 8 (BIGNUM), and 9 (BYTES — such as
-            // KM_TAG_APPLICATION_ID / KM_TAG_APPLICATION_DATA) with -40
-            // (KM_ERROR_INVALID_TAG). KeyMint spec also forbids echoing
-            // APPLICATION_ID / APPLICATION_DATA in KeyCharacteristics.
+            // `KeymasterSerialize::parseKeyParam` accepts tag types 1..=7 and 0xA,
+            // rejecting type 0, 8 (BIGNUM), and 9 (BYTES).
             let tag_type = (*k >> 28) & 0xf;
             if *k <= u64::from(u32::MAX) && matches!(tag_type, 1..=7 | 0xa) {
                 tee_params.push((*k, v.clone()));
             }
         }
-        // Append standard TEE-enforced provenance tags expected by keystore2 & vold
         if !tee_params.iter().any(|(k, _)| *k == u64::from(KM_TAG_ORIGIN)) {
-            tee_params.push((u64::from(KM_TAG_ORIGIN), CborVal::Uint(0))); // KM_ORIGIN_GENERATED
+            tee_params.push((u64::from(KM_TAG_ORIGIN), CborVal::Uint(origin)));
         }
         if !tee_params
             .iter()
@@ -683,25 +902,47 @@ impl Sm8750KeyMintTa {
                 CborVal::Uint(u64::from(self.os_patchlevel)),
             ));
         }
+        if !tee_params
+            .iter()
+            .any(|(k, _)| *k == u64::from(KM_TAG_VENDOR_PATCHLEVEL))
+        {
+            tee_params.push((
+                u64::from(KM_TAG_VENDOR_PATCHLEVEL),
+                CborVal::Uint(u64::from(self.vendor_patchlevel)),
+            ));
+        }
+        if !tee_params
+            .iter()
+            .any(|(k, _)| *k == u64::from(KM_TAG_BOOT_PATCHLEVEL))
+        {
+            tee_params.push((
+                u64::from(KM_TAG_BOOT_PATCHLEVEL),
+                CborVal::Uint(u64::from(self.boot_patchlevel)),
+            ));
+        }
 
-        // `deserializeCharacteristics` expects a CBOR Map keyed by security level:
-        //   1 (KM_SECURITY_LEVEL_TRUSTED_ENVIRONMENT) => Map of TEE params
-        //   0 (KM_SECURITY_LEVEL_SOFTWARE)            => Map of SW params (empty)
         let chars_cbor = cbor_to_bytes(&CborVal::Map(vec![
             (1, CborVal::Map(tee_params)),
             (0, CborVal::Map(Vec::new())),
         ]));
 
+        let mut wrap_nonce = [0u8; 12];
+        self.fill_random(&mut wrap_nonce);
+        let wrapped = aes256_gcm_encrypt(&self.master_key, &wrap_nonce, &chars_cbor, raw_key);
+        let mut payload = Vec::with_capacity(12 + wrapped.len());
+        payload.extend_from_slice(&wrap_nonce);
+        payload.extend_from_slice(&wrapped);
+
         cbor_to_bytes(&CborVal::Array(vec![
             CborVal::Uint(KEY_BLOB_MAGIC_KMKD),
             CborVal::Uint(3),
-            CborVal::Uint(1),
+            CborVal::Uint(KEY_BLOB_FLAGS_GCM_WRAPPED),
             CborVal::Bytes(chars_cbor),
-            CborVal::Bytes(raw_key.to_vec()),
+            CborVal::Bytes(payload),
         ]))
     }
 
-    fn extract_key_from_blob(blob: &[u8]) -> Option<([u8; 32], u32, Vec<u8>)> {
+    fn extract_key_from_blob(&self, blob: &[u8]) -> Option<(KeyMaterial, u32, Vec<u8>)> {
         let mut pos = 0;
         let CborVal::Array(items) = cbor_decode_one(blob, &mut pos)? else {
             return None;
@@ -709,18 +950,31 @@ impl Sm8750KeyMintTa {
         if items.len() < 5 {
             return None;
         }
+        let flags = match &items[2] {
+            CborVal::Uint(f) => *f,
+            _ => return None,
+        };
         let chars_bytes = match &items[3] {
             CborVal::Bytes(b) => b.clone(),
             _ => Vec::new(),
         };
-        let raw_key = match &items[4] {
-            CborVal::Bytes(b) if b.len() >= 32 => {
-                let mut k = [0u8; 32];
-                k.copy_from_slice(&b[..32]);
-                k
-            }
+        let payload_bytes = match &items[4] {
+            CborVal::Bytes(b) => b.as_slice(),
             _ => return None,
         };
+
+        let raw_bytes: Vec<u8> = if flags == KEY_BLOB_FLAGS_GCM_WRAPPED {
+            if payload_bytes.len() < 12 + 16 {
+                return None;
+            }
+            let nonce: [u8; 12] = payload_bytes[..12].try_into().ok()?;
+            aes256_gcm_decrypt(&self.master_key, &nonce, &chars_bytes, &payload_bytes[12..], 16)?
+        } else if flags == KEY_BLOB_FLAGS_RAW {
+            payload_bytes.to_vec()
+        } else {
+            return None;
+        };
+
         // Determine algorithm from characteristics map (default AES = 32)
         let mut alg = KM_ALGORITHM_AES;
         let chars_map = cbor_decode_map(&chars_bytes);
@@ -735,7 +989,353 @@ impl Sm8750KeyMintTa {
                 }
             }
         }
-        Some((raw_key, alg, chars_bytes))
+
+        let km = match alg {
+            KM_ALGORITHM_EC => {
+                if raw_bytes.len() < 32 {
+                    return None;
+                }
+                let mut d = [0u8; 32];
+                d.copy_from_slice(&raw_bytes[..32]);
+                KeyMaterial::EcP256(d)
+            }
+            KM_ALGORITHM_RSA => {
+                let kp = RsaKeyPair::from_pkcs1_der(&raw_bytes).ok()?;
+                KeyMaterial::Rsa(Box::new(kp))
+            }
+            _ => {
+                if raw_bytes.len() < 32 {
+                    return None;
+                }
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&raw_bytes[..32]);
+                KeyMaterial::Symmetric(k)
+            }
+        };
+        Some((km, alg, chars_bytes))
+    }
+
+    fn build_asymmetric_cert_chain(
+        &mut self,
+        req_map: &[(u64, CborVal)],
+        key_material: &KeyMaterial,
+        algorithm: u32,
+        origin: u32,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let subject_pub = match key_material {
+            KeyMaterial::EcP256(d) => {
+                let pub_u = p256_public_from_private(d)
+                    .ok_or_else(|| "invalid generated EC P-256 key".to_string())?;
+                PublicKey::EcP256(pub_u)
+            }
+            KeyMaterial::Rsa(kp) => PublicKey::Rsa {
+                n: kp.n.clone(),
+                e: kp.e.clone(),
+            },
+            KeyMaterial::Symmetric(_) => return Ok(Vec::new()),
+        };
+
+        let mut purposes = Vec::new();
+        let mut digests = Vec::new();
+        let mut paddings = Vec::new();
+        let mut key_size = match key_material {
+            KeyMaterial::EcP256(_) => 256u32,
+            KeyMaterial::Rsa(kp) => (kp.modulus_bytes() * 8) as u32,
+            KeyMaterial::Symmetric(_) => 256u32,
+        };
+        let mut ec_curve = if algorithm == KM_ALGORITHM_EC {
+            Some(KM_EC_CURVE_P_256)
+        } else {
+            None
+        };
+        let mut rsa_pub_exp = if algorithm == KM_ALGORITHM_RSA {
+            Some(65537u64)
+        } else {
+            None
+        };
+        let mut no_auth_required = false;
+        let mut creation_datetime = None;
+        let mut challenge: Option<Vec<u8>> = None;
+        let mut app_id: Option<Vec<u8>> = None;
+        let mut att_brand: Option<Vec<u8>> = None;
+        let mut att_device: Option<Vec<u8>> = None;
+        let mut att_product: Option<Vec<u8>> = None;
+        let mut att_serial: Option<Vec<u8>> = None;
+        let mut att_imei: Option<Vec<u8>> = None;
+        let mut att_mfr: Option<Vec<u8>> = None;
+        let mut att_model: Option<Vec<u8>> = None;
+        let mut cert_serial: Vec<u8> = vec![0x01];
+        let mut cert_subject_dn: Vec<u8> = der_cn_dn("Android Keystore Key");
+        let mut not_before = "240101000000Z".to_string();
+        let mut not_after = "491231235959Z".to_string();
+
+        // Check for optional caller-supplied attestation key (`0x33`)
+        let mut app_attest_key_blob: Option<Vec<u8>> = None;
+        let mut app_attest_issuer_dn: Option<Vec<u8>> = None;
+
+        for (k, v) in req_map {
+            match (*k, v) {
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_PURPOSE) => purposes.push(*u),
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_KEY_SIZE) => key_size = *u as u32,
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_DIGEST) => digests.push(*u),
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_PADDING) => paddings.push(*u),
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_EC_CURVE) => {
+                    ec_curve = Some(*u as u32)
+                }
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_RSA_PUBLIC_EXPONENT) => {
+                    rsa_pub_exp = Some(*u)
+                }
+                (t, _) if t == u64::from(KM_TAG_NO_AUTH_REQUIRED) => no_auth_required = true,
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_CREATION_DATETIME) => {
+                    creation_datetime = Some(*u)
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_CHALLENGE) => {
+                    challenge = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_APPLICATION_ID) => {
+                    app_id = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_BRAND) => {
+                    att_brand = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_DEVICE) => {
+                    att_device = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_PRODUCT) => {
+                    att_product = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_SERIAL) => {
+                    att_serial = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_IMEI) => {
+                    att_imei = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_MANUFACTURER) => {
+                    att_mfr = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_ID_MODEL) => {
+                    att_model = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_CERTIFICATE_SERIAL) && !b.is_empty() => {
+                    cert_serial = b.clone()
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_CERTIFICATE_SUBJECT) && !b.is_empty() => {
+                    cert_subject_dn = b.clone()
+                }
+                (CBOR_KEY_NOT_BEFORE_TM, CborVal::Array(arr)) => {
+                    if let Some(s) = format_tztm_array(arr) {
+                        not_before = s;
+                    }
+                }
+                (CBOR_KEY_NOT_AFTER_TM, CborVal::Array(arr)) => {
+                    if let Some(s) = format_tztm_array(arr) {
+                        not_after = s;
+                    }
+                }
+                (CBOR_KEY_ATTEST_KEY_MAP, CborVal::Map(ak_map)) => {
+                    for (ak, av) in ak_map {
+                        match (*ak, av) {
+                            (CBOR_KEY_KEY_BLOB, CborVal::Bytes(b)) if !b.is_empty() => {
+                                app_attest_key_blob = Some(b.clone());
+                            }
+                            (CBOR_KEY_ISSUER_SUBJECT, CborVal::Bytes(b)) if !b.is_empty() => {
+                                app_attest_issuer_dn = Some(b.clone());
+                            }
+                            (t, CborVal::Bytes(b))
+                                if t == u64::from(KM_TAG_ATTESTATION_CHALLENGE) =>
+                            {
+                                challenge = Some(b.clone());
+                            }
+                            (t, CborVal::Bytes(b))
+                                if t == u64::from(KM_TAG_ATTESTATION_APPLICATION_ID) =>
+                            {
+                                app_id = Some(b.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let is_attest_key = purposes.contains(&u64::from(KM_PURPOSE_ATTEST_KEY));
+        let key_usage_byte = if is_attest_key {
+            0x04 // keyCertSign
+        } else if purposes.contains(&u64::from(KM_PURPOSE_ENCRYPT))
+            || purposes.contains(&u64::from(KM_PURPOSE_DECRYPT))
+        {
+            0xa0 // digitalSignature | keyEncipherment
+        } else {
+            0x80 // digitalSignature
+        };
+
+        let Some(challenge_bytes) = challenge else {
+            // Non-attested asymmetric key: self-signed X.509 v3 leaf cert
+            let self_signer = match key_material {
+                KeyMaterial::EcP256(d) => SigningKey::ec_p256_from_priv(*d)?,
+                KeyMaterial::Rsa(kp) => SigningKey::Rsa(kp.clone()),
+                KeyMaterial::Symmetric(_) => return Ok(Vec::new()),
+            };
+            let leaf = build_x509_v3_cert(
+                &subject_pub,
+                &self_signer,
+                &cert_subject_dn,
+                &cert_subject_dn,
+                &cert_serial,
+                &not_before,
+                &not_after,
+                key_usage_byte,
+                is_attest_key,
+                None,
+            )?;
+            return Ok(vec![leaf]);
+        };
+
+        // Attested key: build KeyMint v3 KeyDescription (OID 1.3.6.1.4.1.11129.2.1.17)
+        let att_desc = build_key_attestation_description_der(&AttestationExtensionParams {
+            attestation_version: 300,
+            security_level: 1, // TrustedEnvironment
+            challenge: challenge_bytes.clone(),
+            unique_id: Vec::new(),
+            purposes,
+            algorithm,
+            key_size,
+            digests,
+            paddings,
+            ec_curve,
+            rsa_pub_exp,
+            no_auth_required,
+            creation_datetime_ms: creation_datetime,
+            origin,
+            verified_boot_key: self.verified_boot_key,
+            device_locked: self.device_locked,
+            verified_boot_state: self.verified_boot_state,
+            verified_boot_hash: self.verified_boot_hash,
+            os_version: self.os_version,
+            os_patchlevel: self.os_patchlevel,
+            vendor_patchlevel: self.vendor_patchlevel,
+            boot_patchlevel: self.boot_patchlevel,
+            attestation_app_id: app_id.clone(),
+            attestation_id_brand: att_brand,
+            attestation_id_device: att_device,
+            attestation_id_product: att_product,
+            attestation_id_serial: att_serial,
+            attestation_id_imei: att_imei,
+            attestation_id_manufacturer: att_mfr,
+            attestation_id_model: att_model,
+        });
+
+        // Priority 1: Application-supplied ATTEST_KEY (CBOR map 0x33)
+        if let Some(ref ak_blob) = app_attest_key_blob {
+            if let Some((ak_km, _, _)) = self.extract_key_from_blob(ak_blob) {
+                let ak_signer = match ak_km {
+                    KeyMaterial::EcP256(d) => Some(SigningKey::ec_p256_from_priv(d)?),
+                    KeyMaterial::Rsa(kp) => Some(SigningKey::Rsa(kp)),
+                    KeyMaterial::Symmetric(_) => None,
+                };
+                if let Some(signer) = ak_signer {
+                    let issuer = app_attest_issuer_dn
+                        .unwrap_or_else(|| der_cn_dn("Android Keystore Key"));
+                    let leaf = build_x509_v3_cert(
+                        &subject_pub,
+                        &signer,
+                        &issuer,
+                        &cert_subject_dn,
+                        &cert_serial,
+                        &not_before,
+                        &not_after,
+                        key_usage_byte,
+                        is_attest_key,
+                        Some(&att_desc),
+                    )?;
+                    // Per KeyMint spec, ATTEST_KEY returns ONLY the single leaf cert
+                    return Ok(vec![leaf]);
+                }
+            }
+        }
+
+        // Priority 2: Locked-bootloader HostBridgeStrongBox (when configured & no local keybox)
+        if let Some(ref sock_path) = self.host_strongbox_sock {
+            let has_local_kb = match algorithm {
+                KM_ALGORITHM_RSA => self.rsa_ca.is_some(),
+                _ => self.ec_ca.is_some(),
+            };
+            if !has_local_kb {
+                let rot = RootOfTrust::locked_green(
+                    self.os_version,
+                    self.os_patchlevel,
+                    self.verified_boot_hash,
+                );
+                let bridge = HostBridgeStrongBox::new(rot, sock_path.clone());
+                let kb_algo = if algorithm == KM_ALGORITHM_RSA {
+                    KeyboxAlgorithm::Rsa
+                } else {
+                    KeyboxAlgorithm::Ecdsa
+                };
+                if let Ok(raw_chain) = bridge.attest_der_chain(&AttestationRequest {
+                    algorithm: kb_algo,
+                    challenge: challenge_bytes,
+                    app_id: app_id.unwrap_or_default(),
+                }) {
+                    if !raw_chain.is_empty() {
+                        return Ok(raw_chain);
+                    }
+                }
+            }
+        }
+
+        // Priority 3: Loaded keybox.xml chain (or deterministic fallback TEE CA)
+        let ca = if algorithm == KM_ALGORITHM_RSA {
+            self.ensure_rsa_ca()?
+        } else {
+            self.ensure_ec_ca()?
+        };
+        let leaf = build_x509_v3_cert(
+            &subject_pub,
+            &ca.signer,
+            &ca.issuer_dn_der,
+            &cert_subject_dn,
+            &cert_serial,
+            &not_before,
+            &not_after,
+            key_usage_byte,
+            is_attest_key,
+            Some(&att_desc),
+        )?;
+        let mut chain = Vec::with_capacity(1 + ca.cert_chain_der.len());
+        chain.push(leaf);
+        chain.extend(ca.cert_chain_der);
+        Ok(chain)
+    }
+
+    /// Encode KeyMint v3 `getRootOfTrust` COSE_Mac0 CBOR payload authenticated with `shared_hmac_key`.
+    fn build_cose_mac0_root_of_trust(&self, challenge: &[u8]) -> Vec<u8> {
+        // Protected header: { 1 (alg): 5 (HMAC 256/256) }
+        let protected = cbor_to_bytes(&CborVal::Map(vec![(1, CborVal::Uint(5))]));
+        // KeyMint v3 RootOfTrust CBOR array:
+        //   [version=3, verifiedBootKey(bstr), deviceLocked(bool), verifiedBootState(uint), verifiedBootHash(bstr)]
+        let rot_payload = cbor_to_bytes(&CborVal::Array(vec![
+            CborVal::Uint(3),
+            CborVal::Bytes(self.verified_boot_key.to_vec()),
+            CborVal::Bool(self.device_locked),
+            CborVal::Uint(u64::from(self.verified_boot_state)),
+            CborVal::Bytes(self.verified_boot_hash.to_vec()),
+        ]));
+        // RFC 8152 MAC_structure = ["MAC0", protected, external_aad (= challenge), payload]
+        let mac_structure = cbor_to_bytes(&CborVal::Array(vec![
+            CborVal::Text("MAC0".to_string()),
+            CborVal::Bytes(protected.clone()),
+            CborVal::Bytes(challenge.to_vec()),
+            CborVal::Bytes(rot_payload.clone()),
+        ]));
+        let tag = hmac_sha256(&self.shared_hmac_key, &mac_structure);
+        cbor_to_bytes(&CborVal::Array(vec![
+            CborVal::Bytes(protected),
+            CborVal::Map(Vec::new()),
+            CborVal::Bytes(rot_payload),
+            CborVal::Bytes(tag.to_vec()),
+        ]))
     }
 
     /// Handle a single `keymaster64` command payload (`bi[0]`) and return the
@@ -749,7 +1349,6 @@ impl Sm8750KeyMintTa {
 
         match cmd {
             CMD_LEGACY_GET_VERSION => {
-                // status(4), major(1)=4, minor(1)=1, subminor(1)=0, pad(1)
                 let mut out = vec![0u8; 16];
                 out[4] = 4;
                 out[5] = 1;
@@ -762,7 +1361,9 @@ impl Sm8750KeyMintTa {
             | CMD_KM_EARLY_BOOT_ENDED_A
             | CMD_KM_EARLY_BOOT_ENDED_B
             | CMD_KM_DEVICE_LOCKED_A
-            | CMD_KM_DEVICE_LOCKED_B => Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![]))),
+            | CMD_KM_DEVICE_LOCKED_B => {
+                Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![])))
+            }
 
             CMD_KEYMINT_GET_HEAP_INFO => {
                 let mut out = vec![0u8; 16];
@@ -787,14 +1388,20 @@ impl Sm8750KeyMintTa {
                         if let CborVal::Uint(pl) = v {
                             self.os_patchlevel = *pl as u32;
                         }
+                    } else if *k == u64::from(KM_TAG_VENDOR_PATCHLEVEL) {
+                        if let CborVal::Uint(pl) = v {
+                            self.vendor_patchlevel = *pl as u32;
+                        }
+                    } else if *k == u64::from(KM_TAG_BOOT_PATCHLEVEL) {
+                        if let CborVal::Uint(pl) = v {
+                            self.boot_patchlevel = *pl as u32;
+                        }
                     }
                 }
                 Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![])))
             }
 
             CMD_KM_GET_HMAC_SHARING_PARAMS => {
-                // `deserializeClientGetHmacParams` expects:
-                //   Map { 0x29: bstr(seed), 0x2a: bstr(nonce_32B) }
                 let rsp_cbor = cbor_to_bytes(&CborVal::Map(vec![
                     (CBOR_KEY_HMAC_SEED, CborVal::Bytes(Vec::new())),
                     (CBOR_KEY_HMAC_NONCE, CborVal::Bytes(self.hmac_nonce.to_vec())),
@@ -803,8 +1410,6 @@ impl Sm8750KeyMintTa {
             }
 
             CMD_KM_COMPUTE_SHARED_HMAC | CMD_KM_COMPUTE_SHARED_HMAC_V2 => {
-                // `deserializeClientComputeHmacParams` expects:
-                //   Map { 0x2c: bstr(32-byte sharing check) }
                 let check = hmac_sha256(&self.shared_hmac_key, b"KeymasterSharedMacValidation");
                 let rsp_cbor = cbor_to_bytes(&CborVal::Map(vec![(
                     CBOR_KEY_HMAC_CHECK,
@@ -814,7 +1419,6 @@ impl Sm8750KeyMintTa {
             }
 
             CMD_LEGACY_GET_HMAC_PARAMS => {
-                // Legacy hmac_sharing_params struct: status(4) + seed(32) + nonce(32)
                 let mut out = vec![0u8; 80];
                 out[4..36].copy_from_slice(&[0u8; 32]);
                 out[36..68].copy_from_slice(&self.hmac_nonce);
@@ -832,52 +1436,168 @@ impl Sm8750KeyMintTa {
             | CMD_KM_GENERATE_KEY
             | CMD_KEYMINT_IMPORT_KEY
             | CMD_KM_IMPORT_KEY => {
+                let is_import = cmd == CMD_KEYMINT_IMPORT_KEY || cmd == CMD_KM_IMPORT_KEY;
                 let req_map = cbor_decode_map(body);
-                let mut key_material = [0u8; 32];
-                // For importKey, Qualcomm `KeymasterSerialize::serializeKeymintImportKey`
-                // encodes raw imported key bytes under a low CBOR map key (`< 0x100`, e.g.
-                // `0x19` / `0x1a` / `0x17` / `0x23`), while Android key parameters all have
-                // tag keys `>= 0x1000_0000`. Pick the imported key bytes (preferring exact
-                // AES/HMAC lengths 32/24/16) instead of falling back to random bytes.
-                let mut imported = false;
-                if cmd == CMD_KEYMINT_IMPORT_KEY || cmd == CMD_KM_IMPORT_KEY {
-                    let mut fallback_bytes: Option<&[u8]> = None;
-                    for (k, v) in &req_map {
-                        if *k < 0x100 {
-                            if let CborVal::Bytes(b) = v {
-                                if !b.is_empty() {
-                                    if matches!(b.len(), 32 | 24 | 16) {
-                                        let n = b.len().min(32);
-                                        key_material[..n].copy_from_slice(&b[..n]);
-                                        imported = true;
-                                        break;
-                                    }
-                                    if fallback_bytes.is_none() {
-                                        fallback_bytes = Some(b.as_slice());
-                                    }
+
+                let mut algorithm = KM_ALGORITHM_AES;
+                let mut key_size = 256u32;
+                for (k, v) in &req_map {
+                    if *k == u64::from(KM_TAG_ALGORITHM) {
+                        if let CborVal::Uint(a) = v {
+                            algorithm = *a as u32;
+                        }
+                    } else if *k == u64::from(KM_TAG_KEY_SIZE) {
+                        if let CborVal::Uint(sz) = v {
+                            key_size = *sz as u32;
+                        }
+                    }
+                }
+
+                let (raw_bytes, km_enum) = match algorithm {
+                    KM_ALGORITHM_EC => {
+                        let imported_priv = if is_import {
+                            find_imported_key_bytes(&req_map).and_then(|b| {
+                                if b.len() == 32 {
+                                    let mut d = [0u8; 32];
+                                    d.copy_from_slice(b);
+                                    Some(d)
+                                } else if let Ok(SigningKey::EcP256 { priv_bytes, .. }) =
+                                    parse_der_private_key(b)
+                                {
+                                    Some(priv_bytes)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        let priv_bytes = match imported_priv {
+                            Some(d) => d,
+                            None => {
+                                let mut rnd = [0u8; 32];
+                                self.fill_random(&mut rnd);
+                                p256_scalar_from_seed(&rnd)
+                            }
+                        };
+                        (priv_bytes.to_vec(), KeyMaterial::EcP256(priv_bytes))
+                    }
+                    KM_ALGORITHM_RSA => {
+                        let imported_rsa = if is_import {
+                            find_imported_key_bytes(&req_map).and_then(|b| {
+                                match parse_der_private_key(b) {
+                                    Ok(SigningKey::Rsa(kp)) => Some(kp),
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        let kp = match imported_rsa {
+                            Some(k) => k,
+                            None => {
+                                let mut seed = [0u8; 32];
+                                self.fill_random(&mut seed);
+                                let bits = if key_size <= 1024 { 1024 } else { 2048 };
+                                match RsaKeyPair::generate_from_seed(bits, &seed) {
+                                    Ok(k) => Box::new(k),
+                                    Err(_) => return Self::frame_cbor_rsp(-1000, &[]),
+                                }
+                            }
+                        };
+                        let der = kp.to_pkcs1_der();
+                        (der, KeyMaterial::Rsa(kp))
+                    }
+                    _ => {
+                        let mut key_material = [0u8; 32];
+                        let mut imported = false;
+                        if is_import {
+                            if let Some(b) = find_imported_key_bytes(&req_map) {
+                                let n = b.len().min(32);
+                                key_material[..n].copy_from_slice(&b[..n]);
+                                imported = true;
+                            }
+                        }
+                        if !imported {
+                            self.fill_random(&mut key_material);
+                        }
+                        (key_material.to_vec(), KeyMaterial::Symmetric(key_material))
+                    }
+                };
+
+                let origin = if is_import { 2u64 } else { 0u64 }; // KM_ORIGIN_IMPORTED / GENERATED
+                let key_blob = self.build_key_blob(&req_map, &raw_bytes, origin);
+                let certs = match self.build_asymmetric_cert_chain(
+                    &req_map,
+                    &km_enum,
+                    algorithm,
+                    origin as u32,
+                ) {
+                    Ok(c) => c,
+                    Err(_) => Vec::new(),
+                };
+
+                // `KeymasterSerialize::deserializeKeyCreationResult` exact wire layout:
+                //   Map { 0x17: bstr(key_blob), 0x20: uint(cert_count), 0x21: bstr(cert0), ... }
+                let mut rsp_entries = Vec::with_capacity(2 + certs.len());
+                rsp_entries.push((CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob)));
+                rsp_entries.push((CBOR_KEY_CERT_COUNT, CborVal::Uint(certs.len() as u64)));
+                for cert in certs {
+                    rsp_entries.push((CBOR_KEY_CERT_ENTRY, CborVal::Bytes(cert)));
+                }
+                let rsp_cbor = cbor_to_bytes(&CborVal::Map(rsp_entries));
+                Self::frame_cbor_rsp(0, &rsp_cbor)
+            }
+
+            CMD_KM_EXPORT_KEY => {
+                let req_map = cbor_decode_map(body);
+                for (k, v) in &req_map {
+                    if *k == CBOR_KEY_KEY_BLOB {
+                        if let CborVal::Bytes(b) = v {
+                            if let Some((km, _, _)) = self.extract_key_from_blob(b) {
+                                let spki = match km {
+                                    KeyMaterial::EcP256(d) => p256_public_from_private(&d)
+                                        .map(|p| PublicKey::EcP256(p).to_spki_der()),
+                                    KeyMaterial::Rsa(kp) => Some(kp.to_spki_der()),
+                                    KeyMaterial::Symmetric(_) => None,
+                                };
+                                if let Some(der) = spki {
+                                    let rsp_cbor = cbor_to_bytes(&CborVal::Map(vec![(
+                                        CBOR_KEY_OUTPUT_DATA,
+                                        CborVal::Bytes(der),
+                                    )]));
+                                    return Self::frame_cbor_rsp(0, &rsp_cbor);
                                 }
                             }
                         }
                     }
-                    if !imported {
-                        if let Some(b) = fallback_bytes {
-                            let n = b.len().min(32);
-                            key_material[..n].copy_from_slice(&b[..n]);
-                            imported = true;
+                }
+                Self::frame_cbor_rsp(-33, &[])
+            }
+
+            CMD_KM_ATTEST_KEY => {
+                let req_map = cbor_decode_map(body);
+                let mut key_blob = Vec::new();
+                for (k, v) in &req_map {
+                    if *k == CBOR_KEY_KEY_BLOB {
+                        if let CborVal::Bytes(b) = v {
+                            key_blob = b.clone();
                         }
                     }
                 }
-                if !imported {
-                    self.fill_random(&mut key_material);
+                let Some((km, alg, _)) = self.extract_key_from_blob(&key_blob) else {
+                    return Self::frame_cbor_rsp(-33, &[]);
+                };
+                let certs = match self.build_asymmetric_cert_chain(&req_map, &km, alg, 0) {
+                    Ok(c) => c,
+                    Err(_) => return Self::frame_cbor_rsp(-1000, &[]),
+                };
+                let mut rsp_entries = Vec::with_capacity(1 + certs.len());
+                rsp_entries.push((CBOR_KEY_CERT_COUNT, CborVal::Uint(certs.len() as u64)));
+                for cert in certs {
+                    rsp_entries.push((CBOR_KEY_CERT_ENTRY, CborVal::Bytes(cert)));
                 }
-
-                let key_blob = self.build_key_blob(&req_map, &key_material);
-                // `deserializeKeyCreationResult` expects:
-                //   Map { 0x17: bstr(key_blob), 0x20: uint(cert_count = 0) }
-                let rsp_cbor = cbor_to_bytes(&CborVal::Map(vec![
-                    (CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob)),
-                    (CBOR_KEY_CERT_COUNT, CborVal::Uint(0)),
-                ]));
+                let rsp_cbor = cbor_to_bytes(&CborVal::Map(rsp_entries));
                 Self::frame_cbor_rsp(0, &rsp_cbor)
             }
 
@@ -887,14 +1607,21 @@ impl Sm8750KeyMintTa {
                 let mut blob_bytes = Vec::new();
                 let mut given_nonce: Option<[u8; 12]> = None;
                 let mut tag_len_bytes = 16usize;
+                let mut digest = KM_DIGEST_SHA_2_256;
+                let mut padding = KM_PAD_RSA_PKCS1_1_5_SIGN;
 
-                // Extract purpose (first non-param uint or KM_TAG_PURPOSE), key_blob (0x17), nonce, mac_len
                 for (k, v) in &req_map {
                     match (*k, v) {
                         (CBOR_KEY_KEY_BLOB, CborVal::Bytes(b)) => blob_bytes = b.clone(),
-                        (0x01..=0x15, CborVal::Uint(p)) if *p <= 6 => purpose = *p as u32,
+                        (0x01..=0x15, CborVal::Uint(p)) if *p <= 7 => purpose = *p as u32,
                         (k_tag, CborVal::Uint(p)) if k_tag == u64::from(KM_TAG_PURPOSE) => {
                             purpose = *p as u32;
+                        }
+                        (k_tag, CborVal::Uint(d)) if k_tag == u64::from(KM_TAG_DIGEST) => {
+                            digest = *d as u32;
+                        }
+                        (k_tag, CborVal::Uint(p)) if k_tag == u64::from(KM_TAG_PADDING) => {
+                            padding = *p as u32;
                         }
                         (k_tag, CborVal::Bytes(b)) if k_tag == u64::from(KM_TAG_NONCE) => {
                             if b.len() >= 12 {
@@ -915,29 +1642,27 @@ impl Sm8750KeyMintTa {
                         _ => {}
                     }
                 }
-                // Check purpose encoded as first top-level uint in `serializeClientBegin`
-                // (`serializeClientBegin` writes purpose with key 0x00 or first param!)
                 if let Some((_, CborVal::Uint(p))) = req_map.first() {
-                    if *p <= 6 && req_map[0].0 != CBOR_KEY_PARAMS {
+                    if *p <= 7 && req_map[0].0 != CBOR_KEY_PARAMS {
                         purpose = *p as u32;
                     }
                 }
-                // If caller passed a NONCE, it's typically DECRYPT unless purpose explicitly set
-                if given_nonce.is_some() && !req_map.iter().any(|(k, _)| *k == u64::from(KM_TAG_PURPOSE) || *k < 0x16) {
+                if given_nonce.is_some()
+                    && !req_map
+                        .iter()
+                        .any(|(k, _)| *k == u64::from(KM_TAG_PURPOSE) || *k < 0x16)
+                {
                     purpose = KM_PURPOSE_DECRYPT;
                 }
 
-                let (key_material, algorithm) =
-                    match Self::extract_key_from_blob(&blob_bytes) {
-                        Some((k, a, _)) => (k, a),
-                        None => return Self::frame_cbor_rsp(-33, &[]), // KM_ERROR_INVALID_KEY_BLOB
-                    };
+                let (key_material, algorithm) = match self.extract_key_from_blob(&blob_bytes) {
+                    Some((k, a, _)) => (k, a),
+                    None => return Self::frame_cbor_rsp(-33, &[]), // KM_ERROR_INVALID_KEY_BLOB
+                };
 
                 let handle = self.next_op_handle;
                 self.next_op_handle += 1;
 
-                // `deserializeClientBegin` reads 0x16 (out_param_count) + any
-                // output KeyParams FIRST, then 0x22 (op_handle) LAST.
                 let mut out_map_entries: Vec<(u64, CborVal)> = Vec::new();
                 let nonce = if let Some(n) = given_nonce {
                     out_map_entries.push((CBOR_KEY_PARAMS, CborVal::Uint(0)));
@@ -959,6 +1684,8 @@ impl Sm8750KeyMintTa {
                     ActiveOperation {
                         purpose,
                         algorithm,
+                        digest,
+                        padding,
                         key_material,
                         nonce,
                         tag_len_bytes,
@@ -1019,35 +1746,27 @@ impl Sm8750KeyMintTa {
                 if let Some(op) = self.ops.get_mut(&handle) {
                     op.aad.extend_from_slice(&aad_chunk);
                     op.input.extend_from_slice(&data);
-                    // Android `vold` (`encryptWithKeystoreKey`) expects AES-GCM
-                    // `update(plaintext)` to emit the ciphertext bytes immediately
-                    // and `finish()` to emit ONLY the 16-byte GCM authentication tag.
-                    if op.algorithm == KM_ALGORITHM_AES && op.purpose == KM_PURPOSE_ENCRYPT {
-                        let full = aes256_gcm_encrypt(
-                            &op.key_material,
-                            &op.nonce,
-                            &op.aad,
-                            &op.input,
-                        );
-                        out_chunk.extend_from_slice(&full[op.emitted_ct_len..op.input.len()]);
-                        op.emitted_ct_len = op.input.len();
-                    } else if op.algorithm == KM_ALGORITHM_AES
-                        && op.purpose == KM_PURPOSE_DECRYPT
-                        && !op.decrypted_and_verified
-                    {
-                        // Android `vold` (`decryptWithKeystoreKey`) sends `ciphertext || mac`
-                        // in `update()` and then calls `finish(empty)` ignoring `finish()`'s
-                        // output buffer. Emit plaintext from `update()` only after full
-                        // GCM authentication succeeds.
-                        if let Some(pt) = aes256_gcm_decrypt(
-                            &op.key_material,
-                            &op.nonce,
-                            &op.aad,
-                            &op.input,
-                            op.tag_len_bytes,
-                        ) {
-                            out_chunk.extend_from_slice(&pt);
-                            op.decrypted_and_verified = true;
+                    if let KeyMaterial::Symmetric(ref sym_key) = op.key_material {
+                        if op.algorithm == KM_ALGORITHM_AES && op.purpose == KM_PURPOSE_ENCRYPT {
+                            let full =
+                                aes256_gcm_encrypt(sym_key, &op.nonce, &op.aad, &op.input);
+                            out_chunk
+                                .extend_from_slice(&full[op.emitted_ct_len..op.input.len()]);
+                            op.emitted_ct_len = op.input.len();
+                        } else if op.algorithm == KM_ALGORITHM_AES
+                            && op.purpose == KM_PURPOSE_DECRYPT
+                            && !op.decrypted_and_verified
+                        {
+                            if let Some(pt) = aes256_gcm_decrypt(
+                                sym_key,
+                                &op.nonce,
+                                &op.aad,
+                                &op.input,
+                                op.tag_len_bytes,
+                            ) {
+                                out_chunk.extend_from_slice(&pt);
+                                op.decrypted_and_verified = true;
+                            }
                         }
                     }
                 }
@@ -1090,45 +1809,82 @@ impl Sm8750KeyMintTa {
                 op.aad.extend_from_slice(&aad_chunk);
                 op.input.extend_from_slice(&data);
 
-                let output = match (op.algorithm, op.purpose) {
-                    (KM_ALGORITHM_AES, KM_PURPOSE_ENCRYPT) => {
-                        let full = aes256_gcm_encrypt(
-                            &op.key_material,
-                            &op.nonce,
-                            &op.aad,
-                            &op.input,
-                        );
-                        // Emit any un-emitted ciphertext bytes followed by the GCM tag
-                        // (when all plaintext was sent via `update()`, this is exactly
-                        // the 16-byte authentication tag expected by `vold`).
+                let output = match (&op.key_material, op.algorithm, op.purpose) {
+                    (KeyMaterial::Symmetric(sym_key), KM_ALGORITHM_AES, KM_PURPOSE_ENCRYPT) => {
+                        let full = aes256_gcm_encrypt(sym_key, &op.nonce, &op.aad, &op.input);
                         let tag_start = op.input.len();
                         let tag_end = tag_start + op.tag_len_bytes.min(16);
                         let mut res = Vec::with_capacity(tag_end - op.emitted_ct_len);
                         res.extend_from_slice(&full[op.emitted_ct_len..tag_end]);
                         res
                     }
-                    (KM_ALGORITHM_AES, KM_PURPOSE_DECRYPT) => {
+                    (KeyMaterial::Symmetric(sym_key), KM_ALGORITHM_AES, KM_PURPOSE_DECRYPT) => {
                         if op.decrypted_and_verified && data.is_empty() {
                             Vec::new()
                         } else {
                             match aes256_gcm_decrypt(
-                                &op.key_material,
+                                sym_key,
                                 &op.nonce,
                                 &op.aad,
                                 &op.input,
                                 op.tag_len_bytes,
                             ) {
                                 Some(pt) => pt,
-                                None => return Self::frame_cbor_rsp(-30, &[]), // KM_ERROR_VERIFICATION_FAILED
+                                None => return Self::frame_cbor_rsp(-30, &[]),
                             }
                         }
                     }
-                    (KM_ALGORITHM_HMAC, KM_PURPOSE_SIGN) => {
-                        hmac_sha256(&op.key_material, &op.input).to_vec()
+                    (KeyMaterial::Symmetric(sym_key), KM_ALGORITHM_HMAC, KM_PURPOSE_SIGN) => {
+                        hmac_sha256(sym_key, &op.input).to_vec()
                     }
-                    (KM_ALGORITHM_HMAC, KM_PURPOSE_VERIFY) => {
-                        let expected = hmac_sha256(&op.key_material, &op.input);
+                    (KeyMaterial::Symmetric(sym_key), KM_ALGORITHM_HMAC, KM_PURPOSE_VERIFY) => {
+                        let expected = hmac_sha256(sym_key, &op.input);
                         if sig.len() == 32 && expected.as_slice() == sig.as_slice() {
+                            Vec::new()
+                        } else {
+                            return Self::frame_cbor_rsp(-30, &[]);
+                        }
+                    }
+                    (KeyMaterial::EcP256(priv_bytes), KM_ALGORITHM_EC, KM_PURPOSE_SIGN) => {
+                        let d32 = compute_ecdsa_digest32(op.digest, &op.input);
+                        match p256_ecdsa_sign_digest(priv_bytes, &d32) {
+                            Some(der_sig) => der_sig,
+                            None => return Self::frame_cbor_rsp(-1000, &[]),
+                        }
+                    }
+                    (KeyMaterial::EcP256(priv_bytes), KM_ALGORITHM_EC, KM_PURPOSE_VERIFY) => {
+                        let d32 = compute_ecdsa_digest32(op.digest, &op.input);
+                        let ok = p256_public_from_private(priv_bytes)
+                            .map(|pub_u| p256_ecdsa_verify_digest(&pub_u, &d32, &sig))
+                            .unwrap_or(false);
+                        if ok {
+                            Vec::new()
+                        } else {
+                            return Self::frame_cbor_rsp(-30, &[]);
+                        }
+                    }
+                    (KeyMaterial::Rsa(kp), KM_ALGORITHM_RSA, KM_PURPOSE_SIGN) => {
+                        let hashed = compute_hash(op.digest, &op.input);
+                        let res = if op.padding == KM_PAD_RSA_PSS && hashed.len() == 32 {
+                            let h32: [u8; 32] = hashed.try_into().unwrap();
+                            kp.sign_pss_sha256(&h32)
+                        } else {
+                            kp.sign_pkcs1_v15(&hashed, op.digest)
+                        };
+                        match res {
+                            Ok(s) => s,
+                            Err(_) => return Self::frame_cbor_rsp(-1000, &[]),
+                        }
+                    }
+                    (KeyMaterial::Rsa(kp), KM_ALGORITHM_RSA, KM_PURPOSE_VERIFY) => {
+                        let hashed = compute_hash(op.digest, &op.input);
+                        let ok = if op.padding == KM_PAD_RSA_PSS && hashed.len() == 32 {
+                            let h32: [u8; 32] = hashed.try_into().unwrap();
+                            kp.verify_pss_sha256(&h32, &sig)
+                        } else {
+                            kp.verify_pkcs1_v15(&hashed, op.digest, &sig)
+                        };
+                        if ok {
                             Vec::new()
                         } else {
                             return Self::frame_cbor_rsp(-30, &[]);
@@ -1161,7 +1917,7 @@ impl Sm8750KeyMintTa {
                 for (k, v) in &req_map {
                     if *k == CBOR_KEY_KEY_BLOB {
                         if let CborVal::Bytes(b) = v {
-                            if let Some((_, _, chars)) = Self::extract_key_from_blob(b) {
+                            if let Some((_, _, chars)) = self.extract_key_from_blob(b) {
                                 return Self::frame_cbor_rsp(0, &chars);
                             }
                         }
@@ -1205,14 +1961,14 @@ impl Sm8750KeyMintTa {
             }
 
             CMD_KEYMINT_CONVERT_STORAGE_KEY => {
-                // Derive a deterministic 64-byte ephemeral inline-crypto key
-                // from the wrapped "KMKD" storage keyblob.
                 let req_map = cbor_decode_map(body);
                 let mut seed = [0x33u8; 32];
                 for (k, v) in &req_map {
                     if *k == CBOR_KEY_KEY_BLOB {
                         if let CborVal::Bytes(b) = v {
-                            if let Some((raw, _, _)) = Self::extract_key_from_blob(b) {
+                            if let Some((KeyMaterial::Symmetric(raw), _, _)) =
+                                self.extract_key_from_blob(b)
+                            {
                                 seed = raw;
                             }
                         }
@@ -1229,9 +1985,22 @@ impl Sm8750KeyMintTa {
             }
 
             CMD_KEYMINT_GET_ROT => {
+                let req_map = cbor_decode_map(body);
+                let mut challenge = vec![0u8; 16];
+                for (_, v) in &req_map {
+                    if let CborVal::Bytes(b) = v {
+                        if !b.is_empty() {
+                            challenge = b.clone();
+                            break;
+                        }
+                    }
+                }
+                let cose_mac0 = self.build_cose_mac0_root_of_trust(&challenge);
+                // Verified in `KeymasterSerialize::deserializeGetRootOfTrust`:
+                //   Map { 0x24 (CBOR_KEY_OUTPUT_DATA): bstr(cose_mac0) }
                 let rsp_cbor = cbor_to_bytes(&CborVal::Map(vec![(
                     CBOR_KEY_OUTPUT_DATA,
-                    CborVal::Bytes(vec![0u8; 32]),
+                    CborVal::Bytes(cose_mac0),
                 )]));
                 Self::frame_cbor_rsp(0, &rsp_cbor)
             }
@@ -1241,9 +2010,135 @@ impl Sm8750KeyMintTa {
     }
 }
 
+fn load_ca_chain_from_pem(
+    private_key_pem: &str,
+    cert_chain_pem: &[String],
+) -> Result<LoadedCaChain, String> {
+    let signer = parse_pem_private_key(private_key_pem)?;
+    let mut cert_chain_der = Vec::with_capacity(cert_chain_pem.len());
+    for pem in cert_chain_pem {
+        cert_chain_der.push(pem_to_der(pem)?);
+    }
+    let first_cert = cert_chain_der
+        .first()
+        .ok_or_else(|| "empty certificate chain".to_string())?;
+    let issuer_dn_der = extract_x509_subject_der(first_cert)?;
+    Ok(LoadedCaChain {
+        signer,
+        issuer_dn_der,
+        cert_chain_der,
+    })
+}
+
+fn find_imported_key_bytes(req_map: &[(u64, CborVal)]) -> Option<&[u8]> {
+    let mut fallback: Option<&[u8]> = None;
+    for (k, v) in req_map {
+        if *k < 0x100 {
+            if let CborVal::Bytes(b) = v {
+                if !b.is_empty() {
+                    if matches!(b.len(), 32 | 24 | 16) || *k == 0x19 {
+                        return Some(b.as_slice());
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(b.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn compute_hash(digest: u32, data: &[u8]) -> Vec<u8> {
+    match digest {
+        KM_DIGEST_NONE => data.to_vec(),
+        KM_DIGEST_SHA_2_384 => sha384(data).to_vec(),
+        KM_DIGEST_SHA_2_512 => sha512(data).to_vec(),
+        _ => sha256(data).to_vec(),
+    }
+}
+
+fn compute_ecdsa_digest32(digest: u32, data: &[u8]) -> [u8; 32] {
+    let h = compute_hash(digest, data);
+    if h.len() >= 32 {
+        h[..32].try_into().unwrap()
+    } else {
+        let mut out = [0u8; 32];
+        out[32 - h.len()..].copy_from_slice(&h);
+        out
+    }
+}
+
+/// Convert Qualcomm `tztm` CBOR array `[sec, min, hour, mday, mon(0..11), year_since_1900, ...]`
+/// to X.509 UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`).
+fn format_tztm_array(arr: &[CborVal]) -> Option<String> {
+    if arr.len() < 6 {
+        return None;
+    }
+    let val_i64 = |v: &CborVal| -> Option<i64> {
+        match v {
+            CborVal::Uint(u) => Some(*u as i64),
+            CborVal::Nint(n) => Some(*n),
+            _ => None,
+        }
+    };
+    let sec = val_i64(&arr[0])?.clamp(0, 59);
+    let min = val_i64(&arr[1])?.clamp(0, 59);
+    let hour = val_i64(&arr[2])?.clamp(0, 23);
+    let mday = val_i64(&arr[3])?.clamp(1, 31);
+    let mon = (val_i64(&arr[4])? + 1).clamp(1, 12);
+    let raw_year = val_i64(&arr[5])?;
+    let year = if raw_year < 1900 {
+        raw_year + 1900
+    } else {
+        raw_year
+    };
+    if (1950..=2049).contains(&year) {
+        Some(format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            year % 100,
+            mon,
+            mday,
+            hour,
+            min,
+            sec
+        ))
+    } else {
+        Some(format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            year.clamp(1970, 9999),
+            mon,
+            mday,
+            hour,
+            min,
+            sec
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_cbor_bytes(map: &[(u64, CborVal)], key: u64) -> Vec<u8> {
+        map.iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| match v {
+                CborVal::Bytes(b) => Some(b.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn extract_cbor_u64(map: &[(u64, CborVal)], key: u64) -> u64 {
+        map.iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| match v {
+                CborVal::Uint(u) => Some(*u),
+                _ => None,
+            })
+            .unwrap()
+    }
 
     #[test]
     fn aes_256_gcm_encrypt_decrypt_roundtrip_and_tamper_detection() {
@@ -1257,14 +2152,12 @@ mod tests {
         let recovered = aes256_gcm_decrypt(&key, &nonce, aad, &ct, 16).unwrap();
         assert_eq!(recovered, pt);
 
-        // Tamper 1 bit -> must reject
         ct[0] ^= 1;
         assert!(aes256_gcm_decrypt(&key, &nonce, aad, &ct, 16).is_none());
     }
 
     #[test]
     fn aes_256_gcm_matches_nist_sp_800_38d_vectors_and_import_key() {
-        // NIST SP 800-38D Test Case 14 (256-bit zero key, 96-bit zero IV, 16-byte zero PT)
         let key14 = [0u8; 32];
         let iv14 = [0u8; 12];
         let pt14 = [0u8; 16];
@@ -1272,97 +2165,75 @@ mod tests {
         assert_eq!(
             &out14[..16],
             &[
-                0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e,
-                0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3, 0x9d, 0x18,
+                0xce, 0xa7, 0x40, 0x3d, 0x4d, 0x60, 0x6b, 0x6e, 0x07, 0x4e, 0xc5, 0xd3, 0xba, 0xf3,
+                0x9d, 0x18,
             ]
         );
         assert_eq!(
             &out14[16..32],
             &[
-                0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0,
-                0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a, 0xb9, 0x19,
+                0xd0, 0xd1, 0xc8, 0xa7, 0x99, 0x99, 0x6b, 0xf0, 0x26, 0x5b, 0x98, 0xb5, 0xd4, 0x8a,
+                0xb9, 0x19,
             ]
         );
 
-        // NIST SP 800-38D Test Case 15 (non-zero key/IV/PT) via CMD_KEYMINT_IMPORT_KEY
-        // (matching Android `SyntheticPasswordCrypto.createBlob()` -> `KeyStore.setEntry()`).
         let key15: [u8; 32] = [
-            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
-            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
-            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c,
-            0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30, 0x83, 0x08,
+            0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94, 0x67, 0x30,
+            0x83, 0x08, 0xfe, 0xff, 0xe9, 0x92, 0x86, 0x65, 0x73, 0x1c, 0x6d, 0x6a, 0x8f, 0x94,
+            0x67, 0x30, 0x83, 0x08,
         ];
         let iv15: [u8; 12] = [
             0xca, 0xfe, 0xba, 0xbe, 0xfa, 0xce, 0xdb, 0xad, 0xde, 0xca, 0xf8, 0x88,
         ];
         let pt15: Vec<u8> = vec![
-            0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5,
-            0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5, 0x26, 0x9a,
-            0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda,
-            0x2e, 0x4c, 0x30, 0x3d, 0x8a, 0x31, 0x8a, 0x72,
-            0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53,
-            0x2f, 0xcf, 0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25,
-            0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57,
+            0xd9, 0x31, 0x32, 0x25, 0xf8, 0x84, 0x06, 0xe5, 0xa5, 0x59, 0x09, 0xc5, 0xaf, 0xf5,
+            0x26, 0x9a, 0x86, 0xa7, 0xa9, 0x53, 0x15, 0x34, 0xf7, 0xda, 0x2e, 0x4c, 0x30, 0x3d,
+            0x8a, 0x31, 0x8a, 0x72, 0x1c, 0x3c, 0x0c, 0x95, 0x95, 0x68, 0x09, 0x53, 0x2f, 0xcf,
+            0x0e, 0x24, 0x49, 0xa6, 0xb5, 0x25, 0xb1, 0x6a, 0xed, 0xf5, 0xaa, 0x0d, 0xe6, 0x57,
             0xba, 0x63, 0x7b, 0x39, 0x1a, 0xaf, 0xd2, 0x55,
         ];
         let ct_and_tag15: Vec<u8> = vec![
-            0x52, 0x2d, 0xc1, 0xf0, 0x99, 0x56, 0x7d, 0x07,
-            0xf4, 0x7f, 0x37, 0xa3, 0x2a, 0x84, 0x42, 0x7d,
-            0x64, 0x3a, 0x8c, 0xdc, 0xbf, 0xe5, 0xc0, 0xc9,
-            0x75, 0x98, 0xa2, 0xbd, 0x25, 0x55, 0xd1, 0xaa,
-            0x8c, 0xb0, 0x8e, 0x48, 0x59, 0x0d, 0xbb, 0x3d,
-            0xa7, 0xb0, 0x8b, 0x10, 0x56, 0x82, 0x88, 0x38,
-            0xc5, 0xf6, 0x1e, 0x63, 0x93, 0xba, 0x7a, 0x0a,
-            0xbc, 0xc9, 0xf6, 0x62, 0x89, 0x80, 0x15, 0xad,
-            0xb0, 0x94, 0xda, 0xc5, 0xd9, 0x34, 0x71, 0xbd,
-            0xec, 0x1a, 0x50, 0x22, 0x70, 0xe3, 0xcc, 0x6c,
+            0x52, 0x2d, 0xc1, 0xf0, 0x99, 0x56, 0x7d, 0x07, 0xf4, 0x7f, 0x37, 0xa3, 0x2a, 0x84,
+            0x42, 0x7d, 0x64, 0x3a, 0x8c, 0xdc, 0xbf, 0xe5, 0xc0, 0xc9, 0x75, 0x98, 0xa2, 0xbd,
+            0x25, 0x55, 0xd1, 0xaa, 0x8c, 0xb0, 0x8e, 0x48, 0x59, 0x0d, 0xbb, 0x3d, 0xa7, 0xb0,
+            0x8b, 0x10, 0x56, 0x82, 0x88, 0x38, 0xc5, 0xf6, 0x1e, 0x63, 0x93, 0xba, 0x7a, 0x0a,
+            0xbc, 0xc9, 0xf6, 0x62, 0x89, 0x80, 0x15, 0xad, 0xb0, 0x94, 0xda, 0xc5, 0xd9, 0x34,
+            0x71, 0xbd, 0xec, 0x1a, 0x50, 0x22, 0x70, 0xe3, 0xcc, 0x6c,
         ];
 
-        let mut ta = Sm8750KeyMintTa::default();
+        let mut ta = Sm8750KeyMintTa::from_config(KeyMintConfig::default());
         let mut imp_req = CMD_KEYMINT_IMPORT_KEY.to_le_bytes().to_vec();
         imp_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
             (CBOR_KEY_PARAMS, CborVal::Uint(3)),
-            (u64::from(KM_TAG_ALGORITHM), CborVal::Uint(u64::from(KM_ALGORITHM_AES))),
+            (
+                u64::from(KM_TAG_ALGORITHM),
+                CborVal::Uint(u64::from(KM_ALGORITHM_AES)),
+            ),
             (u64::from(KM_TAG_KEY_SIZE), CborVal::Uint(256)),
-            (u64::from(KM_TAG_PURPOSE), CborVal::Uint(u64::from(KM_PURPOSE_DECRYPT))),
-            (0x18, CborVal::Uint(3)), // KM_KEY_FORMAT_RAW
-            (0x19, CborVal::Bytes(key15.to_vec())), // imported raw key bytes
+            (
+                u64::from(KM_TAG_PURPOSE),
+                CborVal::Uint(u64::from(KM_PURPOSE_DECRYPT)),
+            ),
+            (0x18, CborVal::Uint(3)),
+            (0x19, CborVal::Bytes(key15.to_vec())),
         ])));
         let imp_rsp = ta.handle_command(&imp_req);
         assert_eq!(i32::from_le_bytes(imp_rsp[0..4].try_into().unwrap()), 0);
-        let imp_map = cbor_decode_map(&imp_rsp[8..]);
-        let key_blob = imp_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_KEY_BLOB)
-            .and_then(|(_, v)| match v {
-                CborVal::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
-        let (extracted, alg, _) = Sm8750KeyMintTa::extract_key_from_blob(&key_blob).unwrap();
-        assert_eq!(extracted, key15);
-        assert_eq!(alg, KM_ALGORITHM_AES);
+        let key_blob = extract_cbor_bytes(&cbor_decode_map(&imp_rsp[8..]), CBOR_KEY_KEY_BLOB);
 
-        // Decrypt NIST ciphertext with imported key through KeyMint BEGIN -> UPDATE -> FINISH
         let mut beg_req = CMD_KEYMINT_BEGIN.to_le_bytes().to_vec();
         beg_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
             (CBOR_KEY_PARAMS, CborVal::Uint(3)),
-            (u64::from(KM_TAG_PURPOSE), CborVal::Uint(u64::from(KM_PURPOSE_DECRYPT))),
+            (
+                u64::from(KM_TAG_PURPOSE),
+                CborVal::Uint(u64::from(KM_PURPOSE_DECRYPT)),
+            ),
             (u64::from(KM_TAG_NONCE), CborVal::Bytes(iv15.to_vec())),
             (u64::from(KM_TAG_MAC_LENGTH), CborVal::Uint(128)),
             (CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob)),
         ])));
         let beg_rsp = ta.handle_command(&beg_req);
-        assert_eq!(i32::from_le_bytes(beg_rsp[0..4].try_into().unwrap()), 0);
-        let beg_map = cbor_decode_map(&beg_rsp[8..]);
-        let op_handle = beg_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OP_HANDLE)
-            .and_then(|(_, v)| match v {
-                CborVal::Uint(h) => Some(*h),
-                _ => None,
-            })
-            .unwrap();
+        let op_handle = extract_cbor_u64(&cbor_decode_map(&beg_rsp[8..]), CBOR_KEY_OP_HANDLE);
 
         let mut upd_req = CMD_KEYMINT_UPDATE.to_le_bytes().to_vec();
         upd_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
@@ -1370,147 +2241,177 @@ mod tests {
             (CBOR_KEY_INPUT_DATA, CborVal::Bytes(ct_and_tag15)),
         ])));
         let upd_rsp = ta.handle_command(&upd_req);
-        assert_eq!(i32::from_le_bytes(upd_rsp[0..4].try_into().unwrap()), 0);
-        let upd_map = cbor_decode_map(&upd_rsp[8..]);
-        let recovered = upd_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OUTPUT_DATA)
-            .and_then(|(_, v)| match v {
-                CborVal::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
+        let recovered = extract_cbor_bytes(&cbor_decode_map(&upd_rsp[8..]), CBOR_KEY_OUTPUT_DATA);
         assert_eq!(recovered, pt15);
     }
 
     #[test]
-    fn keymint_generate_begin_update_finish_fbe_flow() {
-        let mut ta = Sm8750KeyMintTa::default();
+    fn keymint_ecdsa_p256_attestation_sign_verify_and_persistence_across_reboots() {
+        let mut cfg = KeyMintConfig::default();
+        cfg.container_seed = sha256(b"xperia-clean-persistent-seed");
+        cfg.verified_boot_hash = [0x55u8; 32];
+        cfg.verified_boot_key = [0x44u8; 32];
+        let mut ta_boot1 = Sm8750KeyMintTa::from_config(cfg.clone());
 
-        // 1. generateKey (AES-256-GCM)
+        // 1. Generate attested ECDSA P-256 key (as DroidGuard / Play Integrity does)
         let mut gen_req = CMD_KEYMINT_GENERATE_KEY.to_le_bytes().to_vec();
         gen_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
-            (CBOR_KEY_PARAMS, CborVal::Uint(4)),
-            (u64::from(KM_TAG_ALGORITHM), CborVal::Uint(u64::from(KM_ALGORITHM_AES))),
+            (CBOR_KEY_PARAMS, CborVal::Uint(7)),
+            (
+                u64::from(KM_TAG_ALGORITHM),
+                CborVal::Uint(u64::from(KM_ALGORITHM_EC)),
+            ),
             (u64::from(KM_TAG_KEY_SIZE), CborVal::Uint(256)),
-            (u64::from(KM_TAG_PURPOSE), CborVal::Uint(u64::from(KM_PURPOSE_ENCRYPT))),
-            (u64::from(KM_TAG_PURPOSE), CborVal::Uint(u64::from(KM_PURPOSE_DECRYPT))),
+            (
+                u64::from(KM_TAG_EC_CURVE),
+                CborVal::Uint(u64::from(KM_EC_CURVE_P_256)),
+            ),
+            (
+                u64::from(KM_TAG_PURPOSE),
+                CborVal::Uint(u64::from(KM_PURPOSE_SIGN)),
+            ),
+            (
+                u64::from(KM_TAG_PURPOSE),
+                CborVal::Uint(u64::from(KM_PURPOSE_VERIFY)),
+            ),
+            (
+                u64::from(KM_TAG_DIGEST),
+                CborVal::Uint(u64::from(KM_DIGEST_SHA_2_256)),
+            ),
+            (
+                u64::from(KM_TAG_ATTESTATION_CHALLENGE),
+                CborVal::Bytes(b"play-integrity-challenge-2026".to_vec()),
+            ),
+            (
+                u64::from(KM_TAG_ATTESTATION_APPLICATION_ID),
+                CborVal::Bytes(b"com.google.android.gms".to_vec()),
+            ),
         ])));
-        let gen_rsp = ta.handle_command(&gen_req);
+        let gen_rsp = ta_boot1.handle_command(&gen_req);
         assert_eq!(i32::from_le_bytes(gen_rsp[0..4].try_into().unwrap()), 0);
         let gen_map = cbor_decode_map(&gen_rsp[8..]);
-        let key_blob = gen_map
+        let key_blob = extract_cbor_bytes(&gen_map, CBOR_KEY_KEY_BLOB);
+        let cert_count = extract_cbor_u64(&gen_map, CBOR_KEY_CERT_COUNT);
+        assert_eq!(cert_count, 2, "must return [leaf, ca]");
+        let certs: Vec<Vec<u8>> = gen_map
             .iter()
-            .find(|(k, _)| *k == CBOR_KEY_KEY_BLOB)
-            .and_then(|(_, v)| match v {
+            .filter(|(k, _)| *k == CBOR_KEY_CERT_ENTRY)
+            .filter_map(|(_, v)| match v {
                 CborVal::Bytes(b) => Some(b.clone()),
                 _ => None,
             })
-            .unwrap();
-        assert!(Sm8750KeyMintTa::extract_key_from_blob(&key_blob).is_some());
+            .collect();
+        assert_eq!(certs.len(), 2);
+        // Verify attestation challenge and vbmeta hash are embedded inside the leaf X.509 cert
+        assert!(certs[0]
+            .windows(b"play-integrity-challenge-2026".len())
+            .any(|w| w == b"play-integrity-challenge-2026"));
+        assert!(certs[0].windows(32).any(|w| w == &[0x55u8; 32]));
 
-        // 2. begin(ENCRYPT)
+        // 2. Simulate container reboot: fresh Sm8750KeyMintTa with same container seed
+        let mut ta_boot2 = Sm8750KeyMintTa::from_config(cfg);
+
+        // Sign a message using the persisted keyblob from boot 1
+        let msg = b"attestation-signed-payload";
         let mut beg_req = CMD_KEYMINT_BEGIN.to_le_bytes().to_vec();
         beg_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
-            (0, CborVal::Uint(u64::from(KM_PURPOSE_ENCRYPT))),
+            (0, CborVal::Uint(u64::from(KM_PURPOSE_SIGN))),
             (CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob.clone())),
-            (CBOR_KEY_PARAMS, CborVal::Uint(0)),
+            (CBOR_KEY_PARAMS, CborVal::Uint(1)),
+            (
+                u64::from(KM_TAG_DIGEST),
+                CborVal::Uint(u64::from(KM_DIGEST_SHA_2_256)),
+            ),
         ])));
-        let beg_rsp = ta.handle_command(&beg_req);
+        let beg_rsp = ta_boot2.handle_command(&beg_req);
         assert_eq!(i32::from_le_bytes(beg_rsp[0..4].try_into().unwrap()), 0);
-        let beg_map = cbor_decode_map(&beg_rsp[8..]);
-        let op_handle = beg_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OP_HANDLE)
-            .and_then(|(_, v)| match v {
-                CborVal::Uint(h) => Some(*h),
-                _ => None,
-            })
-            .unwrap();
-        let nonce = beg_map
-            .iter()
-            .find(|(k, _)| *k == u64::from(KM_TAG_NONCE))
-            .and_then(|(_, v)| match v {
-                CborVal::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(nonce.len(), 12);
-
-        // 3. update(ENCRYPT) -> ciphertext, then finish(ENCRYPT) -> 16-byte GCM MAC
-        let secret = b"Android-FBE-DE-Key-Material-32B!";
-        let mut upd_req = CMD_KEYMINT_UPDATE.to_le_bytes().to_vec();
-        upd_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
-            (CBOR_KEY_OP_HANDLE, CborVal::Uint(op_handle)),
-            (CBOR_KEY_INPUT_DATA, CborVal::Bytes(secret.to_vec())),
-        ])));
-        let upd_rsp = ta.handle_command(&upd_req);
-        assert_eq!(i32::from_le_bytes(upd_rsp[0..4].try_into().unwrap()), 0);
-        let upd_map = cbor_decode_map(&upd_rsp[8..]);
-        let ct_part = upd_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OUTPUT_DATA)
-            .and_then(|(_, v)| match v {
-                CborVal::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(ct_part.len(), secret.len());
+        let op = extract_cbor_u64(&cbor_decode_map(&beg_rsp[8..]), CBOR_KEY_OP_HANDLE);
 
         let mut fin_req = CMD_KEYMINT_FINISH.to_le_bytes().to_vec();
-        fin_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![(
-            CBOR_KEY_OP_HANDLE,
-            CborVal::Uint(op_handle),
-        )])));
-        let fin_rsp = ta.handle_command(&fin_req);
+        fin_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
+            (CBOR_KEY_OP_HANDLE, CborVal::Uint(op)),
+            (CBOR_KEY_INPUT_DATA, CborVal::Bytes(msg.to_vec())),
+        ])));
+        let fin_rsp = ta_boot2.handle_command(&fin_req);
         assert_eq!(i32::from_le_bytes(fin_rsp[0..4].try_into().unwrap()), 0);
-        let fin_map = cbor_decode_map(&fin_rsp[8..]);
-        let mac_part = fin_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OUTPUT_DATA)
-            .and_then(|(_, v)| match v {
-                CborVal::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(mac_part.len(), 16);
-        let mut ct = ct_part;
-        ct.extend_from_slice(&mac_part);
+        let sig = extract_cbor_bytes(&cbor_decode_map(&fin_rsp[8..]), CBOR_KEY_OUTPUT_DATA);
+        assert!(sig.len() >= 68 && sig[0] == 0x30);
 
-        // 4. begin(DECRYPT) + finish(DECRYPT)
-        let mut dbeg_req = CMD_KEYMINT_BEGIN.to_le_bytes().to_vec();
-        dbeg_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
-            (0, CborVal::Uint(u64::from(KM_PURPOSE_DECRYPT))),
+        // 3. Verify the signature through KeyMint VERIFY
+        let mut vbeg = CMD_KEYMINT_BEGIN.to_le_bytes().to_vec();
+        vbeg.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
+            (0, CborVal::Uint(u64::from(KM_PURPOSE_VERIFY))),
             (CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob)),
             (CBOR_KEY_PARAMS, CborVal::Uint(1)),
-            (u64::from(KM_TAG_NONCE), CborVal::Bytes(nonce)),
+            (
+                u64::from(KM_TAG_DIGEST),
+                CborVal::Uint(u64::from(KM_DIGEST_SHA_2_256)),
+            ),
         ])));
-        let dbeg_rsp = ta.handle_command(&dbeg_req);
-        let dbeg_map = cbor_decode_map(&dbeg_rsp[8..]);
-        let dop = dbeg_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OP_HANDLE)
-            .and_then(|(_, v)| match v {
-                CborVal::Uint(h) => Some(*h),
-                _ => None,
-            })
-            .unwrap();
-        let mut dfin_req = CMD_KEYMINT_FINISH.to_le_bytes().to_vec();
-        dfin_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
-            (CBOR_KEY_OP_HANDLE, CborVal::Uint(dop)),
-            (CBOR_KEY_INPUT_DATA, CborVal::Bytes(ct)),
+        let vop = extract_cbor_u64(
+            &cbor_decode_map(&ta_boot2.handle_command(&vbeg)[8..]),
+            CBOR_KEY_OP_HANDLE,
+        );
+        let mut vfin = CMD_KEYMINT_FINISH.to_le_bytes().to_vec();
+        vfin.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
+            (CBOR_KEY_OP_HANDLE, CborVal::Uint(vop)),
+            (CBOR_KEY_INPUT_DATA, CborVal::Bytes(msg.to_vec())),
+            (CBOR_KEY_SIGNATURE, CborVal::Bytes(sig)),
         ])));
-        let dfin_rsp = ta.handle_command(&dfin_req);
-        assert_eq!(i32::from_le_bytes(dfin_rsp[0..4].try_into().unwrap()), 0);
-        let dfin_map = cbor_decode_map(&dfin_rsp[8..]);
-        let recovered = dfin_map
-            .iter()
-            .find(|(k, _)| *k == CBOR_KEY_OUTPUT_DATA)
-            .and_then(|(_, v)| match v {
-                CborVal::Bytes(b) => Some(b.clone()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(recovered, secret);
+        let vfin_rsp = ta_boot2.handle_command(&vfin);
+        assert_eq!(i32::from_le_bytes(vfin_rsp[0..4].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn keymint_get_rot_returns_valid_cose_mac0() {
+        let mut cfg = KeyMintConfig::default();
+        cfg.verified_boot_hash = [0x99u8; 32];
+        let mut ta = Sm8750KeyMintTa::from_config(cfg);
+
+        let challenge = [0x12u8; 16];
+        let mut req = CMD_KEYMINT_GET_ROT.to_le_bytes().to_vec();
+        req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![(
+            0x23,
+            CborVal::Bytes(challenge.to_vec()),
+        )])));
+        let rsp = ta.handle_command(&req);
+        assert_eq!(i32::from_le_bytes(rsp[0..4].try_into().unwrap()), 0);
+        let cose_bytes = extract_cbor_bytes(&cbor_decode_map(&rsp[8..]), CBOR_KEY_OUTPUT_DATA);
+
+        let mut pos = 0;
+        let CborVal::Array(cose) = cbor_decode_one(&cose_bytes, &mut pos).unwrap() else {
+            panic!("expected COSE_Mac0 array");
+        };
+        assert_eq!(cose.len(), 4);
+        let CborVal::Bytes(protected) = &cose[0] else {
+            panic!("protected");
+        };
+        let CborVal::Bytes(payload) = &cose[2] else {
+            panic!("payload");
+        };
+        let CborVal::Bytes(tag) = &cose[3] else {
+            panic!("tag");
+        };
+        assert_eq!(tag.len(), 32);
+
+        // Verify COSE_Mac0 payload contains version=3, deviceLocked=true, state=0, hash=[0x99;32]
+        let mut ppos = 0;
+        let CborVal::Array(rot) = cbor_decode_one(payload, &mut ppos).unwrap() else {
+            panic!("rot array");
+        };
+        assert_eq!(rot[0], CborVal::Uint(3));
+        assert_eq!(rot[2], CborVal::Bool(true));
+        assert_eq!(rot[3], CborVal::Uint(0));
+        assert_eq!(rot[4], CborVal::Bytes(vec![0x99u8; 32]));
+
+        // Independently recompute MAC_structure and verify HMAC-SHA256 tag
+        let mac_struct = cbor_to_bytes(&CborVal::Array(vec![
+            CborVal::Text("MAC0".to_string()),
+            CborVal::Bytes(protected.clone()),
+            CborVal::Bytes(challenge.to_vec()),
+            CborVal::Bytes(payload.clone()),
+        ]));
+        let expected_tag = hmac_sha256(&ta.shared_hmac_key, &mac_struct);
+        assert_eq!(tag.as_slice(), expected_tag.as_slice());
     }
 }

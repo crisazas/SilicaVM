@@ -1973,6 +1973,80 @@ impl FdtBlob {
         }
     }
 
+    /// Inject a stealth platform USB xHCI host controller (`/soc/usb@a600000`,
+    /// `compatible = "generic-xhci"`) for zero-virtio stock kernel `cdc_ether`
+    /// Ethernet networking backed by SilicaVM's HAL-free userspace NAT gateway.
+    pub fn inject_qcom_sm8750_xhci_net(&mut self, xhci_spi: u32) {
+        let soc = self.root.ensure_child_mut("soc");
+        if soc.child("usb@a600000").is_some() {
+            return;
+        }
+        let mut usb = FdtNode::new("usb@a600000");
+        usb.set_prop_str("compatible", "generic-xhci");
+        usb.set_prop_u64_cells("reg", &[0x0a60_0000, 0x0001_0000]);
+        // Level-high (4) matches Linux `xhci-plat` + Gunyah `GH_IRQFD_LEVEL`
+        usb.set_prop_u32_cells("interrupts", &[0, xhci_spi, 4]);
+        usb.properties.insert("dma-coherent".to_string(), Vec::new());
+        usb.set_prop_str("status", "okay");
+        soc.children.push(usb);
+    }
+
+    /// Inject SM8750 QCA WCN7850 Bluetooth power node (`/soc/bt_peach`,
+    /// `compatible = "qcom,peach-bt"` -> `/dev/btpower`) and QUPv3_1 SE5
+    /// GENI HS-UART (`qcom,qup_uart@a94000`, `compatible = "qcom,msm-geni-serial-hs"`
+    /// -> `/dev/ttyHS0`) so stock `btpower.ko`, `msm_geni_serial.ko`, and
+    /// `android.hardware.bluetooth@aidl-service-qti` bring up Bluetooth with zero virtio.
+    pub fn inject_qcom_sm8750_bt_hci(&mut self, bt_uart_spi: u32) {
+        const PHANDLE_UFS_CLK: u32 = 0x5001;
+        const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
+
+        let soc = self.root.ensure_child_mut("soc");
+        if let Some(qup) = soc.child_mut("qcom,qupv3_1_geni_se@ac0000") {
+            if qup.child("qcom,qup_uart@a94000").is_none() {
+                let mut bt_uart = FdtNode::new("qcom,qup_uart@a94000");
+                bt_uart.set_prop_str("compatible", "qcom,msm-geni-serial-hs");
+                bt_uart.set_prop_u64_cells("reg", &[0x00a9_4000, 0x4000]);
+                bt_uart.set_prop_str("reg-names", "se_phys");
+                bt_uart.set_prop_u32_cells("interrupts", &[0, bt_uart_spi, 4]);
+                bt_uart.set_prop_str("clock-names", "se-clk");
+                bt_uart.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+                bt_uart.set_prop_u32_cells("qcom,wakeup-byte", &[0xfd]);
+                bt_uart
+                    .properties
+                    .insert("qcom,auto-suspend-disable".to_string(), Vec::new());
+                bt_uart
+                    .properties
+                    .insert("qcom,suspend-ignore-children".to_string(), Vec::new());
+                bt_uart.properties.insert("dma-coherent".to_string(), Vec::new());
+                bt_uart.set_prop_str("status", "okay");
+                qup.children.push(bt_uart);
+            }
+        }
+
+        if soc.child("bt_peach").is_none() {
+            let mut bt = FdtNode::new("bt_peach");
+            bt.set_prop_str("compatible", "qcom,peach-bt");
+            bt.properties.insert("qcom,peach-bt".to_string(), Vec::new());
+            bt.set_prop_str("clock-names", "bt_rf_clk1");
+            bt.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            for supply in [
+                "qcom,bt-vdd-wlan-aon-supply",
+                "qcom,bt-vdd-aon-supply",
+                "qcom,bt-vdd-dig-supply",
+                "qcom,bt-vdd-rfa0p75-supply",
+                "qcom,bt-vdd-rfa1p25-supply",
+                "qcom,bt-vdd-rfa1p8-supply",
+                "qcom,bt-vdd12-io-supply",
+                "qcom,bt-vdd18-aon-supply",
+                "qcom,bt-ant-ldo-supply",
+            ] {
+                bt.set_prop_u32_cells(supply, &[PHANDLE_UFS_REG_1P8]);
+            }
+            bt.set_prop_str("status", "okay");
+            soc.children.push(bt);
+        }
+    }
+
     /// Strip all guest-visible nodes/properties containing forbidden virtualization
     /// markers, scrub `image-name` inside `/gunyah-vm-config` (consumed by EL2 RM
     /// before guest boot), and align `/chosen/bootargs` with Verified Boot Green.
@@ -2286,5 +2360,27 @@ mod tests {
         assert!(merged.root.child("memory").is_some());
         assert!(merged.root.child("gunyah-vm-config").is_some());
         assert!(merged.audit_stealth(DEFAULT_FORBIDDEN_MARKERS).is_empty());
+    }
+
+    #[test]
+    fn block4_xhci_net_and_bt_hci_nodes_pass_stealth_audit() {
+        let mut blob = FdtBlob {
+            boot_cpuid_phys: 0,
+            root: FdtNode::new(""),
+        };
+        blob.inject_qcom_sm8750_nodes();
+        blob.inject_qcom_sm8750_touch_i2c(45);
+        blob.inject_qcom_sm8750_ipcc_glink(46);
+        blob.inject_qcom_sm8750_xhci_net(47);
+        blob.inject_qcom_sm8750_bt_hci(48);
+        blob.sanitize(&StealthConfig::default());
+
+        let reparsed = FdtBlob::from_bytes(&blob.to_bytes()).unwrap();
+        let soc = reparsed.root.child("soc").unwrap();
+        assert!(soc.child("usb@a600000").is_some());
+        assert!(soc.child("bt_peach").is_some());
+        let qup = soc.child("qcom,qupv3_1_geni_se@ac0000").unwrap();
+        assert!(qup.child("qcom,qup_uart@a94000").is_some());
+        assert!(reparsed.audit_stealth(DEFAULT_FORBIDDEN_MARKERS).is_empty());
     }
 }
