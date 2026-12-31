@@ -14,7 +14,10 @@ pub mod uart;
 pub mod ufs_ice;
 pub mod ufs_phy;
 
-pub use qsee_smc::Sm8750QseeSmc;
+pub use qsee_smc::{
+    IceSlotState, ShmBridgeEntry, Sm8750QseeSmc, Sm8750SmcMailboxBank, Sm8750SmcMailboxMmio,
+    GENI_SMC_MAILBOX_OFFSET, SM8750_SMC_MAILBOX_BASE, SM8750_SMC_MAILBOX_SIZE,
+};
 pub use rpmh::Sm8750RpmhStub;
 pub use smem::{build_sm8750_smem_image, SM8750_SMEM_GUEST_ADDR, SM8750_SMEM_SIZE};
 pub use tcsr_mutex::{Sm8750TcsrMutex, SM8750_TCSR_MUTEX_BASE, SM8750_TCSR_MUTEX_SIZE};

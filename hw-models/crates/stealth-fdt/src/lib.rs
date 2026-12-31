@@ -433,10 +433,9 @@ impl FdtBlob {
             }
         }
 
-        // Note: Qualcomm `/firmware/scm` (`qcom,scm`) requires userspace SMC trapping
-        // (KVM backend). Under Type-1 Gunyah EL2, guest SMC calls do not trap to crosvm
-        // and cause stock `qcom_scm_invoke_smc` to BUG on legacy convention fallback, so
-        // `/firmware/scm` is only injected when requested (e.g. KVM hosts).
+        // Note: Qualcomm `/firmware/scm` (`qcom,scm`) requires an active SMC backend
+        // (either native KVM EL2 SMC trapping or SilicaVM's Gunyah SMC-to-MMIO bridge).
+        // Call `inject_qcom_sm8750_firmware_scm()` when the SMC backend is active.
 
         // Provide `/aliases` matching real SM8750 (`serial0`, `ufshc1`) so stock
         // `qcom_geni_serial` resolves line 0 instead of failing with -ENODEV.
@@ -622,6 +621,33 @@ impl FdtBlob {
         }
     }
 
+    /// Inject authentic SM8750 `/firmware` QSEE/SCM nodes (`qcom_scm`, `qtee_shmbridge`,
+    /// `qcom_smcinvoke`, `qcom_mem_object`) when the SMC backend (KVM EL2 trap or
+    /// Gunyah SMC-to-MMIO bridge) is active.
+    pub fn inject_qcom_sm8750_firmware_scm(&mut self) {
+        let fw = self.root.ensure_child_mut("firmware");
+        if fw.child("qcom_scm").is_none() {
+            let mut scm = FdtNode::new("qcom_scm");
+            scm.set_prop_str("compatible", "qcom,scm");
+            fw.children.push(scm);
+        }
+        if fw.child("qtee_shmbridge").is_none() {
+            let mut shmb = FdtNode::new("qtee_shmbridge");
+            shmb.set_prop_str("compatible", "qcom,tee-shared-memory-bridge");
+            fw.children.push(shmb);
+        }
+        if fw.child("qcom_smcinvoke").is_none() {
+            let mut inv = FdtNode::new("qcom_smcinvoke");
+            inv.set_prop_str("compatible", "qcom,smcinvoke");
+            fw.children.push(inv);
+        }
+        if fw.child("qcom_mem_object").is_none() {
+            let mut memobj = FdtNode::new("qcom_mem_object");
+            memobj.set_prop_str("compatible", "qcom,mem-object");
+            fw.children.push(memobj);
+        }
+    }
+
     /// Strip all guest-visible nodes/properties containing forbidden virtualization
     /// markers, scrub `image-name` inside `/gunyah-vm-config` (consumed by EL2 RM
     /// before guest boot), and align `/chosen/bootargs` with Verified Boot Green.
@@ -743,6 +769,10 @@ impl FdtBlob {
             }
         }
         let existing = chosen.get_prop_str("bootargs").unwrap_or_default();
+        let has_extra_earlycon = cfg
+            .extra_bootargs
+            .iter()
+            .any(|a| a.starts_with("earlycon="));
         let mut kept_tokens: Vec<String> = existing
             .split_whitespace()
             .filter(|tok| {
@@ -750,6 +780,7 @@ impl FdtBlob {
                     && !tok.starts_with("androidboot.verifiedbootstate=")
                     && !tok.starts_with("androidboot.vbmeta.device_state=")
                     && !tok.starts_with("androidboot.serialno=")
+                    && !(has_extra_earlycon && tok.starts_with("earlycon="))
             })
             .map(ToString::to_string)
             .collect();

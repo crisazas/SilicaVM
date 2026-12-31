@@ -23,7 +23,7 @@ pub enum AccessWidth {
 }
 
 /// Result of handling an ARM64 `SMC` or `HVC` trap from the guest kernel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SmcResult {
     pub x0: u64,
     pub x1: u64,

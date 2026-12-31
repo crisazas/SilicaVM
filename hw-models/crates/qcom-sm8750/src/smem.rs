@@ -85,10 +85,11 @@ pub fn build_sm8750_smem_image(serial_num: u32) -> Vec<u8> {
     //      0xd0: boot_cluster (u32) = 0
     //      0xd4: boot_core (u32) = 0
     let mut socinfo = vec![0u8; 0x100];
-    // Use socinfo format v0.15 (`0x0000_000f`): includes `id` (618), `ver`, `build_id`,
-    // `raw_id`, `hw_plat`, `foundry_id`, `serial_num`, and `chip_id` ("SM8750") without
-    // requiring v0.16+ variable-length `partinfo` / cluster tables.
-    socinfo[0x00..0x04].copy_from_slice(&0x0000_000fu32.to_le_bytes()); // fmt = v0.15
+    // Use socinfo format v0.16 (`0x0000_0010`): includes `id` (618), `ver`, `build_id`,
+    // `raw_id`, `hw_plat`, `foundry_id`, `serial_num`, AND `chip_id` ("SM8750") so
+    // `init.qti.qcv.sh` populates `ro.vendor.qti.soc_name=sun` AND `ro.soc.model=SM8750`,
+    // while keeping `num_defective_parts = 0` (no variable-length partinfo arrays).
+    socinfo[0x00..0x04].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // fmt = v0.16
     socinfo[0x04..0x08].copy_from_slice(&SM8750_SOC_ID.to_le_bytes());
     socinfo[0x08..0x0c].copy_from_slice(&SM8750_SOC_VERSION.to_le_bytes());
     let build_id = b"SM8750-SUN-V2";

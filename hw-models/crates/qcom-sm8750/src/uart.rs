@@ -3,7 +3,11 @@
 //! Qualcomm GENI Debug UART MMIO model (`qcom,geni-debug-uart`) for SM8750.
 //! Captures earlycon/console output cleanly on the host without exposing `virtio-console`.
 
-use core_bus::{AccessWidth, MmioDevice, MmioRange};
+use core_bus::{AccessWidth, MmioDevice, MmioRange, SmcResult};
+
+use crate::qsee_smc::{
+    Sm8750SmcMailboxBank, GENI_SMC_MAILBOX_END, GENI_SMC_MAILBOX_OFFSET,
+};
 
 const SE_GENI_STATUS: u64 = 0x0040;
 const SE_GENI_TX_FIFON: u64 = 0x0700;
@@ -24,6 +28,7 @@ pub struct Sm8750GeniUart {
     tx_trans_len: u32,
     tx_remaining: usize,
     output: Vec<u8>,
+    smc_bank: Sm8750SmcMailboxBank,
 }
 
 impl Sm8750GeniUart {
@@ -34,7 +39,16 @@ impl Sm8750GeniUart {
             tx_trans_len: 0,
             tx_remaining: 0,
             output: Vec::new(),
+            smc_bank: Sm8750SmcMailboxBank::default(),
         }
+    }
+
+    pub fn take_smc_log(&mut self) -> Vec<([u64; 4], SmcResult)> {
+        self.smc_bank.take_recent_log()
+    }
+
+    pub fn smc_total_calls(&self) -> u64 {
+        self.smc_bank.smc_handler().total_calls()
     }
 
     pub fn take_output(&mut self) -> Vec<u8> {
@@ -59,6 +73,9 @@ impl MmioDevice for Sm8750GeniUart {
     }
 
     fn read(&mut self, offset: u64, _width: AccessWidth) -> u64 {
+        if (GENI_SMC_MAILBOX_OFFSET..GENI_SMC_MAILBOX_END).contains(&offset) {
+            return self.smc_bank.read_rel(offset - GENI_SMC_MAILBOX_OFFSET);
+        }
         match offset {
             SE_GENI_STATUS => 0, // Idle / ready
             SE_GENI_TX_FIFO_STATUS => 0, // Empty TX FIFO (always ready for writes)
@@ -70,6 +87,11 @@ impl MmioDevice for Sm8750GeniUart {
     }
 
     fn write(&mut self, offset: u64, _width: AccessWidth, value: u64) {
+        if (GENI_SMC_MAILBOX_OFFSET..GENI_SMC_MAILBOX_END).contains(&offset) {
+            self.smc_bank
+                .write_rel(offset - GENI_SMC_MAILBOX_OFFSET, value);
+            return;
+        }
         let val32 = value as u32;
         match offset {
             SE_GENI_TX_TRANS_LEN => {
@@ -118,5 +140,19 @@ mod tests {
         assert_ne!(uart.read(SE_GENI_M_IRQ_STATUS, AccessWidth::U32) & 1, 0);
         uart.write(SE_GENI_M_IRQ_CLEAR, AccessWidth::U32, 1);
         assert_eq!(uart.read(SE_GENI_M_IRQ_STATUS, AccessWidth::U32), 0);
+    }
+
+    #[test]
+    fn routes_per_vcpu_smc_mailbox_slots() {
+        let mut uart = Sm8750GeniUart::new(0x00a9_c000);
+        // vCPU slot 3 -> offset 0x0a00 + 3 * 0x40 = 0x0ac0
+        let slot3 = GENI_SMC_MAILBOX_OFFSET + 3 * 0x40;
+        uart.write(slot3 + 0x00, AccessWidth::U64, 0xc200_0601); // IS_CALL_AVAIL
+        uart.write(slot3 + 0x08, AccessWidth::U64, 1);
+        uart.write(slot3 + 0x10, AccessWidth::U64, 0x0200_0601);
+        uart.write(slot3 + 0x38, AccessWidth::U64, 0); // x7 triggers dispatch
+        assert_eq!(uart.read(slot3 + 0x00, AccessWidth::U64), 0); // QCOM_SCM_SUCCESS
+        assert_eq!(uart.read(slot3 + 0x08, AccessWidth::U64), 1); // call available
+        assert_eq!(uart.smc_total_calls(), 1);
     }
 }
