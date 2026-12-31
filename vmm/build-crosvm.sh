@@ -233,14 +233,30 @@ if [[ ! -f "${SHIM_OUT}" || "${CLEAN}" -eq 1 ]]; then
     "${SHIM_OUT}"
 fi
 
-# 5. Reset upstream tracked files, copy SilicaVM stealth bridge, and apply patches cleanly
-git -C "${CROSVM_SRC}" checkout -- .
-cp -f "${SCRIPT_DIR}/core/silicavm.rs" "${CROSVM_SRC}/aarch64/src/silicavm.rs"
-for p in "${SCRIPT_DIR}/patches"/crosvm-*.patch; do
-  [[ -f "${p}" ]] || continue
-  echo "==> Applying $(basename "${p}")"
-  patch -d "${CROSVM_SRC}" -tNp1 < "${p}"
-done
+# 5. Copy SilicaVM stealth bridge and apply patches only when upstream files changed
+#    (avoids resetting mtimes on unchanged patched files so Cargo stays incremental!)
+if [[ ! -f "${CROSVM_SRC}/.silicavm_patched" || "${CLEAN}" -eq 1 ]]; then
+  git -C "${CROSVM_SRC}" checkout -- .
+  for p in "${SCRIPT_DIR}/patches"/crosvm-*.patch; do
+    [[ -f "${p}" ]] || continue
+    echo "==> Applying $(basename "${p}")"
+    patch -d "${CROSVM_SRC}" -tNp1 < "${p}"
+  done
+  sha256sum "${SCRIPT_DIR}/patches"/crosvm-*.patch > "${CROSVM_SRC}/.silicavm_patched"
+else
+  if ! sha256sum -c --status "${CROSVM_SRC}/.silicavm_patched" 2>/dev/null; then
+    git -C "${CROSVM_SRC}" checkout -- .
+    for p in "${SCRIPT_DIR}/patches"/crosvm-*.patch; do
+      [[ -f "${p}" ]] || continue
+      echo "==> Applying $(basename "${p}")"
+      patch -d "${CROSVM_SRC}" -tNp1 < "${p}"
+    done
+    sha256sum "${SCRIPT_DIR}/patches"/crosvm-*.patch > "${CROSVM_SRC}/.silicavm_patched"
+  fi
+fi
+if ! cmp -s "${SCRIPT_DIR}/core/silicavm.rs" "${CROSVM_SRC}/aarch64/src/silicavm.rs" 2>/dev/null; then
+  cp -f "${SCRIPT_DIR}/core/silicavm.rs" "${CROSVM_SRC}/aarch64/src/silicavm.rs"
+fi
 
 # 6. Build crosvm for aarch64-linux-android
 echo "==> Building crosvm (${CROSVM_COMMIT:0:12}) for ${TARGET_TRIPLE} [features=${FEATURES}]..."

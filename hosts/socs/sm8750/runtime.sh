@@ -36,6 +36,8 @@ CROSVM_SOCK="${STAGE_DIR}/crosvm.sock"
 PID_FILE="${STAGE_DIR}/crosvm.pid"
 ACTIVE_INST_FILE="${STAGE_DIR}/active_instance"
 GUARD_PID_FILE="${STAGE_DIR}/guard.pid"
+FEEDER_PID_FILE="${STAGE_DIR}/console-feeder.pid"
+SPLITTER_PID_FILE="${STAGE_DIR}/logcat-splitter.pid"
 SAVED_BRIGHTNESS_FILE="${STAGE_DIR}/host_brightness.saved"
 BACKLIGHT_PATH="/sys/class/backlight/panel0-backlight/brightness"
 
@@ -63,8 +65,9 @@ pool_avail_pages() {
 }
 
 mod_loaded() {
-  [ -d "/sys/module/$1" ] && return 0
-  awk -v m="$1" '$1 == m { found = 1 } END { exit(found ? 0 : 1) }' /proc/modules 2>/dev/null
+  local m="$1"
+  [ -d "/sys/module/${m}" ] && return 0
+  awk -v m="${m}" '$1 == m || index($1, m "_gki_") == 1 { found = 1 } END { exit(found ? 0 : 1) }' /proc/modules 2>/dev/null
 }
 
 is_vm_running() {
@@ -465,6 +468,17 @@ cmd_stop() {
     [ -n "${gpid}" ] && kill -9 "${gpid}" 2>/dev/null || true
     rm -f "${GUARD_PID_FILE}"
   fi
+  if [ -f "${FEEDER_PID_FILE}" ]; then
+    fpid="$(cat "${FEEDER_PID_FILE}" 2>/dev/null || true)"
+    [ -n "${fpid}" ] && kill -9 "${fpid}" 2>/dev/null || true
+    rm -f "${FEEDER_PID_FILE}"
+  fi
+  if [ -f "${SPLITTER_PID_FILE}" ]; then
+    spid="$(cat "${SPLITTER_PID_FILE}" 2>/dev/null || true)"
+    [ -n "${spid}" ] && kill -9 "${spid}" 2>/dev/null || true
+    rm -f "${SPLITTER_PID_FILE}"
+  fi
+  rm -f "${LOGS_DIR}"/*-console.in 2>/dev/null || true
   if [ "${restore_host}" = "1" ] || [ "${SILICAVM_RESTORE_HOST_DISPLAY:-0}" = "1" ]; then
     echo "==> Restoring host display composer, backlight, and One UI..."
     if [ -r "${SAVED_BRIGHTNESS_FILE}" ] && [ -w "${BACKLIGHT_PATH}" ]; then
@@ -578,8 +592,21 @@ cmd_ctl_passthrough() {
   exec "${CTL_BIN}" --root "${STAGE_DIR}" "${group}" "$@"
 }
 
+cmd_console_exec() {
+  local active_inst="" cpid=""
+  [ -f "${ACTIVE_INST_FILE}" ] && active_inst="$(cat "${ACTIVE_INST_FILE}" 2>/dev/null || true)"
+  [ -n "${active_inst}" ] || { echo "[ERROR] No active VM instance running." >&2; exit 1; }
+  [ -f "${PID_FILE}" ] && cpid="$(cat "${PID_FILE}" 2>/dev/null || true)"
+  [ -n "${cpid}" ] && [ -d "/proc/${cpid}" ] || { echo "[ERROR] VM process (${cpid:-none}) is not running." >&2; exit 1; }
+  local in_fifo="${LOGS_DIR}/${active_inst}-console.in"
+  [ -p "${in_fifo}" ] || { echo "[ERROR] Console FIFO ${in_fifo} not available (start with --bringup-logcat)." >&2; exit 1; }
+  [ $# -gt 0 ] || { echo "Usage: $0 console-exec <shell command...>" >&2; exit 2; }
+  printf '%s\n' "$*" > "${in_fifo}"
+  echo "[OK] Sent command to ${active_inst} console: $*"
+}
+
 cmd_start() {
-  local instance_id="" guest_id="" vcpus="" thermal="" switch_mode="full" return_mode="reboot" bringup_console=0 mem_override=""
+  local instance_id="" guest_id="" vcpus="" thermal="" switch_mode="full" return_mode="reboot" bringup_console=0 bringup_logcat=0 mem_override=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --instance) instance_id="$2"; shift 2 ;;
@@ -590,12 +617,14 @@ cmd_start() {
       --return-mode) return_mode="$2"; shift 2 ;;
       --mem) mem_override="$2"; shift 2 ;;
       --bringup-console) bringup_console=1; shift ;;
+      --bringup-logcat) bringup_console=1; bringup_logcat=1; shift ;;
       *) echo "[ERROR] Unknown start option: $1" >&2; exit 2 ;;
     esac
   done
 
   local run_label="" kernel_img="" dtb_img="" initrd_img="" ufs_lun0="" ufs_overlay="" avb_cmdline_file=""
   local oem="sony" platform="qcom-sm8750" seed="1" serial="" keybox=""
+  local ufs_serial="" wifi_mac="" bt_mac="" imei="" imei2="" android_id="" drm_id="" panel_serial="" boot_id_uuid=""
   local boot_devices="soc/1d84000.ufshc" bootdevice="1d84000.ufshc" soc_sku="sun" hw_sku=""
   local base_extra_cmdline="androidboot.hardware=qcom androidboot.force_normal_boot=1 androidboot.slot_suffix=_a"
 
@@ -615,6 +644,15 @@ cmd_start() {
     platform="$(json_str "${inst_json}" platform)"
     seed="$(json_num "${inst_json}" identity_seed)"
     serial="$(json_str "${inst_json}" serial)"
+    ufs_serial="$(json_str "${inst_json}" ufs_serial)"
+    wifi_mac="$(json_str "${inst_json}" wifi_mac)"
+    bt_mac="$(json_str "${inst_json}" bt_mac)"
+    imei="$(json_str "${inst_json}" imei)"
+    imei2="$(json_str "${inst_json}" imei2)"
+    android_id="$(json_str "${inst_json}" android_id)"
+    drm_id="$(json_str "${inst_json}" drm_id)"
+    panel_serial="$(json_str "${inst_json}" panel_serial)"
+    boot_id_uuid="$(json_str "${inst_json}" boot_id_uuid)"
     keybox="$(json_str "${inst_json}" keybox_path)"
     [ -z "${vcpus}" ] && vcpus="$(json_num "${inst_json}" vcpus)"
     [ -z "${thermal}" ] && thermal="$(json_str "${inst_json}" thermal_profile)"
@@ -679,20 +717,35 @@ cmd_start() {
 
   echo "==> Launching ${run_label} over /dev/gunyah (Auto-Max RAM=${auto_mem_mib} MiB, cpus=${vcpus}, thermal=${thermal}, mode=${switch_mode}, display=${SILICAVM_DISPLAY_PRESENT}, return=${return_mode})..."
   local log_file="${LOGS_DIR}/${run_label}-latest.log"
+  local logcat_file="${LOGS_DIR}/${run_label}-logcat.log"
+  local in_fifo="${LOGS_DIR}/${run_label}-console.in"
   local vmm_log_file="${LOGS_DIR}/${run_label}-vmm.log"
   local uart_log="${LOGS_DIR}/${run_label}-geni-uart.log"
   local emitted_dtb="${LOGS_DIR}/${run_label}-emitted.dtb"
-  rm -f "${uart_log}" "${emitted_dtb}" "${CROSVM_SOCK}" "${vmm_log_file}"
+  if [ -f "${FEEDER_PID_FILE}" ]; then
+    kill -9 "$(cat "${FEEDER_PID_FILE}" 2>/dev/null || true)" 2>/dev/null || true
+    rm -f "${FEEDER_PID_FILE}"
+  fi
+  if [ -f "${SPLITTER_PID_FILE}" ]; then
+    kill -9 "$(cat "${SPLITTER_PID_FILE}" 2>/dev/null || true)" 2>/dev/null || true
+    rm -f "${SPLITTER_PID_FILE}"
+  fi
+  rm -f "${log_file}" "${logcat_file}" "${in_fifo}" "${uart_log}" "${emitted_dtb}" "${CROSVM_SOCK}" "${vmm_log_file}"
 
   export SILICAVM_PLATFORM="${platform}"
   export SILICAVM_UART_LOG="${uart_log}"
   export SILICAVM_OEM="${oem}"
   export SILICAVM_SEED="${seed}"
-  if [ -n "${serial}" ]; then
-    export SILICAVM_SERIAL="${serial}"
-  else
-    unset SILICAVM_SERIAL 2>/dev/null || true
-  fi
+  if [ -n "${serial}" ]; then export SILICAVM_SERIAL="${serial}"; else unset SILICAVM_SERIAL 2>/dev/null || true; fi
+  if [ -n "${ufs_serial}" ]; then export SILICAVM_UFS_SERIAL="${ufs_serial}"; else unset SILICAVM_UFS_SERIAL 2>/dev/null || true; fi
+  if [ -n "${wifi_mac}" ]; then export SILICAVM_WIFI_MAC="${wifi_mac}"; else unset SILICAVM_WIFI_MAC 2>/dev/null || true; fi
+  if [ -n "${bt_mac}" ]; then export SILICAVM_BT_MAC="${bt_mac}"; else unset SILICAVM_BT_MAC 2>/dev/null || true; fi
+  if [ -n "${imei}" ]; then export SILICAVM_IMEI="${imei}"; else unset SILICAVM_IMEI 2>/dev/null || true; fi
+  if [ -n "${imei2}" ]; then export SILICAVM_IMEI2="${imei2}"; else unset SILICAVM_IMEI2 2>/dev/null || true; fi
+  if [ -n "${android_id}" ]; then export SILICAVM_ANDROID_ID="${android_id}"; else unset SILICAVM_ANDROID_ID 2>/dev/null || true; fi
+  if [ -n "${drm_id}" ]; then export SILICAVM_DRM_ID="${drm_id}"; else unset SILICAVM_DRM_ID 2>/dev/null || true; fi
+  if [ -n "${panel_serial}" ]; then export SILICAVM_PANEL_SERIAL="${panel_serial}"; else unset SILICAVM_PANEL_SERIAL 2>/dev/null || true; fi
+  if [ -n "${boot_id_uuid}" ]; then export SILICAVM_BOOT_ID="${boot_id_uuid}"; else unset SILICAVM_BOOT_ID 2>/dev/null || true; fi
   if [ -n "${keybox}" ] && [ -f "${keybox}" ]; then
     export SILICAVM_KEYBOX="${keybox}"
   else
@@ -737,19 +790,59 @@ cmd_start() {
     set -- "$@" --initrd "${initrd_img}"
   fi
 
-  if [ "${bringup_console}" = "1" ]; then
+  if [ "${bringup_logcat}" = "1" ]; then
     export SILICAVM_BRINGUP_CONSOLE="1"
+    export SILICAVM_BRINGUP_LOGCAT="1"
+    extra_params="earlycon=pl011,mmio32,0x6000 console=ttyAMA0,115200 loglevel=8 ignore_loglevel printk.devkmsg=on ${extra_params}"
+    mkfifo "${in_fifo}"
+    # Keep FIFO open RW for the VM's entire lifetime so crosvm's SBSA UART input thread never hits EOF,
+    # and auto-start live `logcat` once stock Android `console` + `logd` come up.
+    setsid sh -c '
+      exec 3<>"$1"
+      waited=0
+      while [ "${waited}" -lt 240 ]; do
+        if [ -f "$2" ] && grep -q "started service '\''console'\''" "$2" 2>/dev/null && grep -q "started service '\''logd'\''" "$2" 2>/dev/null; then
+          break
+        fi
+        sleep 0.5
+        waited=$((waited + 1))
+      done
+      sleep 1
+      printf "\n" >&3
+      sleep 0.5
+      printf "logcat -v threadtime -b main,system,crash &\n" >&3
+      while [ -f "$3" ]; do
+        cpid="$(cat "$3" 2>/dev/null || true)"
+        [ -n "${cpid}" ] && [ -d "/proc/${cpid}" ] || break
+        sleep 2
+      done
+      exec 3>&-
+    ' _ "${in_fifo}" "${log_file}" "${PID_FILE}" </dev/null >/dev/null 2>&1 &
+    echo "$!" > "${FEEDER_PID_FILE}"
+    set -- "$@" --serial "type=file,hardware=sbsa,num=1,path=${log_file},input=${in_fifo}"
+  elif [ "${bringup_console}" = "1" ]; then
+    export SILICAVM_BRINGUP_CONSOLE="1"
+    unset SILICAVM_BRINGUP_LOGCAT 2>/dev/null || true
     extra_params="earlycon=pl011,mmio32,0x6000 console=ttyAMA0,115200 loglevel=8 ignore_loglevel printk.devkmsg=on ${extra_params}"
     set -- "$@" --serial "type=file,hardware=sbsa,num=1,path=${log_file}"
   else
     unset SILICAVM_BRINGUP_CONSOLE 2>/dev/null || true
+    unset SILICAVM_BRINGUP_LOGCAT 2>/dev/null || true
     set -- "$@" --serial "type=file,path=${log_file},hardware=serial,earlycon=true"
   fi
 
-  "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" >"${vmm_log_file}" 2>&1 &
-  echo "$!" > "${PID_FILE}"
+  setsid "${CROSVM_BIN}" run "$@" --params "${extra_params}" "${kernel_img}" </dev/null >"${vmm_log_file}" 2>&1 &
+  local vm_pid="$!"
+  echo "${vm_pid}" > "${PID_FILE}"
   echo "${run_label}" > "${ACTIVE_INST_FILE}"
-  echo "[OK] crosvm started (pid=$!, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, display=${SILICAVM_DISPLAY_PRESENT}, overlay=${ufs_overlay:-none})"
+  if [ "${bringup_logcat}" = "1" ]; then
+    setsid sh -c '
+      while [ ! -f "$1" ]; do sleep 0.2; done
+      tail -n +1 -f "$1" 2>/dev/null | grep -E "^[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3} " > "$2" 2>/dev/null || true
+    ' _ "${log_file}" "${logcat_file}" </dev/null >/dev/null 2>&1 &
+    echo "$!" > "${SPLITTER_PID_FILE}"
+  fi
+  echo "[OK] crosvm started (pid=${vm_pid}, instance=${run_label}, Auto-Max RAM=${auto_mem_mib} MiB, display=${SILICAVM_DISPLAY_PRESENT}, logcat=${bringup_logcat}, overlay=${ufs_overlay:-none})"
 }
 
 SUBCMD="${1:-status}"
@@ -766,8 +859,9 @@ case "${SUBCMD}" in
   instances)            cmd_ctl_passthrough instances "$@" ;;
   start)                cmd_start "$@" ;;
   stop)                 cmd_stop "$@" ;;
+  console-exec)         cmd_console_exec "$@" ;;
   *)
-    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|stealth-audit [--json]|images ...|instances ...|start --instance <id>|stop [--restore-host]}" >&2
+    echo "Usage: $0 {status [--json]|install-ksu-hugepage|load-mods|smoke-test|stealth-audit [--json]|images ...|instances ...|start --instance <id> [--bringup-console|--bringup-logcat]|console-exec <cmd>|stop [--restore-host]}" >&2
     exit 2
     ;;
 esac
