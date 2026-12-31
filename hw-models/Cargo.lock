@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "adreno-kgsl-proxy"
+version = "0.1.0"
+dependencies = [
+ "core-bus",
+]
+
+[[package]]
 name = "core-bus"
 version = "0.1.0"
 

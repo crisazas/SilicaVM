@@ -1,0 +1,9 @@
+[package]
+name = "adreno-kgsl-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Same-silicon Qualcomm Adreno 830 MMIO/GMU model, PM4 packet rewriter, and host /dev/kgsl-3d0 proxy."
+
+[dependencies]
+core-bus = { path = "../core-bus" }

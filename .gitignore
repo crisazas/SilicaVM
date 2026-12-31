@@ -23,6 +23,14 @@ keyboxes/
 *.qcow2
 *.tar.md5
 *.pit
+*.zip
+*.ftf
+*.sin
+*.ta
+*.crdownload
+*.part
+*.download
+*.tmp
 *.xml.keybox
 keybox.xml
 
