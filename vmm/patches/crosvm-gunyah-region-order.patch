@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-3-Clause
+Subject: [PATCH] gunyah: prepare small pre-boot regions before SharedGuestRam
+
+When guest RAM is sized near or slightly above the 2 MiB reserve pool
+(gh_hugepage_reserve.ko), iterating guest_mem.regions() in GPA order prepares
+SharedGuestRam before small pre-boot regions (firmware/FB/GPU pools), starving
+them of pool-served 2 MiB folios.
+
+Sort the region list stably so SharedGuestRam is prepared last.
+
+diff --git a/hypervisor/src/gunyah/mod.rs b/hypervisor/src/gunyah/mod.rs
+--- a/hypervisor/src/gunyah/mod.rs
++++ b/hypervisor/src/gunyah/mod.rs
+@@ -428,7 +428,13 @@ impl GunyahVm {
+         let vm_descriptor = unsafe { SafeDescriptor::from_raw_descriptor(ret) };
+         // Slot counter for chunked LEND: starts after the last region index.
+         let mut next_lend_slot = guest_mem.num_regions() as usize;
+-        for region in guest_mem.regions() {
++        // Prepare small pre-boot regions (firmware, framebuffer, GPU pools) BEFORE
++        // SharedGuestRam so they always claim their pool-served 2 MiB folios first
++        // and are never pushed into CMA when SharedGuestRam consumes the full pool.
++        let mut regions: Vec<_> = guest_mem.regions().collect();
++        #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
++        regions.sort_by_key(|r| r.options.purpose == MemoryRegionPurpose::SharedGuestRam);
++        for region in regions {
+             let lend = if cfg.protection_type.isolates_memory() {
+                 match region.options.purpose {
+                     MemoryRegionPurpose::Bios => true,

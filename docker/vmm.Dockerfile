@@ -26,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     llvm \
     meson \
     ninja-build \
+    patch \
     pkg-config \
     protobuf-compiler \
     python3 \
@@ -34,9 +35,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pinned Rust toolchain + Android ARM64 target
+# Install pinned Rust toolchain + Android ARM64 + bare-metal Gunyah shim targets
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal \
-    && rustup target add aarch64-linux-android aarch64-unknown-linux-gnu
+    && rustup target add aarch64-linux-android aarch64-unknown-linux-gnu aarch64-unknown-none-softfloat
 
 # Install pinned Android NDK
 RUN curl -fsSL "https://dl.google.com/android/repository/android-ndk-${ANDROID_NDK_VERSION}-linux.zip" -o /tmp/ndk.zip \

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-3-Clause
+Subject: [PATCH] crosvm: do not gate `mod vcpu` behind `feature = "audio"`
+
+`src/crosvm/sys/linux/vcpu.rs` has no dependency on the `audio` feature,
+but `#[cfg(feature = "audio")]` was left above `mod vcpu;`, breaking lean
+builds without `audio`.
+
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -21,7 +21,6 @@
+ mod simplefb_display;
+ #[cfg(all(feature = "kms_display", target_os = "android"))]
+ pub(crate) mod kms_takeover;
+-#[cfg(feature = "audio")]
+ mod vcpu;
+ 
+ #[cfg(all(feature = "pvclock", target_arch = "aarch64"))]

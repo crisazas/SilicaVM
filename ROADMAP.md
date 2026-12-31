@@ -4,12 +4,12 @@ This roadmap tracks the incremental milestones to bring up an **untouched Samsun
 
 ---
 
-## Phase 0 — Repository Foundation & Reproducible Toolchains (Current)
+## Phase 0 — Repository Foundation & Reproducible Toolchains (Complete)
 - [x] Define decoupled `Host × VMM/HW-Models × Guest` layout.
 - [x] Pin upstream `crosvm`, `gh-hugepage-reserve`, `gunyah_host_mod`, Rust, NDK, and GKI DDK digests in [VERSIONS.env](VERSIONS.env).
 - [x] Create initial manifests for `samsung-s25-pa1q`, `samsung-s25-ultra-pa3q`, `samsung-tab-s10-lite`, and `samsung-s25-stock`.
 - [x] Implement manifest schema validator (`scripts/validate-manifests.py`) and unified CLI wrappers (`build.sh`, `stage.sh`, `run.sh`, `audit-stealth.sh`).
-- [ ] Verify containerized `crosvm` (`aarch64-linux-android`) + GKI 6.6 host module builds inside Docker on Linux x86_64.
+- [x] Verify containerized `crosvm` (`aarch64-linux-android`), `hw-models` unit tests, and GKI 6.6 host module builds inside Docker on Linux x86_64.
 
 **Exit Criteria**: `./scripts/validate-manifests.py` passes cleanly; Docker images build reproducible `crosvm` and GKI `.ko` binaries verified by SHA-256.
 
