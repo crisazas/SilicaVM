@@ -178,6 +178,13 @@ class RuntimeBridge(
                             storageGb = o.optInt("storage_gb", 64),
                             identitySeed = o.optLong("identity_seed", 1L),
                             serial = o.optString("serial", ""),
+                            ufsSerial = o.optString("ufs_serial", ""),
+                            wifiMac = o.optString("wifi_mac", ""),
+                            btMac = o.optString("bt_mac", ""),
+                            imei = o.optString("imei", ""),
+                            imei2 = o.optString("imei2", ""),
+                            androidId = o.optString("android_id", ""),
+                            drmId = o.optString("drm_id", ""),
                             vcpus = o.optInt("vcpus", 8),
                             thermalProfile = o.optString("thermal_profile", "auto"),
                             strongboxMode = o.optString("strongbox_mode", "emu-keybox"),
@@ -245,6 +252,34 @@ class RuntimeBridge(
 
     suspend fun resizeContainer(instanceId: String, newStorageGb: Int): CommandResult =
         execSu("$stageDir/runtime.sh instances resize --id ${shellQuote(instanceId)} --storage-gb $newStorageGb")
+
+    suspend fun regenerateContainerIdentity(instanceId: String): CommandResult =
+        execSu("$stageDir/runtime.sh instances regenerate-identity --id ${shellQuote(instanceId)}")
+
+    suspend fun setContainerIdentity(
+        instanceId: String,
+        serial: String,
+        wifiMac: String,
+        btMac: String,
+        imei: String,
+        imei2: String,
+        androidId: String,
+        ufsSerial: String,
+        drmId: String,
+    ): CommandResult {
+        val cmd = buildString {
+            append("$stageDir/runtime.sh instances set-identity --id ").append(shellQuote(instanceId))
+            if (serial.isNotBlank()) append(" --serial ").append(shellQuote(serial.trim()))
+            if (wifiMac.isNotBlank()) append(" --wifi-mac ").append(shellQuote(wifiMac.trim()))
+            if (btMac.isNotBlank()) append(" --bt-mac ").append(shellQuote(btMac.trim()))
+            if (imei.isNotBlank()) append(" --imei ").append(shellQuote(imei.trim()))
+            if (imei2.isNotBlank()) append(" --imei2 ").append(shellQuote(imei2.trim()))
+            if (androidId.isNotBlank()) append(" --android-id ").append(shellQuote(androidId.trim()))
+            if (ufsSerial.isNotBlank()) append(" --ufs-serial ").append(shellQuote(ufsSerial.trim()))
+            if (drmId.isNotBlank()) append(" --drm-id ").append(shellQuote(drmId.trim()))
+        }
+        return execSu(cmd)
+    }
 
     suspend fun resetContainer(instanceId: String): CommandResult =
         execSu("$stageDir/runtime.sh instances reset --id ${shellQuote(instanceId)}")

@@ -10,7 +10,7 @@ pub mod identity;
 pub mod keybox;
 pub mod strongbox;
 
-pub use identity::SyntheticIdentity;
+pub use identity::{parse_mac, validate_hex, validate_imei, validate_serial, IdentityOverrides, SyntheticIdentity};
 pub use keybox::{KeyboxAlgorithm, KeyboxEntry, ParsedKeybox};
 pub use strongbox::{
     AttestationRequest, AttestationResponse, EmuKeyboxStrongBox, HostBridgeStrongBox,

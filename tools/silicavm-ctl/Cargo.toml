@@ -8,6 +8,7 @@ description = "Native on-device multi-instance container manager and firmware in
 
 [dependencies]
 adreno-kgsl-proxy = { path = "../../hw-models/crates/adreno-kgsl-proxy" }
+security = { path = "../../hw-models/crates/security" }
 crc32fast = "1.4"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "frame"] }

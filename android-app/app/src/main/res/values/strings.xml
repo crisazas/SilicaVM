@@ -26,6 +26,8 @@
     <string name="action_create">Create</string>
     <string name="action_delete">Delete</string>
     <string name="action_resize">Resize</string>
+    <string name="action_identity">Identity</string>
+    <string name="action_regenerate_all">Regenerate all</string>
     <string name="action_reset">Factory reset</string>
     <string name="action_install">Install</string>
     <string name="state_ready">Ready</string>
@@ -70,6 +72,16 @@
     <string name="container_no_images_hint">No installed base images found. Install a firmware archive in the Images tab first.</string>
     <string name="container_resize_title">Expand Container Storage</string>
     <string name="container_resize_body">Growing storage is non-destructive. Android expands F2FS userdata automatically on next boot (current: %1$d GB).</string>
+    <string name="container_identity_title">Container Hardware Identity</string>
+    <string name="container_identity_body">Each container uses isolated synthetic identifiers so instances never share hardware IDs. Regenerate randomly or customize fields below (seed: %1$d).</string>
+    <string name="identity_field_serial">Serial number (ro.serialno)</string>
+    <string name="identity_field_wifi_mac">Wi-Fi MAC address</string>
+    <string name="identity_field_bt_mac">Bluetooth MAC address</string>
+    <string name="identity_field_imei">IMEI (Slot 1, 15-digit Luhn)</string>
+    <string name="identity_field_imei2">IMEI 2 (Slot 2, 15-digit Luhn)</string>
+    <string name="identity_field_android_id">Android ID (16 hex chars)</string>
+    <string name="identity_field_ufs_serial">UFS serial (32 hex chars)</string>
+    <string name="identity_field_drm_id">DRM device ID (32 hex chars)</string>
     <string name="container_reset_title">Factory Reset Container?</string>
     <string name="container_reset_body">This wipes all userdata and writes inside \"%1$s\" while preserving its synthetic serial (%2$s) and leaving the shared base image untouched.</string>
     <string name="container_delete_title">Delete Container?</string>

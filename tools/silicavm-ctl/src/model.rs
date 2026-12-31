@@ -2,7 +2,10 @@
 //! Persistent metadata schemas for immutable shared base images and isolated
 //! per-instance SilicaCoW containers.
 
+use security::{IdentityOverrides, SyntheticIdentity};
 use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Per-OEM writable/label partition injected into a container's CoW GPT overlay
@@ -135,12 +138,113 @@ pub struct InstanceMeta {
     pub storage_gb: u32,
     pub identity_seed: u64,
     pub serial: String,
+    #[serde(default)]
+    pub ufs_serial: String,
+    #[serde(default)]
+    pub wifi_mac: String,
+    #[serde(default)]
+    pub bt_mac: String,
+    #[serde(default)]
+    pub imei: String,
+    #[serde(default)]
+    pub imei2: String,
+    #[serde(default)]
+    pub android_id: String,
+    #[serde(default)]
+    pub drm_id: String,
+    #[serde(default)]
+    pub panel_serial: String,
+    #[serde(default)]
+    pub boot_id_uuid: String,
     pub vcpus: u32,
     pub thermal_profile: String,
     pub strongbox_mode: String,
     #[serde(default)]
     pub keybox_path: String,
     pub created_epoch_secs: u64,
+}
+
+impl InstanceMeta {
+    /// Fill any missing identity fields deterministically from `(identity_seed, oem)`
+    /// while preserving existing customized values (backwards-compatible with older `instance.json`).
+    pub fn hydrate_identity(&mut self) {
+        let base = SyntheticIdentity::from_seed(self.identity_seed, &self.oem);
+        if self.serial.trim().is_empty() {
+            self.serial = base.serial_number;
+        }
+        if self.ufs_serial.trim().is_empty() {
+            self.ufs_serial = base.ufs_serial_hex;
+        }
+        if self.wifi_mac.trim().is_empty() {
+            self.wifi_mac = SyntheticIdentity::format_mac(base.wifi_mac);
+        }
+        if self.bt_mac.trim().is_empty() {
+            self.bt_mac = SyntheticIdentity::format_mac(base.bt_mac);
+        }
+        if self.imei.trim().is_empty() {
+            self.imei = base.imei;
+        }
+        if self.imei2.trim().is_empty() {
+            self.imei2 = base.imei2;
+        }
+        if self.android_id.trim().is_empty() {
+            self.android_id = base.android_id;
+        }
+        if self.drm_id.trim().is_empty() {
+            self.drm_id = base.drm_id;
+        }
+        if self.panel_serial.trim().is_empty() {
+            self.panel_serial = base.panel_serial_hex;
+        }
+        if self.boot_id_uuid.trim().is_empty() {
+            self.boot_id_uuid = base.boot_id_uuid;
+        }
+    }
+
+    /// Replace all hardware identifiers from a fresh `seed`.
+    pub fn apply_seed(&mut self, seed: u64) {
+        let ident = SyntheticIdentity::from_seed(seed, &self.oem);
+        self.identity_seed = seed;
+        self.serial = ident.serial_number;
+        self.ufs_serial = ident.ufs_serial_hex;
+        self.wifi_mac = SyntheticIdentity::format_mac(ident.wifi_mac);
+        self.bt_mac = SyntheticIdentity::format_mac(ident.bt_mac);
+        self.imei = ident.imei;
+        self.imei2 = ident.imei2;
+        self.android_id = ident.android_id;
+        self.drm_id = ident.drm_id;
+        self.panel_serial = ident.panel_serial_hex;
+        self.boot_id_uuid = ident.boot_id_uuid;
+    }
+
+    /// Validate and apply selective per-field identity overrides.
+    pub fn apply_overrides(&mut self, ov: &IdentityOverrides) -> Result<(), String> {
+        self.hydrate_identity();
+        let merged = IdentityOverrides {
+            serial_number: ov.serial_number.clone().or_else(|| Some(self.serial.clone())),
+            ufs_serial_hex: ov.ufs_serial_hex.clone().or_else(|| Some(self.ufs_serial.clone())),
+            wifi_mac: ov.wifi_mac.clone().or_else(|| Some(self.wifi_mac.clone())),
+            bt_mac: ov.bt_mac.clone().or_else(|| Some(self.bt_mac.clone())),
+            imei: ov.imei.clone().or_else(|| Some(self.imei.clone())),
+            imei2: ov.imei2.clone().or_else(|| Some(self.imei2.clone())),
+            android_id: ov.android_id.clone().or_else(|| Some(self.android_id.clone())),
+            drm_id: ov.drm_id.clone().or_else(|| Some(self.drm_id.clone())),
+            panel_serial_hex: ov.panel_serial_hex.clone().or_else(|| Some(self.panel_serial.clone())),
+            boot_id_uuid: ov.boot_id_uuid.clone().or_else(|| Some(self.boot_id_uuid.clone())),
+        };
+        let validated = SyntheticIdentity::from_seed_with_overrides(self.identity_seed, &self.oem, &merged)?;
+        self.serial = validated.serial_number;
+        self.ufs_serial = validated.ufs_serial_hex;
+        self.wifi_mac = SyntheticIdentity::format_mac(validated.wifi_mac);
+        self.bt_mac = SyntheticIdentity::format_mac(validated.bt_mac);
+        self.imei = validated.imei;
+        self.imei2 = validated.imei2;
+        self.android_id = validated.android_id;
+        self.drm_id = validated.drm_id;
+        self.panel_serial = validated.panel_serial_hex;
+        self.boot_id_uuid = validated.boot_id_uuid;
+        Ok(())
+    }
 }
 
 /// Enriched JSON summary returned by `images list --json`.
@@ -176,34 +280,29 @@ pub fn now_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Deterministic OEM-appropriate synthetic serial number (matches `crates/security`).
-pub fn derive_serial(seed: u64, oem: &str) -> String {
-    let mut state: u64 = 0xcbf2_9ce4_8422_2325u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    for b in oem.as_bytes() {
-        state ^= *b as u64;
-        state = state.wrapping_mul(0x0000_0100_0000_01b3);
+/// Generate a fresh OS-entropy non-zero 64-bit seed guaranteed not to collide with `used`.
+pub fn generate_unique_seed(used: &[u64]) -> u64 {
+    for attempt in 0..64u64 {
+        let mut buf = [0u8; 8];
+        let mut candidate = if let Ok(mut f) = File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                u64::from_le_bytes(buf)
+            } else {
+                now_epoch_secs().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ attempt
+            }
+        } else {
+            now_epoch_secs().wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ attempt
+        };
+        // Keep within signed 63-bit positive range so JSON / JVM Long round-trips cleanly
+        candidate &= 0x7fff_ffff_ffff_ffff;
+        if candidate == 0 {
+            candidate = 1;
+        }
+        if !used.contains(&candidate) {
+            return candidate;
+        }
     }
-    let next_u64 = |s: &mut u64| -> u64 {
-        let mut x = *s;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *s = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        *s
-    };
-    const ALNUM: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    let prefix = match oem {
-        "sony" => "QV",
-        "samsung" => "RFCY",
-        "google" => "4A",
-        _ => "SL",
-    };
-    let mut out = String::from(prefix);
-    while out.len() < 10 {
-        let idx = (next_u64(&mut state) as usize) % ALNUM.len();
-        out.push(ALNUM[idx] as char);
-    }
-    out
+    used.iter().copied().max().unwrap_or(0).wrapping_add(1).max(1)
 }
 
 /// Sanitize a user-supplied name into a filesystem-safe slug ID.

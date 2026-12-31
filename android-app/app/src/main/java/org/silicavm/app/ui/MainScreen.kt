@@ -22,9 +22,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -170,6 +173,8 @@ fun MainScreen() {
     // Container dialog states
     var showCreateDialog by remember { mutableStateOf(false) }
     var resizeTarget by remember { mutableStateOf<ContainerInstance?>(null) }
+    var identityTargetId by remember { mutableStateOf<String?>(null) }
+    var identityError by remember { mutableStateOf<String?>(null) }
     var resetTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var deleteContainerTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var deleteImageTarget by remember { mutableStateOf<BaseImageInfo?>(null) }
@@ -387,6 +392,10 @@ fun MainScreen() {
                     onThermalChange = { thermal = it },
                     onReturnModeChange = { returnMode = it },
                     onResizeClick = { resizeTarget = it },
+                    onIdentityClick = {
+                        identityError = null
+                        identityTargetId = it.id
+                    },
                     onResetClick = { resetTarget = it },
                     onDeleteClick = { deleteContainerTarget = it },
                     onSmokeTest = {
@@ -522,6 +531,60 @@ fun MainScreen() {
                     lastConsoleOutput = listOf(res.stdout, res.stderr)
                         .filter { it.isNotBlank() }
                         .joinToString("\n")
+                    refreshAll()
+                }
+            },
+        )
+    }
+
+    // Container Identity Dialog (view, 1-tap regenerate, or customize hardware IDs)
+    val identityTarget = instances.find { it.id == identityTargetId }
+    if (identityTarget != null) {
+        ContainerIdentityDialog(
+            instance = identityTarget,
+            errorMessage = identityError,
+            busy = isBusy,
+            onDismiss = {
+                identityTargetId = null
+                identityError = null
+            },
+            onRegenerateAll = {
+                scope.launch {
+                    isBusy = true
+                    identityError = null
+                    val res = bridge.regenerateContainerIdentity(identityTarget.id)
+                    lastConsoleOutput = listOf(res.stdout, res.stderr)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    if (res.exitCode != 0) {
+                        identityError = res.stderr.ifBlank { res.stdout }
+                    }
+                    refreshAll()
+                }
+            },
+            onSave = { serial, wifiMac, btMac, imei, imei2, androidId, ufsSerial, drmId ->
+                scope.launch {
+                    isBusy = true
+                    identityError = null
+                    val res = bridge.setContainerIdentity(
+                        instanceId = identityTarget.id,
+                        serial = serial,
+                        wifiMac = wifiMac,
+                        btMac = btMac,
+                        imei = imei,
+                        imei2 = imei2,
+                        androidId = androidId,
+                        ufsSerial = ufsSerial,
+                        drmId = drmId,
+                    )
+                    lastConsoleOutput = listOf(res.stdout, res.stderr)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    if (res.exitCode == 0) {
+                        identityTargetId = null
+                    } else {
+                        identityError = res.stderr.ifBlank { res.stdout }
+                    }
                     refreshAll()
                 }
             },
@@ -739,6 +802,137 @@ private fun CreateContainerDialog(
 }
 
 @Composable
+private fun ContainerIdentityDialog(
+    instance: ContainerInstance,
+    errorMessage: String?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onRegenerateAll: () -> Unit,
+    onSave: (
+        serial: String,
+        wifiMac: String,
+        btMac: String,
+        imei: String,
+        imei2: String,
+        androidId: String,
+        ufsSerial: String,
+        drmId: String,
+    ) -> Unit,
+) {
+    var serial by remember(instance) { mutableStateOf(instance.serial) }
+    var wifiMac by remember(instance) { mutableStateOf(instance.wifiMac) }
+    var btMac by remember(instance) { mutableStateOf(instance.btMac) }
+    var imei by remember(instance) { mutableStateOf(instance.imei) }
+    var imei2 by remember(instance) { mutableStateOf(instance.imei2) }
+    var androidId by remember(instance) { mutableStateOf(instance.androidId) }
+    var ufsSerial by remember(instance) { mutableStateOf(instance.ufsSerial) }
+    var drmId by remember(instance) { mutableStateOf(instance.drmId) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.container_identity_title)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.container_identity_body, instance.identitySeed),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilledTonalButton(
+                    onClick = onRegenerateAll,
+                    enabled = !busy && !instance.running,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_regenerate_all))
+                }
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                OutlinedTextField(
+                    value = serial,
+                    onValueChange = { serial = it },
+                    label = { Text(stringResource(R.string.identity_field_serial)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = wifiMac,
+                    onValueChange = { wifiMac = it },
+                    label = { Text(stringResource(R.string.identity_field_wifi_mac)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = btMac,
+                    onValueChange = { btMac = it },
+                    label = { Text(stringResource(R.string.identity_field_bt_mac)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = imei,
+                    onValueChange = { imei = it },
+                    label = { Text(stringResource(R.string.identity_field_imei)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = imei2,
+                    onValueChange = { imei2 = it },
+                    label = { Text(stringResource(R.string.identity_field_imei2)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = androidId,
+                    onValueChange = { androidId = it },
+                    label = { Text(stringResource(R.string.identity_field_android_id)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = ufsSerial,
+                    onValueChange = { ufsSerial = it },
+                    label = { Text(stringResource(R.string.identity_field_ufs_serial)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = drmId,
+                    onValueChange = { drmId = it },
+                    label = { Text(stringResource(R.string.identity_field_drm_id)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(serial, wifiMac, btMac, imei, imei2, androidId, ufsSerial, drmId) },
+                enabled = !busy && !instance.running && serial.isNotBlank(),
+            ) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@Composable
 private fun ResizeContainerDialog(
     instance: ContainerInstance,
     onDismiss: () -> Unit,
@@ -876,6 +1070,7 @@ private fun ContainersTab(
     onThermalChange: (ThermalProfile) -> Unit,
     onReturnModeChange: (ReturnMode) -> Unit,
     onResizeClick: (ContainerInstance) -> Unit,
+    onIdentityClick: (ContainerInstance) -> Unit,
     onResetClick: (ContainerInstance) -> Unit,
     onDeleteClick: (ContainerInstance) -> Unit,
     onSmokeTest: () -> Unit,
@@ -982,9 +1177,15 @@ private fun ContainersTab(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         AssistChip(
-                            onClick = {},
+                            onClick = { if (!inst.running) onIdentityClick(inst) },
                             label = { Text(stringResource(R.string.container_serial_chip, inst.serial)) },
                         )
+                        if (inst.wifiMac.isNotBlank()) {
+                            AssistChip(
+                                onClick = { if (!inst.running) onIdentityClick(inst) },
+                                label = { Text("MAC: ${inst.wifiMac}") },
+                            )
+                        }
                         AssistChip(
                             onClick = {},
                             label = { Text(stringResource(R.string.container_oem_chip, inst.oem.uppercase())) },
@@ -996,10 +1197,20 @@ private fun ContainersTab(
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedButton(
+                            onClick = { onIdentityClick(inst) },
+                            enabled = !inst.running,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Badge, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_identity))
+                        }
                         OutlinedButton(
                             onClick = { onResizeClick(inst) },
                             enabled = !inst.running,

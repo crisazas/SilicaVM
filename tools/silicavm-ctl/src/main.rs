@@ -12,9 +12,10 @@ use cow::{
 };
 use firmware::{import_firmware_archive, ImportOptions};
 use model::{
-    derive_serial, now_epoch_secs, slugify_id, BaseImageMeta, BaseImageSummary, InstanceMeta,
-    InstanceSummary,
+    generate_unique_seed, now_epoch_secs, slugify_id, BaseImageMeta, BaseImageSummary,
+    InstanceMeta, InstanceSummary,
 };
+use security::{IdentityOverrides, SyntheticIdentity};
 use std::env;
 use std::fs;
 use std::io;
@@ -38,6 +39,12 @@ fn usage() {
            instances list [--json]\n\
            instances create --image <image_id> --name <label> [--id <id>] [--storage-gb 64]\n\
                             [--vcpus 8] [--thermal auto] [--strongbox emu-keybox] [--keybox <path>]\n\
+                            [--serial <sn>] [--wifi-mac <mac>] [--bt-mac <mac>] [--imei <15d>]\n\
+                            [--imei2 <15d>] [--android-id <16hex>] [--drm-id <32hex>]\n\
+           instances set-identity --id <instance_id> [--serial <sn>] [--ufs-serial <hex>]\n\
+                                  [--wifi-mac <mac>] [--bt-mac <mac>] [--imei <15d>]\n\
+                                  [--imei2 <15d>] [--android-id <16hex>] [--drm-id <32hex>]\n\
+           instances regenerate-identity --id <instance_id> [--seed <u64>]\n\
            instances resize --id <instance_id> --storage-gb <new_gb>\n\
            instances reset --id <instance_id>\n\
            instances delete --id <instance_id>\n\
@@ -83,7 +90,8 @@ fn load_all_instances(root: &Path) -> Vec<InstanceMeta> {
     for ent in rd.flatten() {
         let meta_path = ent.path().join("instance.json");
         if let Ok(raw) = fs::read_to_string(&meta_path) {
-            if let Ok(meta) = serde_json::from_str::<InstanceMeta>(&raw) {
+            if let Ok(mut meta) = serde_json::from_str::<InstanceMeta>(&raw) {
+                meta.hydrate_identity();
                 out.push(meta);
             }
         }
@@ -394,10 +402,17 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
         suffix += 1;
     }
 
-    // Unique deterministic identity seed never colliding with existing containers
-    let max_seed = existing.iter().map(|i| i.identity_seed).max().unwrap_or(0);
-    let identity_seed = max_seed + 1;
-    let serial = derive_serial(identity_seed, &img_meta.oem);
+    // Unique random hardware identity seed never colliding with existing containers
+    let used_seeds: Vec<u64> = existing.iter().map(|i| i.identity_seed).collect();
+    let identity_seed = flag_val(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or_else(|| generate_unique_seed(&used_seeds));
+    let overrides = parse_identity_overrides(args);
+    let ident = SyntheticIdentity::from_seed_with_overrides(identity_seed, &img_meta.oem, &overrides)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    ensure_no_identity_collision(&existing, "", &ident)?;
+    let serial = ident.serial_number.clone();
 
     let inst_dir = root.join("instances").join(&inst_id);
     fs::create_dir_all(&inst_dir)?;
@@ -421,6 +436,15 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
         storage_gb,
         identity_seed,
         serial: serial.clone(),
+        ufs_serial: ident.ufs_serial_hex,
+        wifi_mac: SyntheticIdentity::format_mac(ident.wifi_mac),
+        bt_mac: SyntheticIdentity::format_mac(ident.bt_mac),
+        imei: ident.imei,
+        imei2: ident.imei2,
+        android_id: ident.android_id,
+        drm_id: ident.drm_id,
+        panel_serial: ident.panel_serial_hex,
+        boot_id_uuid: ident.boot_id_uuid,
         vcpus,
         thermal_profile,
         strongbox_mode,
@@ -521,6 +545,145 @@ fn cmd_instances_delete(root: &Path, args: &[String]) -> io::Result<()> {
     }
     fs::remove_dir_all(&inst_dir)?;
     println!("[OK] Deleted container '{id}' (shared base image untouched)");
+    Ok(())
+}
+
+fn parse_identity_overrides(args: &[String]) -> IdentityOverrides {
+    IdentityOverrides {
+        serial_number: flag_val(args, "--serial"),
+        ufs_serial_hex: flag_val(args, "--ufs-serial"),
+        wifi_mac: flag_val(args, "--wifi-mac"),
+        bt_mac: flag_val(args, "--bt-mac"),
+        imei: flag_val(args, "--imei"),
+        imei2: flag_val(args, "--imei2"),
+        android_id: flag_val(args, "--android-id"),
+        drm_id: flag_val(args, "--drm-id"),
+        panel_serial_hex: flag_val(args, "--panel-serial"),
+        boot_id_uuid: flag_val(args, "--boot-id"),
+    }
+}
+
+fn ensure_no_identity_collision(
+    existing: &[InstanceMeta],
+    self_id: &str,
+    ident: &SyntheticIdentity,
+) -> io::Result<()> {
+    let wifi_str = SyntheticIdentity::format_mac(ident.wifi_mac);
+    let bt_str = SyntheticIdentity::format_mac(ident.bt_mac);
+    for other in existing {
+        if other.id == self_id {
+            continue;
+        }
+        if other.serial.eq_ignore_ascii_case(&ident.serial_number) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("serial '{}' is already used by container '{}'", ident.serial_number, other.id),
+            ));
+        }
+        if !other.wifi_mac.is_empty() && other.wifi_mac.eq_ignore_ascii_case(&wifi_str) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Wi-Fi MAC '{wifi_str}' is already used by container '{}'", other.id),
+            ));
+        }
+        if !other.bt_mac.is_empty() && other.bt_mac.eq_ignore_ascii_case(&bt_str) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Bluetooth MAC '{bt_str}' is already used by container '{}'", other.id),
+            ));
+        }
+        if !other.imei.is_empty() && other.imei == ident.imei {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("IMEI '{}' is already used by container '{}'", ident.imei, other.id),
+            ));
+        }
+        if !other.android_id.is_empty() && other.android_id.eq_ignore_ascii_case(&ident.android_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Android ID '{}' is already used by container '{}'", ident.android_id, other.id),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_instances_set_identity(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    if running_instance_id(root).as_deref() == Some(id.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot change identity of container '{id}' while it is running"),
+        ));
+    }
+    let inst_dir = root.join("instances").join(&id);
+    let meta_path = inst_dir.join("instance.json");
+    let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
+        .map_err(io::Error::other)?;
+    let overrides = parse_identity_overrides(args);
+    meta.apply_overrides(&overrides)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    let validated = SyntheticIdentity::from_seed_with_overrides(
+        meta.identity_seed,
+        &meta.oem,
+        &IdentityOverrides {
+            serial_number: Some(meta.serial.clone()),
+            ufs_serial_hex: Some(meta.ufs_serial.clone()),
+            wifi_mac: Some(meta.wifi_mac.clone()),
+            bt_mac: Some(meta.bt_mac.clone()),
+            imei: Some(meta.imei.clone()),
+            imei2: Some(meta.imei2.clone()),
+            android_id: Some(meta.android_id.clone()),
+            drm_id: Some(meta.drm_id.clone()),
+            panel_serial_hex: Some(meta.panel_serial.clone()),
+            boot_id_uuid: Some(meta.boot_id_uuid.clone()),
+        },
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+
+    let existing = load_all_instances(root);
+    ensure_no_identity_collision(&existing, &id, &validated)?;
+
+    fs::write(&meta_path, serde_json::to_string_pretty(&meta).map_err(io::Error::other)?)?;
+    println!(
+        "[OK] Updated identity for container '{}' (serial={}, wifi_mac={}, bt_mac={}, imei={}, android_id={})",
+        id, meta.serial, meta.wifi_mac, meta.bt_mac, meta.imei, meta.android_id
+    );
+    Ok(())
+}
+
+fn cmd_instances_regenerate_identity(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    if running_instance_id(root).as_deref() == Some(id.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot regenerate identity of container '{id}' while it is running"),
+        ));
+    }
+    let inst_dir = root.join("instances").join(&id);
+    let meta_path = inst_dir.join("instance.json");
+    let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
+        .map_err(io::Error::other)?;
+    let existing = load_all_instances(root);
+    let mut used_seeds: Vec<u64> = existing.iter().map(|i| i.identity_seed).collect();
+    used_seeds.push(meta.identity_seed);
+
+    let new_seed = flag_val(args, "--seed")
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or_else(|| generate_unique_seed(&used_seeds));
+    meta.apply_seed(new_seed);
+    let ident = SyntheticIdentity::from_seed(new_seed, &meta.oem);
+    ensure_no_identity_collision(&existing, &id, &ident)?;
+
+    fs::write(&meta_path, serde_json::to_string_pretty(&meta).map_err(io::Error::other)?)?;
+    println!(
+        "[OK] Regenerated identity for container '{}' (seed={}, serial={}, wifi_mac={}, bt_mac={}, imei={}, android_id={})",
+        id, meta.identity_seed, meta.serial, meta.wifi_mac, meta.bt_mac, meta.imei, meta.android_id
+    );
     Ok(())
 }
 
@@ -650,6 +813,8 @@ fn main() {
         ("images", "delete") => cmd_images_delete(&root, rest),
         ("instances", "list") => cmd_instances_list(&root, has_flag(rest, "--json")),
         ("instances", "create") => cmd_instances_create(&root, rest),
+        ("instances", "set-identity") => cmd_instances_set_identity(&root, rest),
+        ("instances", "regenerate-identity") => cmd_instances_regenerate_identity(&root, rest),
         ("instances", "resize") => cmd_instances_resize(&root, rest),
         ("instances", "reset") => cmd_instances_reset(&root, rest),
         ("instances", "delete") => cmd_instances_delete(&root, rest),
