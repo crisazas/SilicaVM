@@ -378,15 +378,14 @@ fn build_combined_initrd_bootconfig(
     bootconfig: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(vendor_ramdisk.len() + init_boot_ramdisk.len() + bootconfig.len() + 32);
+    // Concatenate vendor_ramdisk and init_boot_ramdisk directly with ZERO intermediate
+    // padding so concatenated LZ4 legacy ramdisks decompress cleanly in Linux initramfs.
     out.extend_from_slice(vendor_ramdisk);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
     out.extend_from_slice(init_boot_ramdisk);
-    while out.len() % 4 != 0 {
-        out.push(0);
-    }
     if !bootconfig.is_empty() {
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
         let mut bc = bootconfig.to_vec();
         if !bc.ends_with(b"\n") {
             bc.push(b'\n');
@@ -924,6 +923,9 @@ mod tests {
 
     #[test]
     fn bootconfig_trailer_always_includes_nul_and_valid_checksum() {
+        // Verify zero intermediate padding between unaligned vendor & init_boot ramdisks
+        let img0 = build_combined_initrd_bootconfig(b"VE", b"IN", b"a=1\n");
+        assert_eq!(&img0[0..4], b"VEIN", "must not insert NULs between ramdisks");
         // Test both 4-byte-aligned and non-aligned inputs so >= 1 NUL is always appended
         for raw in [b"a=1\n".as_slice(), b"ab=1\n".as_slice(), b"abc=1".as_slice()] {
             let img = build_combined_initrd_bootconfig(b"VEND", b"INIT", raw);

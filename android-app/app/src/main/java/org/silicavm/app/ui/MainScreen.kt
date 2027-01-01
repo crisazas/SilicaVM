@@ -216,7 +216,7 @@ fun MainScreen() {
 
     var vcpus by remember { mutableIntStateOf(8) }
     var thermal by remember { mutableStateOf(ThermalProfile.AUTO) }
-    var returnMode by remember { mutableStateOf(ReturnMode.FAST) }
+    var returnMode by remember { mutableStateOf(ReturnMode.REBOOT) }
     var lastConsoleOutput by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
 
