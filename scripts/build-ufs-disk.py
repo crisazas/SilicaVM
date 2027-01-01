@@ -42,7 +42,7 @@ DEFAULT_PARTITIONS: list[tuple[str, str | None, int]] = [
     ("persist", "persist.img", 32),
     ("modem_a", "modem.img", 256),
     ("dsp_a", "dsp.img", 64),
-    ("bluetooth_a", "bluetooth.img", 8),
+    ("bluetooth_a", "bluetooth.img", 64),
     ("qmcs", None, 30),
     ("spunvm", None, 32),
     ("super", "super.img", 6144),

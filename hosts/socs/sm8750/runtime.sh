@@ -951,7 +951,7 @@ stop_vm_processes_only() {
       rm -f "${pf}"
     fi
   done
-  rm -f "${LOGS_DIR}"/*-console.in 2>/dev/null || true
+  rm -f "${LOGS_DIR}"/*-console.in "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
 }
 
 cmd_stop() {
@@ -1118,7 +1118,7 @@ cmd_console_exec() {
 }
 
 cmd_start() {
-  local instance_id="" guest_id="" vcpus="" thermal="" switch_mode="full" return_mode="reboot" bringup_console=0 bringup_logcat=0 mem_override=""
+  local instance_id="" guest_id="" vcpus="" thermal="" switch_mode="full" return_mode="reboot" return_mode_explicit=0 bringup_console=0 bringup_logcat=0 mem_override=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --instance) instance_id="$2"; shift 2 ;;
@@ -1126,13 +1126,16 @@ cmd_start() {
       --cpus) vcpus="$2"; shift 2 ;;
       --thermal) thermal="$2"; shift 2 ;;
       --mode) switch_mode="$2"; shift 2 ;;
-      --return-mode) return_mode="$2"; shift 2 ;;
+      --return-mode) return_mode="$2"; return_mode_explicit=1; shift 2 ;;
       --mem) mem_override="$2"; shift 2 ;;
       --bringup-console) bringup_console=1; shift ;;
       --bringup-logcat) bringup_console=1; bringup_logcat=1; shift ;;
       *) echo "[ERROR] Unknown start option: $1" >&2; exit 2 ;;
     esac
   done
+  if [ "${bringup_console}" = "1" ] && [ "${return_mode_explicit}" = "0" ]; then
+    return_mode="fast"
+  fi
 
   local run_label="" kernel_img="" dtb_img="" initrd_img="" ufs_lun0="" ufs_overlay="" avb_cmdline_file=""
   local oem="sony" platform="qcom-sm8750" seed="1" serial="" keybox=""
@@ -1217,7 +1220,81 @@ cmd_start() {
     # Ignore HUP/PIPE because stopping One UI / zygote terminates the launching Android app
     # and closes its stdout pipe; runtime.sh must finish harvesting RAM and launching crosvm.
     trap '' HUP PIPE
+    # Snapshot the host's currently connected Wi-Fi SSID BEFORE stopping One UI so we can
+    # keep host wlan0 associated with real Internet uplink while One UI WifiService is stopped.
+    local host_active_ssid=""
+    if [ -x /vendor/bin/wpa_cli ]; then
+      host_active_ssid="$(/vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 status 2>/dev/null | sed -n 's/^ssid=//p' | head -n 1 || true)"
+    fi
+    if [ -z "${host_active_ssid}" ] && command -v iw >/dev/null 2>&1; then
+      host_active_ssid="$(iw dev wlan0 link 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p' | head -n 1 || true)"
+    fi
     harvest_max_ram_full "${thermal}"
+    # Ensure host wpa_supplicant is running on wlan0 BEFORE launching crosvm so crosvm
+    # never forks/execs while Gunyah vCPUs are active, and auto-reassociate host wlan0
+    # to the previously connected Wi-Fi network for continuous Internet uplink.
+    if [ -x /vendor/bin/hw/wpa_supplicant ]; then
+      ip link set wlan0 up 2>/dev/null || true
+      mkdir -p /data/vendor/wifi/wpa/sockets 2>/dev/null || true
+      if ! pgrep -x wpa_supplicant >/dev/null 2>&1; then
+        rm -f /data/vendor/wifi/wpa/sockets/wlan0 2>/dev/null || true
+        rm -f "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
+        if [ -n "${host_active_ssid}" ] && [ -r /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml ]; then
+          awk -v target="${host_active_ssid}" '
+            function unesc(s) {
+              gsub(/&quot;/, "\"", s); gsub(/&amp;/, "\\&", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); return s
+            }
+            /<WifiConfiguration>/ { in_cfg=1; ssid=""; psk=""; cfgkey="" }
+            in_cfg && /name="SSID"/ {
+              s=$0; sub(/.*<string name="SSID">/, "", s); sub(/<\/string>.*/, "", s)
+              s=unesc(s); gsub(/^"|"$/, "", s); ssid=s
+            }
+            in_cfg && /name="ConfigKey"/ {
+              k=$0; sub(/.*<string name="ConfigKey">/, "", k); sub(/<\/string>.*/, "", k)
+              cfgkey=unesc(k)
+            }
+            in_cfg && /name="PreSharedKey"/ {
+              p=$0; sub(/.*<string name="PreSharedKey">/, "", p); sub(/<\/string>.*/, "", p)
+              p=unesc(p); gsub(/^"|"$/, "", p); psk=p
+            }
+            /<\/WifiConfiguration>/ {
+              if (in_cfg && ssid == target) {
+                print "ctrl_interface=DIR=/data/vendor/wifi/wpa/sockets GROUP=wifi"
+                print "update_config=0"
+                print "network={"
+                printf "    ssid=\"%s\"\n", ssid
+                if (psk != "") {
+                  if (cfgkey ~ /SAE/) {
+                    print "    key_mgmt=SAE"
+                    print "    ieee80211w=2"
+                  } else {
+                    print "    key_mgmt=WPA-PSK"
+                    print "    ieee80211w=0"
+                  }
+                  printf "    psk=\"%s\"\n", psk
+                } else {
+                  print "    key_mgmt=NONE"
+                }
+                print "}"
+                exit 0
+              }
+              in_cfg=0
+            }
+          ' /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml > "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
+        fi
+        if [ ! -s "${STAGE_DIR}/wpa_host.conf" ]; then
+          printf 'ctrl_interface=DIR=/data/vendor/wifi/wpa/sockets GROUP=wifi\nupdate_config=0\n' > "${STAGE_DIR}/wpa_host.conf"
+        fi
+        chown wifi:wifi "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
+        chmod 600 "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
+        /vendor/bin/hw/wpa_supplicant -i wlan0 -c "${STAGE_DIR}/wpa_host.conf" -D nl80211 -B >/dev/null 2>&1 || true
+      fi
+      (
+        sleep 1
+        /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 select_network 0 >/dev/null 2>&1 || true
+        /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 scan >/dev/null 2>&1 || true
+      ) &
+    fi
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-1}"
   else
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-0}"
@@ -1263,8 +1340,10 @@ cmd_start() {
   if [ -n "${boot_id_uuid}" ]; then export SILICAVM_BOOT_ID="${boot_id_uuid}"; else unset SILICAVM_BOOT_ID 2>/dev/null || true; fi
   if [ -n "${keybox}" ] && [ -f "${keybox}" ]; then
     export SILICAVM_KEYBOX="${keybox}"
+    export SILICAVM_KEYBOX_PATH="${keybox}"
   else
     unset SILICAVM_KEYBOX 2>/dev/null || true
+    unset SILICAVM_KEYBOX_PATH 2>/dev/null || true
   fi
 
   if [ -f "${dtb_img}" ]; then
@@ -1287,7 +1366,22 @@ cmd_start() {
   [ -n "${soc_sku}" ] && extra_params="${extra_params} androidboot.product.vendor.sku=${soc_sku}"
   [ -n "${hw_sku}" ] && extra_params="${extra_params} androidboot.hardware.sku=${hw_sku}"
   if [ -f "${avb_cmdline_file}" ]; then
-    extra_params="${extra_params} $(cat "${avb_cmdline_file}")"
+    local avb_line
+    avb_line="$(cat "${avb_cmdline_file}")"
+    extra_params="${extra_params} ${avb_line}"
+    local vbmeta_digest=""
+    for tok in ${avb_line}; do
+      case "${tok}" in
+        androidboot.vbmeta.digest=*) vbmeta_digest="${tok#androidboot.vbmeta.digest=}" ;;
+      esac
+    done
+    if [ -n "${vbmeta_digest}" ]; then
+      export SILICAVM_VBMETA_DIGEST="${vbmeta_digest}"
+    else
+      unset SILICAVM_VBMETA_DIGEST 2>/dev/null || true
+    fi
+  else
+    unset SILICAVM_VBMETA_DIGEST 2>/dev/null || true
   fi
 
   set -- \

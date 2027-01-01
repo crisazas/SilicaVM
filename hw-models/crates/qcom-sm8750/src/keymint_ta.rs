@@ -629,10 +629,16 @@ impl KeyMintConfig {
             }
         }
 
-        // Load local keybox.xml if configured (SILICAVM_KEYBOX_PATH or SILICAVM_KEYBOX_DIR/keybox.xml)
+        // Load local keybox.xml if configured (SILICAVM_KEYBOX_PATH, SILICAVM_KEYBOX,
+        // or SILICAVM_KEYBOX_DIR/keybox.xml)
         let keybox_path = std::env::var("SILICAVM_KEYBOX_PATH")
             .ok()
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("SILICAVM_KEYBOX")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .or_else(|| {
                 std::env::var("SILICAVM_KEYBOX_DIR")
                     .ok()

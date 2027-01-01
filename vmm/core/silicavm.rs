@@ -103,6 +103,25 @@ use qcom_sm8750::Sm8750TcsrMutex;
 use qcom_sm8750::Sm8750ThermalStub;
 use qcom_sm8750::Sm8750UfsIceStub;
 use qcom_sm8750::Sm8750UfsPhyStub;
+use qcom_sm8750::Sm8750WlanPeach;
+use qcom_sm8750::WlanMmioRegion;
+use qcom_sm8750::SM8750_PCIE0_BAR0_BASE;
+use qcom_sm8750::SM8750_PCIE0_BAR0_SIZE;
+use qcom_sm8750::SM8750_PCIE0_CONF_BASE;
+use qcom_sm8750::SM8750_PCIE0_CONF_SIZE;
+use qcom_sm8750::SM8750_PCIE0_DMCORE_BASE;
+use qcom_sm8750::SM8750_PCIE0_DMCORE_SIZE;
+use qcom_sm8750::SM8750_PCIE0_IATU_BASE;
+use qcom_sm8750::SM8750_PCIE0_IATU_SIZE;
+use qcom_sm8750::SM8750_PCIE0_MSI_VECTORS;
+use qcom_sm8750::SM8750_PCIE0_PARF_BASE;
+use qcom_sm8750::SM8750_PCIE0_PARF_SIZE;
+use qcom_sm8750::SM8750_PCIE0_PHY_BASE;
+use qcom_sm8750::SM8750_PCIE0_PHY_SIZE;
+use qcom_sm8750::SM8750_PCIE0_CRM_BASE;
+use qcom_sm8750::SM8750_PCIE0_CRM_SIZE;
+use qcom_sm8750::SM8750_PCIE0_SM_BASE;
+use qcom_sm8750::SM8750_PCIE0_SM_SIZE;
 use qcom_sm8750::GENI_SMC_MAILBOX_OFFSET;
 use qcom_sm8750::SM8750_APPS_SMMU_BASE;
 use qcom_sm8750::SM8750_APPS_SMMU_SIZE;
@@ -169,6 +188,40 @@ static ALLOCATED_I2C0_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_IPCC_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_XHCI_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
 static ALLOCATED_BT_UART_SPI: AtomicU32 = AtomicU32::new(u32::MAX);
+static ALLOCATED_PCIE0_MSI_SPIS: [AtomicU32; SM8750_PCIE0_MSI_VECTORS] = [
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+    AtomicU32::new(u32::MAX),
+];
 static SMC_BRIDGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Default ARM64 GKI 6.6 (39-bit VA) `FIX_EARLYCON_MEM_BASE` constant virtual address.
@@ -1417,6 +1470,7 @@ struct IpccGlinkAdapter {
     ipcc: Sm8750Ipcc,
     hub: GlinkQrtrSensorHub,
     mem: GuestMemory,
+    apps_smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
     irq_evt: IrqLevelEvent,
     host_sensors: Option<HostSensorBridge>,
     host_audio: Option<HostAudioBridge>,
@@ -1427,11 +1481,17 @@ struct IpccGlinkAdapter {
 }
 
 impl IpccGlinkAdapter {
-    fn new(ipcc: Sm8750Ipcc, mem: GuestMemory, irq_evt: IrqLevelEvent) -> Self {
+    fn new(
+        ipcc: Sm8750Ipcc,
+        mem: GuestMemory,
+        apps_smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
+        irq_evt: IrqLevelEvent,
+    ) -> Self {
         Self {
             ipcc,
             hub: GlinkQrtrSensorHub::new(),
             mem,
+            apps_smmu,
             irq_evt,
             host_sensors: None,
             host_audio: None,
@@ -1439,6 +1499,64 @@ impl IpccGlinkAdapter {
             sensor_sample_log_counts: std::collections::HashMap::new(),
             audio_log_budget: 16,
             log_budget: 24,
+        }
+    }
+
+    /// Translate an AudioReach DMA-BUF IOVA (`apps-smmu` SID `0x1000`) page-by-page into
+    /// real guest physical RAM (handling both >4 GiB pages and scattered non-contiguous
+    /// system-heap allocations with zero `swiotlb` bounce).
+    fn read_audio_iova_buf(
+        mem: &GuestMemory,
+        apps_smmu: &Arc<std::sync::Mutex<SmmuSharedState>>,
+        iova_base: u64,
+        dst: &mut [u8],
+    ) -> Option<u64> {
+        const AUDIO_ION_SID: u16 = 0x1000;
+        let mut first_pa = None;
+        let mut off = 0usize;
+        while off < dst.len() {
+            let cur_iova = iova_base.wrapping_add(off as u64);
+            let page_off = (cur_iova as usize) & 0xfff;
+            let chunk = (4096 - page_off).min(dst.len() - off);
+            let pa = apps_smmu
+                .lock()
+                .ok()
+                .and_then(|st| {
+                    st.translate_iova_for_sid(AUDIO_ION_SID, cur_iova, |p| read_guest_u64(mem, p))
+                        .map(|(_, pa)| pa)
+                })
+                .unwrap_or(cur_iova);
+            if first_pa.is_none() {
+                first_pa = Some(pa);
+            }
+            let _ = mem.read_exact_at_addr(&mut dst[off..off + chunk], GuestAddress(pa));
+            off += chunk;
+        }
+        first_pa
+    }
+
+    fn write_audio_iova_buf(
+        mem: &GuestMemory,
+        apps_smmu: &Arc<std::sync::Mutex<SmmuSharedState>>,
+        iova_base: u64,
+        src: &[u8],
+    ) {
+        const AUDIO_ION_SID: u16 = 0x1000;
+        let mut off = 0usize;
+        while off < src.len() {
+            let cur_iova = iova_base.wrapping_add(off as u64);
+            let page_off = (cur_iova as usize) & 0xfff;
+            let chunk = (4096 - page_off).min(src.len() - off);
+            let pa = apps_smmu
+                .lock()
+                .ok()
+                .and_then(|st| {
+                    st.translate_iova_for_sid(AUDIO_ION_SID, cur_iova, |p| read_guest_u64(mem, p))
+                        .map(|(_, pa)| pa)
+                })
+                .unwrap_or(cur_iova);
+            let _ = mem.write_all_at_addr(&src[off..off + chunk], GuestAddress(pa));
+            off += chunk;
         }
     }
 
@@ -1526,6 +1644,73 @@ impl IpccGlinkAdapter {
     }
 }
 
+/// Convert Qualcomm AudioReach PCM (`S16_LE`, `S24_3LE`, `S24_LE` in 32-bit, `S32_LE`)
+/// to host `S16_LE` with Q13 master volume scaling, silencing compressed offload frames.
+fn normalize_audio_to_s16le(
+    raw: &[u8],
+    bits_per_sample: u16,
+    q_factor: u16,
+    alignment: u16,
+    is_compressed: bool,
+    gain_q13: u16,
+    muted: bool,
+) -> Vec<u8> {
+    let apply_gain = |s: i16| -> i16 {
+        if muted || gain_q13 == 0 {
+            0
+        } else if gain_q13 >= 0x2000 {
+            s
+        } else {
+            ((i32::from(s) * i32::from(gain_q13)) >> 13) as i16
+        }
+    };
+
+    if is_compressed {
+        let samples = (raw.len() / 2).max(1);
+        return vec![0u8; samples * 2];
+    }
+
+    match bits_per_sample {
+        32 => {
+            let shift: u32 = if alignment == 2 || q_factor >= 28 {
+                16
+            } else if q_factor >= 25 {
+                12
+            } else if q_factor >= 20 {
+                8
+            } else {
+                16
+            };
+            let mut out = Vec::with_capacity((raw.len() / 4) * 2);
+            for c in raw.chunks_exact(4) {
+                let s32 = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let s16 = (s32 >> shift).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                out.extend_from_slice(&apply_gain(s16).to_le_bytes());
+            }
+            out
+        }
+        24 => {
+            let mut out = Vec::with_capacity((raw.len() / 3) * 2);
+            for c in raw.chunks_exact(3) {
+                let s16 = i16::from_le_bytes([c[1], c[2]]);
+                out.extend_from_slice(&apply_gain(s16).to_le_bytes());
+            }
+            out
+        }
+        _ => {
+            if !muted && gain_q13 >= 0x2000 {
+                return raw.to_vec();
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for c in raw.chunks_exact(2) {
+                let s16 = i16::from_le_bytes([c[0], c[1]]);
+                out.extend_from_slice(&apply_gain(s16).to_le_bytes());
+            }
+            out
+        }
+    }
+}
+
 impl BusDevice for IpccGlinkAdapter {
     fn device_id(&self) -> DeviceId {
         CrosvmDeviceId::MbiFrame.into()
@@ -1569,6 +1754,21 @@ impl BusDevice for IpccGlinkAdapter {
                 }
                 for ev in self.hub.take_audio_events() {
                     match ev {
+                        GprAudioEvent::SetCfgOutOfBand {
+                            dst_port,
+                            guest_pa,
+                            payload_size,
+                        } => {
+                            let len = (payload_size as usize).min(65536);
+                            let mut cfg = vec![0u8; len];
+                            let _ = Self::read_audio_iova_buf(
+                                &self.mem,
+                                &self.apps_smmu,
+                                guest_pa,
+                                &mut cfg,
+                            );
+                            let _ = self.hub.apply_audio_set_cfg(dst_port, &cfg);
+                        }
                         GprAudioEvent::WriteBuffer {
                             src_domain,
                             dst_domain,
@@ -1586,12 +1786,35 @@ impl BusDevice for IpccGlinkAdapter {
                             sample_rate,
                             channels,
                             bits,
+                            bits_per_sample,
+                            q_factor,
+                            alignment,
+                            is_compressed,
+                            gain_q13,
+                            muted,
                         } => {
                             let len = (data_size as usize).min(65536);
-                            let mut pcm = vec![0u8; len];
-                            let _ = self
-                                .mem
-                                .read_exact_at_addr(&mut pcm, GuestAddress(guest_pa));
+                            let mut raw = vec![0u8; len];
+                            let resolved_pa = Self::read_audio_iova_buf(
+                                &self.mem,
+                                &self.apps_smmu,
+                                guest_pa,
+                                &mut raw,
+                            )
+                            .unwrap_or(guest_pa);
+                            // Normalize 24-bit packed (`S24_3LE`), 24-in-32 (`S24_LE`), and
+                            // 32-bit (`S32_LE`) media streams cleanly to `S16_LE`, apply guest
+                            // DSP master gain/mute, and silence any compressed offload buffers
+                            // so music never bursts into full-scale static.
+                            let pcm = normalize_audio_to_s16le(
+                                &raw,
+                                bits_per_sample,
+                                q_factor,
+                                alignment,
+                                is_compressed,
+                                gain_q13,
+                                muted,
+                            );
                             if self.audio_log_budget > 0 {
                                 self.audio_log_budget -= 1;
                                 let peak: i32 = pcm
@@ -1600,14 +1823,20 @@ impl BusDevice for IpccGlinkAdapter {
                                     .max()
                                     .unwrap_or(0);
                                 base::info!(
-                                    "[silicavm-audio] GPR WR_BUF h={} pa={:#x} len={} peak={} {}Hz {}ch {}b tok={:#x}",
+                                    "[silicavm-audio] GPR WR_BUF h={} iova={:#x} pa={:#x} len={}->{} peak={} {}Hz {}ch {}b/bps={} q={} comp={} gain={:#x} tok={:#x}",
                                     data_handle,
                                     guest_pa,
+                                    resolved_pa,
                                     len,
+                                    pcm.len(),
                                     peak,
                                     sample_rate,
                                     channels,
                                     bits,
+                                    bits_per_sample,
+                                    q_factor,
+                                    is_compressed,
+                                    gain_q13,
                                     token
                                 );
                             }
@@ -1631,7 +1860,7 @@ impl BusDevice for IpccGlinkAdapter {
                                 audio.submit_playback(PlaybackSubmission {
                                     rate: sample_rate,
                                     channels,
-                                    bits,
+                                    bits: 16,
                                     pcm,
                                     on_done: Box::new(move || {
                                         if let Some(arc) = weak_c.upgrade() {
@@ -1680,14 +1909,14 @@ impl BusDevice for IpccGlinkAdapter {
                             {
                                 let weak_c = Weak::clone(weak);
                                 let mem_c = self.mem.clone();
+                                let smmu_c = Arc::clone(&self.apps_smmu);
                                 audio.submit_capture(CaptureRequest {
                                     rate: sample_rate,
                                     channels,
                                     bits,
                                     len,
                                     on_done: Box::new(move |pcm| {
-                                        let _ = mem_c
-                                            .write_all_at_addr(&pcm, GuestAddress(guest_pa));
+                                        Self::write_audio_iova_buf(&mem_c, &smmu_c, guest_pa, &pcm);
                                         let rsp = build_gpr_rd_done_v2(
                                             dst_domain,
                                             src_domain,
@@ -1805,8 +2034,8 @@ impl XhciNetAdapter {
         }
     }
 
-    fn sync_irq(&mut self, asserted: bool) {
-        if asserted && !self.last_irq {
+    fn sync_irq(&mut self, asserted: bool, force_retrigger: bool) {
+        if asserted && (!self.last_irq || force_retrigger) {
             let _ = self.irq_evt.trigger();
         }
         self.last_irq = asserted;
@@ -1819,8 +2048,9 @@ impl XhciNetAdapter {
             &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
             &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
         );
-        self.sync_irq(asserted);
-        self.xhci.total_tx_frames > prev_tx
+        let moved = self.xhci.total_tx_frames > prev_tx;
+        self.sync_irq(asserted, moved);
+        moved
     }
 }
 
@@ -1849,9 +2079,9 @@ impl BusDevice for XhciNetAdapter {
                 &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
                 &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
             );
-            self.sync_irq(asserted);
+            self.sync_irq(asserted, true);
         } else {
-            self.sync_irq(self.xhci.irq_asserted());
+            self.sync_irq(self.xhci.irq_asserted(), false);
         }
     }
 }
@@ -1878,6 +2108,7 @@ struct BtGeniUartAdapter {
     mem: GuestMemory,
     irq_evt: IrqLevelEvent,
     last_irq: bool,
+    log_budget: u32,
 }
 
 impl BtGeniUartAdapter {
@@ -1887,11 +2118,12 @@ impl BtGeniUartAdapter {
             mem,
             irq_evt,
             last_irq: false,
+            log_budget: 24,
         }
     }
 
-    fn sync_irq(&mut self, asserted: bool) {
-        if asserted && !self.last_irq {
+    fn sync_irq(&mut self, asserted: bool, force_retrigger: bool) {
+        if asserted && (!self.last_irq || force_retrigger) {
             let _ = self.irq_evt.trigger();
         }
         self.last_irq = asserted;
@@ -1911,23 +2143,185 @@ impl BusDevice for BtGeniUartAdapter {
         let width = width_from_len(data.len());
         let val = self.uart.read(info.offset, width);
         write_le_value(val, data);
-        self.sync_irq(self.uart.irq_asserted());
+        self.sync_irq(self.uart.irq_asserted(), false);
     }
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
         let width = width_from_len(data.len());
         let val = read_le_value(data);
+        let prev_cmds = self.uart.hci().total_hci_cmds;
+        let prev_tx = self.uart.hci().total_tx_bytes;
+        let prev_rx = self.uart.total_rx_bytes;
         self.uart.write(info.offset, width, val);
         let mem = &self.mem;
         let asserted = self.uart.pump(
             &|pa, dst| mem.read_exact_at_addr(dst, GuestAddress(pa)).is_ok(),
             &|pa, src| mem.write_all_at_addr(src, GuestAddress(pa)).is_ok(),
         );
-        self.sync_irq(asserted);
+        let got_cmd = self.uart.hci().total_hci_cmds > prev_cmds;
+        let got_tx = self.uart.hci().total_tx_bytes > prev_tx;
+        let got_rx = self.uart.total_rx_bytes > prev_rx;
+        let is_xfer_reg = matches!(
+            info.offset,
+            0x0258 | 0x0600 | 0x0630 | 0x0700 | 0x0c30..=0x0c58 | 0x0d30..=0x0d58
+        );
+        let is_bt_fw_chunk = self.uart.hci().last_hci_opcode == 0xfc00
+            && matches!(self.uart.hci().last_hci_sub, 0x01 | 0x1e);
+        if (!is_bt_fw_chunk && (got_cmd || got_tx || got_rx))
+            || (is_xfer_reg && self.log_budget > 0)
+        {
+            if !got_cmd && !got_tx && !got_rx && self.log_budget > 0 {
+                self.log_budget -= 1;
+            }
+            base::info!(
+                "[silicavm-bt] W off={:#x} val={:#x} tx=({}:{:02x?}) rx=({}:{:02x?}) cmds={} op={:#06x} sub={:#04x} irq={}",
+                info.offset,
+                val,
+                self.uart.hci().last_tx_len,
+                &self.uart.hci().last_tx_head[..self.uart.hci().last_tx_len.min(8)],
+                self.uart.last_rx_len,
+                &self.uart.last_rx_head[..self.uart.last_rx_len.min(16)],
+                self.uart.hci().total_hci_cmds,
+                self.uart.hci().last_hci_opcode,
+                self.uart.hci().last_hci_sub,
+                asserted
+            );
+        }
+        self.sync_irq(
+            asserted,
+            got_cmd
+                || got_tx
+                || got_rx
+                || matches!(
+                    info.offset,
+                    0x0604 | 0x0634 | 0x0c3c | 0x0c58 | 0x0d3c | 0x0d58
+                ),
+        );
     }
 }
 
 impl Suspendable for BtGeniUartAdapter {
+    fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
+        AnySnapshot::to_any(())
+    }
+    fn restore(&mut self, _data: AnySnapshot) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn sleep(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn wake(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Shared MMIO window adapter for SM8750 PCIe0 Root Complex + WCN7851 Endpoint.
+struct WlanPeachWindowAdapter {
+    label: &'static str,
+    region: WlanMmioRegion,
+    dev: Arc<Mutex<Sm8750WlanPeach>>,
+    mem: GuestMemory,
+    msi_evts: Arc<Vec<IrqEdgeEvent>>,
+    log_budget: u32,
+}
+
+impl WlanPeachWindowAdapter {
+    fn new(
+        label: &'static str,
+        region: WlanMmioRegion,
+        dev: Arc<Mutex<Sm8750WlanPeach>>,
+        mem: GuestMemory,
+        msi_evts: Arc<Vec<IrqEdgeEvent>>,
+        log_budget: u32,
+    ) -> Self {
+        Self {
+            label,
+            region,
+            dev,
+            mem,
+            msi_evts,
+            log_budget,
+        }
+    }
+
+    fn flush_msis(&self, mask: u32) {
+        if mask == 0 {
+            return;
+        }
+        for vec_idx in 0..self.msi_evts.len() {
+            if (mask & (1u32 << vec_idx)) != 0 {
+                if let Err(e) = self.msi_evts[vec_idx].trigger() {
+                    base::warn!("[silicavm-wlan] MSI vec {vec_idx} trigger failed: {e}");
+                }
+            }
+        }
+    }
+}
+
+impl BusDevice for WlanPeachWindowAdapter {
+    fn device_id(&self) -> DeviceId {
+        CrosvmDeviceId::MbiFrame.into()
+    }
+
+    fn debug_label(&self) -> String {
+        self.label.to_owned()
+    }
+
+    fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
+        let width = width_from_len(data.len());
+        let (val, msi_mask) = {
+            let mut dev = self.dev.lock();
+            let v = dev.read(self.region, info.offset, width);
+            let m = dev.take_pending_msi_mask();
+            (v, m)
+        };
+        if self.log_budget > 0 {
+            self.log_budget -= 1;
+            base::info!(
+                "[silicavm-wlan] R {} off={:#x} len={} -> {:#x}",
+                self.label,
+                info.offset,
+                data.len(),
+                val
+            );
+        }
+        write_le_value(val, data);
+        self.flush_msis(msi_mask);
+    }
+
+    fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
+        let width = width_from_len(data.len());
+        let val = read_le_value(data);
+        let mem = self.mem.clone();
+        let read_mem = |gpa: u64, dst: &mut [u8]| -> bool {
+            mem.read_exact_at_addr(dst, GuestAddress(gpa)).is_ok()
+        };
+        let write_mem = |gpa: u64, src: &[u8]| -> bool {
+            mem.write_all_at_addr(src, GuestAddress(gpa)).is_ok()
+        };
+        let (msi_mask, traces) = {
+            let mut dev = self.dev.lock();
+            dev.write_with_dma(self.region, info.offset, width, val, &read_mem, &write_mem);
+            (dev.take_pending_msi_mask(), dev.drain_traces())
+        };
+        if self.log_budget > 0 {
+            self.log_budget -= 1;
+            base::info!(
+                "[silicavm-wlan] W {} off={:#x} len={} val={:#x}",
+                self.label,
+                info.offset,
+                data.len(),
+                val
+            );
+        }
+        for t in traces {
+            base::info!("[silicavm-wlan] {t}");
+        }
+        self.flush_msis(msi_mask);
+    }
+}
+
+impl Suspendable for WlanPeachWindowAdapter {
     fn snapshot(&mut self) -> anyhow::Result<AnySnapshot> {
         AnySnapshot::to_any(())
     }
@@ -2941,7 +3335,7 @@ pub fn register_platform_devices(
             let mdss = Sm8750MdssSde::new(SM8750_MDSS_BASE, SM8750_MDSS_SIZE);
             let mdss_range = mdss.mmio_range();
             let mdss_adapter =
-                MdssDisplayAdapter::new(mdss, mem.clone(), apps_smmu_state, Some(mdss_evt));
+                MdssDisplayAdapter::new(mdss, mem.clone(), Arc::clone(&apps_smmu_state), Some(mdss_evt));
             mmio_bus
                 .insert(
                     Arc::new(Mutex::new(mdss_adapter)),
@@ -3156,6 +3550,7 @@ pub fn register_platform_devices(
             let ipcc_adapter = Arc::new(Mutex::new(IpccGlinkAdapter::new(
                 ipcc,
                 mem.clone(),
+                Arc::clone(&apps_smmu_state),
                 ipcc_evt,
             )));
             if let Ok(mut slot) = shared_ipcc.lock() {
@@ -3229,6 +3624,9 @@ pub fn register_platform_devices(
 
             // Block 4B: Zero-VirtIO Bluetooth 5.4 HCI via SM8750 GENI HS-UART (`ttyHS0`)
             // + QCA WCN7850 (`peach`) H4/IBS controller exposing container's `bt_mac`.
+            // Stock `msm_geni_serial.ko` requests `IRQF_TRIGGER_HIGH` (4) in `devm_request_threaded_irq`,
+            // so register as a Gunyah level irqfd (`GH_IRQFD_LEVEL`) + FDT `IRQ_TYPE_LEVEL_HIGH` (4)
+            // to match `GICD_ICFGR` and prevent an EOI IRQ storm on CPU 0.
             let (bt_uart_spi, bt_uart_evt) =
                 allocate_level_spi(irq_chip, system_allocator, "sm8750-bt-geni-uart")?;
             ALLOCATED_BT_UART_SPI.store(bt_uart_spi, Ordering::SeqCst);
@@ -3246,6 +3644,93 @@ pub fn register_platform_devices(
                     bt_uart_range.size,
                 )
                 .map_err(|e| format!("failed to insert sm8750-bt-geni-uart: {e}"))?;
+
+            // Native PCIe0 Root Complex (`qcom,pci-msm`) + WCN7851 Endpoint (`17cb:110e`)
+            // + 32 contiguous edge MBI MSI GICv3 SPIs for unmodified guest `cnss2.ko` / `qca_cld3_peach_v2.ko`.
+            let mut pcie0_msi_evts = Vec::with_capacity(SM8750_PCIE0_MSI_VECTORS);
+            let mut first_msi_spi = u32::MAX;
+            for (idx, slot) in ALLOCATED_PCIE0_MSI_SPIS.iter().enumerate() {
+                let (spi, evt) = allocate_edge_spi(
+                    irq_chip,
+                    system_allocator,
+                    &format!("sm8750-pcie0-msi-{idx}"),
+                )?;
+                if idx == 0 {
+                    first_msi_spi = spi;
+                }
+                slot.store(spi, Ordering::SeqCst);
+                pcie0_msi_evts.push(evt);
+            }
+            base::info!(
+                "[silicavm-wlan] allocated {} GICv3 MBI MSI SPIs starting at SPI {} (INTID {})",
+                SM8750_PCIE0_MSI_VECTORS,
+                first_msi_spi,
+                first_msi_spi + 32
+            );
+            let pcie0_msi_evts = Arc::new(pcie0_msi_evts);
+            let wlan_peach = Arc::new(Mutex::new(Sm8750WlanPeach::new(container_ident.wifi_mac)));
+            let wlan_windows: &[(&'static str, WlanMmioRegion, u64, u64, u32)] = &[
+                ("pcie0-parf", WlanMmioRegion::Parf, SM8750_PCIE0_PARF_BASE, SM8750_PCIE0_PARF_SIZE, 24),
+                ("pcie0-phy", WlanMmioRegion::Phy, SM8750_PCIE0_PHY_BASE, SM8750_PCIE0_PHY_SIZE, 16),
+                ("pcie0-crm", WlanMmioRegion::PcieCrm, SM8750_PCIE0_CRM_BASE, SM8750_PCIE0_CRM_SIZE, 16),
+                ("pcie0-sm", WlanMmioRegion::PcieSm, SM8750_PCIE0_SM_BASE, SM8750_PCIE0_SM_SIZE, 8),
+                ("pcie0-dmcore", WlanMmioRegion::DmCore, SM8750_PCIE0_DMCORE_BASE, SM8750_PCIE0_DMCORE_SIZE, 32),
+                ("pcie0-iatu", WlanMmioRegion::Iatu, SM8750_PCIE0_IATU_BASE, SM8750_PCIE0_IATU_SIZE, 24),
+                ("pcie0-conf", WlanMmioRegion::Conf, SM8750_PCIE0_CONF_BASE, SM8750_PCIE0_CONF_SIZE, 48),
+                ("wcn7851-bar0", WlanMmioRegion::Bar0, SM8750_PCIE0_BAR0_BASE, SM8750_PCIE0_BAR0_SIZE, 128),
+            ];
+            for &(label, region, base, size, budget) in wlan_windows {
+                let adapter = Arc::new(Mutex::new(WlanPeachWindowAdapter::new(
+                    label,
+                    region,
+                    wlan_peach.clone(),
+                    mem.clone(),
+                    pcie0_msi_evts.clone(),
+                    budget,
+                )));
+                mmio_bus
+                    .insert(adapter as Arc<Mutex<dyn BusDevice>>, base, size)
+                    .map_err(|e| format!("failed to insert {label}: {e}"))?;
+            }
+
+            // Background NAT RX poller for native `wlan0` DP SRNG (`REO2SW[0]` + MSI)
+            {
+                let wlan_poll = wlan_peach.clone();
+                let mem_poll = mem.clone();
+                let msi_poll = pcie0_msi_evts.clone();
+                let _ = std::thread::Builder::new()
+                    .name("silicavm-wlan-rx".to_string())
+                    .spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        let (msi_mask, traces) = {
+                            let mut dev = wlan_poll.lock();
+                            let read_fn = |gpa: u64, buf: &mut [u8]| -> bool {
+                                mem_poll
+                                    .read_exact_at_addr(buf, vm_memory::GuestAddress(gpa))
+                                    .is_ok()
+                            };
+                            let write_fn = |gpa: u64, buf: &[u8]| -> bool {
+                                mem_poll
+                                    .write_all_at_addr(buf, vm_memory::GuestAddress(gpa))
+                                    .is_ok()
+                            };
+                            dev.poll_dp_rx(&read_fn, &write_fn);
+                            (dev.take_pending_msi_mask(), dev.drain_traces())
+                        };
+                        for t in traces {
+                            base::info!("[silicavm-wlan] {t}");
+                        }
+                        if msi_mask != 0 {
+                            for vec_idx in 0..SM8750_PCIE0_MSI_VECTORS {
+                                if (msi_mask & (1u32 << vec_idx)) != 0 {
+                                    if let Some(evt) = msi_poll.get(vec_idx) {
+                                        let _ = evt.trigger();
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
 
             // Install Gunyah in-RAM __arm_smccc_smc -> GENI MMIO mailbox trampoline
             // (keeps 100% of UFS disk / AVB 2.0 / dm-verity / SELinux untouched stock).
@@ -3565,6 +4050,14 @@ pub fn transform_fdt_for_stealth(fdt_final: Vec<u8>) -> Result<Vec<u8>, String> 
         let bt_uart_spi = ALLOCATED_BT_UART_SPI.load(Ordering::SeqCst);
         if bt_uart_spi != u32::MAX {
             blob.inject_qcom_sm8750_bt_hci(bt_uart_spi);
+        }
+        let pcie0_msi_spis: Vec<u32> = ALLOCATED_PCIE0_MSI_SPIS
+            .iter()
+            .map(|a| a.load(Ordering::SeqCst))
+            .filter(|&s| s != u32::MAX)
+            .collect();
+        if !pcie0_msi_spis.is_empty() {
+            blob.inject_qcom_sm8750_wlan_peach(&pcie0_msi_spis);
         }
     }
 

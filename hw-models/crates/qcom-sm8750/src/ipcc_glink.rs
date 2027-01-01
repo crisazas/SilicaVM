@@ -257,6 +257,32 @@ pub enum SensorSubCommand {
     Disable { data_type: String },
 }
 
+/// Parsed Qualcomm AudioReach media format for a GPR port/stream.
+#[derive(Debug, Clone, Copy)]
+pub struct GprMediaFmt {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bit_width: u16,
+    pub bits_per_sample: u16,
+    pub q_factor: u16,
+    pub alignment: u16,
+    pub is_compressed: bool,
+}
+
+impl Default for GprMediaFmt {
+    fn default() -> Self {
+        Self {
+            sample_rate: 48_000,
+            channels: 2,
+            bit_width: 16,
+            bits_per_sample: 16,
+            q_factor: 15,
+            alignment: 1,
+            is_compressed: false,
+        }
+    }
+}
+
 /// AudioReach GPR v0 data-plane buffer request extracted from `adsp_apps`.
 #[derive(Debug, Clone)]
 pub enum GprAudioEvent {
@@ -277,6 +303,17 @@ pub enum GprAudioEvent {
         sample_rate: u32,
         channels: u16,
         bits: u16,
+        bits_per_sample: u16,
+        q_factor: u16,
+        alignment: u16,
+        is_compressed: bool,
+        gain_q13: u16,
+        muted: bool,
+    },
+    SetCfgOutOfBand {
+        dst_port: u32,
+        guest_pa: u64,
+        payload_size: u32,
     },
     ReadBuffer {
         src_domain: u8,
@@ -700,7 +737,10 @@ pub struct GlinkQrtrSensorHub {
     next_ind_txn: u16,
     next_mem_map_handle: u32,
     mem_map_regions: HashMap<u32, (u64, u32)>,
-    port_media_fmt: HashMap<u32, (u32, u16, u16)>,
+    port_media_fmt: HashMap<u32, GprMediaFmt>,
+    last_playback_fmt: Option<GprMediaFmt>,
+    master_gain_q13: u16,
+    master_muted: bool,
     pending_audio_events: Vec<GprAudioEvent>,
     moisture_detection_en: u32,
     host_batt: HostBatteryCache,
@@ -748,6 +788,9 @@ impl GlinkQrtrSensorHub {
             next_mem_map_handle: 0x1000_0001,
             mem_map_regions: HashMap::new(),
             port_media_fmt: HashMap::new(),
+            last_playback_fmt: None,
+            master_gain_q13: 0x2000,
+            master_muted: false,
             pending_audio_events: Vec::new(),
             moisture_detection_en: 0,
             host_batt: HostBatteryCache::default(),
@@ -1230,6 +1273,7 @@ impl GlinkQrtrSensorHub {
         let body = &pkt[24..];
         self.total_gpr_reqs += 1;
 
+        const APM_CMD_SET_CFG: u32 = 0x0100_1006;
         const APM_CMD_SHARED_MEM_MAP_REGIONS: u32 = 0x0100_100c;
         const APM_CMD_SHARED_MEM_UNMAP_REGIONS: u32 = 0x0100_100d;
         const PRM_CMD_REQUEST_HW_RSC: u32 = 0x0100_100f;
@@ -1245,21 +1289,57 @@ impl GlinkQrtrSensorHub {
         const DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT: u32 = 0x0400_1001;
         const DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2: u32 = 0x0400_100a;
         const DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2: u32 = 0x0400_100b;
+        const AR_EUNSUPPORTED: u32 = 5;
 
-        if opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT && body.len() >= 28 {
-            let sr = u32::from_le_bytes(body[12..16].try_into().unwrap());
-            let bw = u16::from_le_bytes(body[16..18].try_into().unwrap());
-            let ch = u16::from_le_bytes(body[26..28].try_into().unwrap());
-            if (8000..=192_000).contains(&sr) && (1..=8).contains(&ch) {
-                self.port_media_fmt.insert(dst_port, (sr, ch, bw));
+        let mut rsp_status: u32 = 0;
+
+        if opcode == APM_CMD_SET_CFG && body.len() >= 16 {
+            let lsw = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let msw = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            let mem_handle = u32::from_le_bytes(body[8..12].try_into().unwrap());
+            let payload_sz = u32::from_le_bytes(body[12..16].try_into().unwrap());
+            if mem_handle == 0 && lsw == 0 && msw == 0 {
+                // In-band `apm_cmd_header_t` followed by `apm_module_param_data_t` list
+                if self.apply_audio_set_cfg(dst_port, &body[16..]) {
+                    rsp_status = AR_EUNSUPPORTED;
+                }
+            } else if mem_handle != 0 && payload_sz > 0 && payload_sz <= 65536 {
+                let raw_addr = u64::from(lsw) | (u64::from(msw) << 32);
+                let guest_pa = if raw_addr >= 0x4000_0000 {
+                    raw_addr
+                } else if let Some(&(base, _)) = self.mem_map_regions.get(&mem_handle) {
+                    base.wrapping_add(raw_addr)
+                } else {
+                    raw_addr
+                };
+                self.pending_audio_events.push(GprAudioEvent::SetCfgOutOfBand {
+                    dst_port,
+                    guest_pa,
+                    payload_size: payload_sz,
+                });
+            } else if dst_port != 1 {
+                // Direct-to-module in-band `apm_module_param_data_t`
+                if self.apply_audio_set_cfg(dst_port, body) {
+                    rsp_status = AR_EUNSUPPORTED;
+                }
+            }
+        }
+
+        if opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT && body.len() >= 12 {
+            if let Some(fmt) = Self::parse_media_format_payload(body) {
+                if fmt.is_compressed {
+                    rsp_status = AR_EUNSUPPORTED;
+                }
+                self.port_media_fmt.insert(dst_port, fmt);
+                self.last_playback_fmt = Some(fmt);
                 if self.qmi_traces.len() < 120 {
                     self.qmi_traces.push(format!(
-                        "GPR MEDIA_FMT dst={:#x} rate={} ch={} bits={}",
-                        dst_port, sr, ch, bw
+                        "GPR MEDIA_FMT dst={dst_port:#x} rate={} ch={} bw={} bps={} q={} align={} comp={}",
+                        fmt.sample_rate, fmt.channels, fmt.bit_width, fmt.bits_per_sample,
+                        fmt.q_factor, fmt.alignment, fmt.is_compressed
                     ));
                 }
             }
-            // Fall through to emit `GPR_IBASIC_RSP_RESULT(AR_EOK)`
         }
 
         if opcode == DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER_V2 && body.len() >= 16 {
@@ -1284,11 +1364,12 @@ impl GlinkQrtrSensorHub {
             } else {
                 raw_addr
             };
-            let (sample_rate, channels, bits) = self
+            let fmt = self
                 .port_media_fmt
                 .get(&dst_port)
                 .copied()
-                .unwrap_or((48_000, 2, 16));
+                .or(self.last_playback_fmt)
+                .unwrap_or_default();
             self.pending_audio_events.push(GprAudioEvent::WriteBuffer {
                 src_domain,
                 dst_domain,
@@ -1303,9 +1384,15 @@ impl GlinkQrtrSensorHub {
                 md_addr_lsw,
                 md_addr_msw,
                 md_handle,
-                sample_rate,
-                channels,
-                bits,
+                sample_rate: fmt.sample_rate,
+                channels: fmt.channels,
+                bits: fmt.bit_width,
+                bits_per_sample: fmt.bits_per_sample,
+                q_factor: fmt.q_factor,
+                alignment: fmt.alignment,
+                is_compressed: fmt.is_compressed,
+                gain_q13: self.master_gain_q13,
+                muted: self.master_muted,
             });
             return;
         }
@@ -1332,11 +1419,14 @@ impl GlinkQrtrSensorHub {
             } else {
                 raw_addr
             };
-            let (sample_rate, channels, bits) = self
+            let fmt = self
                 .port_media_fmt
                 .get(&dst_port)
                 .copied()
-                .unwrap_or((48_000, 1, 16));
+                .unwrap_or(GprMediaFmt {
+                    channels: 1,
+                    ..GprMediaFmt::default()
+                });
             self.pending_audio_events.push(GprAudioEvent::ReadBuffer {
                 src_domain,
                 dst_domain,
@@ -1351,9 +1441,9 @@ impl GlinkQrtrSensorHub {
                 md_addr_lsw,
                 md_addr_msw,
                 md_handle,
-                sample_rate,
-                channels,
-                bits,
+                sample_rate: fmt.sample_rate,
+                channels: fmt.channels,
+                bits: fmt.bit_width,
             });
             return;
         }
@@ -1417,7 +1507,7 @@ impl GlinkQrtrSensorHub {
             }
             let mut p = Vec::with_capacity(8);
             p.extend_from_slice(&opcode.to_le_bytes());
-            p.extend_from_slice(&0u32.to_le_bytes()); // AR_EOK
+            p.extend_from_slice(&rsp_status.to_le_bytes());
             (GPR_IBASIC_RSP_RESULT, p)
         };
 
@@ -1438,6 +1528,105 @@ impl GlinkQrtrSensorHub {
             ));
         }
         self.pending_gpr_tx.push_back(rsp);
+    }
+
+    fn parse_media_format_payload(body: &[u8]) -> Option<GprMediaFmt> {
+        if body.len() < 12 {
+            return None;
+        }
+        let data_format = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let fmt_id = u32::from_le_bytes(body[4..8].try_into().unwrap());
+        // `DATA_FORMAT_FIXED_POINT` = 1 (`0x0000_0001`), `MEDIA_FMT_ID_PCM` = `0x0900_1000`
+        if (data_format != 1 && data_format != 0x0001_0001) || fmt_id != 0x0900_1000 {
+            return Some(GprMediaFmt {
+                is_compressed: true,
+                ..GprMediaFmt::default()
+            });
+        }
+        if body.len() < 28 {
+            return None;
+        }
+        let sr = u32::from_le_bytes(body[12..16].try_into().unwrap());
+        let bw = u16::from_le_bytes(body[16..18].try_into().unwrap());
+        let alignment = u16::from_le_bytes(body[18..20].try_into().unwrap());
+        let bps = u16::from_le_bytes(body[20..22].try_into().unwrap());
+        let q_factor = u16::from_le_bytes(body[22..24].try_into().unwrap());
+        let ch = u16::from_le_bytes(body[26..28].try_into().unwrap());
+        if !(8000..=192_000).contains(&sr) || !(1..=8).contains(&ch) {
+            return None;
+        }
+        let effective_bps = if matches!(bps, 16 | 24 | 32) {
+            bps
+        } else if matches!(bw, 16 | 24 | 32) {
+            bw
+        } else {
+            16
+        };
+        Some(GprMediaFmt {
+            sample_rate: sr,
+            channels: ch,
+            bit_width: if matches!(bw, 16 | 24 | 32) { bw } else { effective_bps },
+            bits_per_sample: effective_bps,
+            q_factor: if q_factor > 0 { q_factor } else { effective_bps.saturating_sub(1) },
+            alignment: if alignment == 0 { 1 } else { alignment },
+            is_compressed: false,
+        })
+    }
+
+    /// Parse a sequence of Qualcomm AudioReach `apm_module_param_data_t` entries
+    /// (from in-band or out-of-band `APM_CMD_SET_CFG`). Returns `true` if a compressed
+    /// media format was encountered.
+    pub fn apply_audio_set_cfg(&mut self, dst_port: u32, buf: &[u8]) -> bool {
+        const PARAM_ID_MEDIA_FORMAT: u32 = 0x0800_100c;
+        const PARAM_ID_VOL_CTRL_MASTER_GAIN: u32 = 0x0800_1035;
+        const PARAM_ID_VOL_CTRL_MUTE_CONFIG: u32 = 0x0800_1036;
+
+        let mut saw_compressed = false;
+        let mut off = 0usize;
+        while off + 16 <= buf.len() {
+            let miid = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let param_id = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let param_size = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as usize;
+            let payload_start = off + 16;
+            if payload_start + param_size > buf.len() {
+                break;
+            }
+            let p = &buf[payload_start..payload_start + param_size];
+            match param_id {
+                PARAM_ID_MEDIA_FORMAT => {
+                    if let Some(fmt) = Self::parse_media_format_payload(p) {
+                        if fmt.is_compressed {
+                            saw_compressed = true;
+                        }
+                        let key_port = if miid != 0 { miid } else { dst_port };
+                        self.port_media_fmt.insert(key_port, fmt);
+                        self.last_playback_fmt = Some(fmt);
+                        if self.qmi_traces.len() < 120 {
+                            self.qmi_traces.push(format!(
+                                "GPR SET_CFG MEDIA_FMT miid={key_port:#x} rate={} ch={} bw={} bps={} q={} align={} comp={}",
+                                fmt.sample_rate, fmt.channels, fmt.bit_width, fmt.bits_per_sample,
+                                fmt.q_factor, fmt.alignment, fmt.is_compressed
+                            ));
+                        }
+                    }
+                }
+                PARAM_ID_VOL_CTRL_MASTER_GAIN if p.len() >= 2 => {
+                    let gain = u16::from_le_bytes([p[0], p[1]]);
+                    self.master_gain_q13 = gain.min(0x2000);
+                }
+                PARAM_ID_VOL_CTRL_MUTE_CONFIG if p.len() >= 4 => {
+                    let mute_flag = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                    self.master_muted = mute_flag != 0;
+                }
+                _ => {}
+            }
+            let step = (16 + param_size + 7) & !7;
+            if step == 0 {
+                break;
+            }
+            off += step;
+        }
+        saw_compressed
     }
 
     fn flush_pending_pmic(&mut self, out: &mut Vec<Vec<u8>>) {

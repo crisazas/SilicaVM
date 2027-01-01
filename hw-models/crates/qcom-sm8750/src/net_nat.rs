@@ -37,9 +37,11 @@ const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
 
-const MAX_TCP_FLOWS: usize = 128;
-const MAX_UDP_FLOWS: usize = 128;
+const MAX_TCP_FLOWS: usize = 512;
+const MAX_UDP_FLOWS: usize = 256;
 const TCP_MSS: usize = 1420;
+const TCP_MAX_INFLIGHT: usize = 32_768;
+const TCP_RTO: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -60,6 +62,11 @@ struct TcpFlow {
     state: TcpState,
     guest_seq: u32,     // next seq expected from guest (our ACK number)
     host_seq: u32,      // next seq we will send to guest
+    acked_host_seq: u32, // highest host seq ACKed by guest
+    unacked_to_guest: VecDeque<u8>, // bytes sent [acked_host_seq .. host_seq)
+    dup_ack_count: u8,
+    last_tx_time: Instant,
+    peer_eof: bool,
     guest_window: u16,
     pending_to_host: VecDeque<u8>,
     last_activity: Instant,
@@ -111,6 +118,14 @@ impl UserspaceNatGateway {
         if frame.len() < 14 {
             return;
         }
+        // Learn the active guest interface MAC dynamically so Android Wi-Fi MAC
+        // randomization (which replaces the factory MAC per SSID) still receives
+        // all unicast IPv4/UDP/TCP/ICMP replies cleanly.
+        let mut src_mac = [0u8; 6];
+        src_mac.copy_from_slice(&frame[6..12]);
+        if (src_mac[0] & 0x01) == 0 && src_mac != [0u8; 6] {
+            self.guest_mac = src_mac;
+        }
         let eth_type = u16::from_be_bytes([frame[12], frame[13]]);
         let payload = &frame[14..];
         match eth_type {
@@ -145,7 +160,7 @@ impl UserspaceNatGateway {
     }
 
     fn enqueue_eth(&mut self, dst_mac: [u8; 6], eth_type: u16, payload: &[u8]) {
-        if self.tx_queue.len() >= 256 {
+        if self.tx_queue.len() >= 2048 {
             return;
         }
         let mut frame = Vec::with_capacity(14 + payload.len());
@@ -309,7 +324,18 @@ impl UserspaceNatGateway {
 
         if let Some(flow) = self.udp_flows.get_mut(&key) {
             flow.last_activity = Instant::now();
-            let _ = flow.socket.send_to(payload, host_dst);
+            if let Err(err) = flow.socket.send_to(payload, host_dst) {
+                if is_android_policy_route_err(&err) {
+                    use std::os::fd::AsRawFd;
+                    for iface in HOST_UPLINK_IFACES {
+                        if bind_fd_to_iface(flow.socket.as_raw_fd(), iface)
+                            && flow.socket.send_to(payload, host_dst).is_ok()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -453,6 +479,7 @@ impl UserspaceNatGateway {
             };
             let isn = self.next_isn;
             self.next_isn = self.next_isn.wrapping_add(64_000);
+            let now = Instant::now();
             self.tcp_flows.insert(
                 key,
                 TcpFlow {
@@ -460,9 +487,14 @@ impl UserspaceNatGateway {
                     state: TcpState::Connecting,
                     guest_seq: seq.wrapping_add(1),
                     host_seq: isn,
+                    acked_host_seq: isn,
+                    unacked_to_guest: VecDeque::new(),
+                    dup_ack_count: 0,
+                    last_tx_time: now,
+                    peer_eof: false,
                     guest_window: window.max(8192),
                     pending_to_host: VecDeque::new(),
-                    last_activity: Instant::now(),
+                    last_activity: now,
                 },
             );
             return;
@@ -489,11 +521,42 @@ impl UserspaceNatGateway {
         flow.last_activity = Instant::now();
         flow.guest_window = window.max(1024);
 
+        // Advance host->guest sliding window on guest ACK and trigger fast retransmit on 3 dup-ACKs.
+        let mut fast_retx: Option<(u32, u32, Vec<u8>)> = None;
+        if (flags & TCP_ACK) != 0 && flow.state != TcpState::Connecting {
+            let adv = ack.wrapping_sub(flow.acked_host_seq) as i32;
+            let in_flight = flow.host_seq.wrapping_sub(flow.acked_host_seq) as i32;
+            if adv > 0 && adv <= in_flight {
+                let drop_n = (adv as usize).min(flow.unacked_to_guest.len());
+                flow.unacked_to_guest.drain(..drop_n);
+                flow.acked_host_seq = ack;
+                flow.dup_ack_count = 0;
+                flow.last_tx_time = Instant::now();
+            } else if adv == 0 && !flow.unacked_to_guest.is_empty() && payload.is_empty() {
+                flow.dup_ack_count = flow.dup_ack_count.saturating_add(1);
+                if flow.dup_ack_count == 3 {
+                    flow.dup_ack_count = 0;
+                    flow.last_tx_time = Instant::now();
+                    let n = flow.unacked_to_guest.len().min(TCP_MSS);
+                    let mut seg_data = Vec::with_capacity(n);
+                    for &b in flow.unacked_to_guest.iter().take(n) {
+                        seg_data.push(b);
+                    }
+                    fast_retx = Some((flow.acked_host_seq, flow.guest_seq, seg_data));
+                }
+            }
+        }
+
         let mut need_ack = false;
-        if !payload.is_empty() && seq == flow.guest_seq {
-            flow.guest_seq = flow.guest_seq.wrapping_add(payload.len() as u32);
-            flow.pending_to_host.extend(payload.iter().copied());
-            need_ack = true;
+        if !payload.is_empty() {
+            if seq == flow.guest_seq {
+                flow.guest_seq = flow.guest_seq.wrapping_add(payload.len() as u32);
+                flow.pending_to_host.extend(payload.iter().copied());
+                need_ack = true;
+            } else if (seq.wrapping_sub(flow.guest_seq) as i32) < 0 {
+                // Retransmission of already-received guest segment: re-ACK so guest advances.
+                need_ack = true;
+            }
         }
 
         let mut send_fin = false;
@@ -548,6 +611,20 @@ impl UserspaceNatGateway {
                 false,
             );
         }
+        if let Some((retx_seq, retx_ack, retx_data)) = fast_retx {
+            self.send_tcp_segment(
+                dst_ip,
+                src_ip,
+                dst_port,
+                src_port,
+                retx_seq,
+                retx_ack,
+                TCP_PSH | TCP_ACK,
+                65535,
+                &retx_data,
+                false,
+            );
+        }
     }
 
     fn poll_udp_sockets(&mut self) {
@@ -597,8 +674,10 @@ impl UserspaceNatGateway {
                     Ok(true) => {
                         flow.state = TcpState::Established;
                         flow.last_activity = now;
+                        flow.last_tx_time = now;
                         let hseq = flow.host_seq;
                         flow.host_seq = flow.host_seq.wrapping_add(1);
+                        flow.acked_host_seq = flow.host_seq;
                         outgoing.push((
                             key.remote_ip,
                             key.remote_port,
@@ -660,30 +739,84 @@ impl UserspaceNatGateway {
                 }
             }
 
-            // Read host -> guest data (up to 4 segments per poll to stay smooth)
-            for _ in 0..4 {
-                let max_read = (flow.guest_window as usize).clamp(512, TCP_MSS);
-                match flow.stream.read(&mut buf[..max_read]) {
+            // Retransmit unacked host->guest data if guest ACK stalled (RTO = 350ms)
+            if !flow.unacked_to_guest.is_empty() && now.duration_since(flow.last_tx_time) >= TCP_RTO {
+                flow.last_tx_time = now;
+                let n = flow.unacked_to_guest.len().min(TCP_MSS);
+                let mut seg_data = Vec::with_capacity(n);
+                for &b in flow.unacked_to_guest.iter().take(n) {
+                    seg_data.push(b);
+                }
+                outgoing.push((
+                    key.remote_ip,
+                    key.remote_port,
+                    key.guest_port,
+                    flow.acked_host_seq,
+                    flow.guest_seq,
+                    TCP_PSH | TCP_ACK,
+                    seg_data,
+                    false,
+                ));
+                continue;
+            }
+
+            // If remote closed cleanly and all host->guest bytes are ACKed, send FIN|ACK now
+            if flow.peer_eof {
+                if flow.unacked_to_guest.is_empty() {
+                    let hseq = flow.host_seq;
+                    flow.host_seq = flow.host_seq.wrapping_add(1);
+                    outgoing.push((
+                        key.remote_ip,
+                        key.remote_port,
+                        key.guest_port,
+                        hseq,
+                        flow.guest_seq,
+                        TCP_FIN | TCP_ACK,
+                        Vec::new(),
+                        false,
+                    ));
+                    remove_keys.push(key);
+                }
+                continue;
+            }
+
+            // Read host -> guest data bounded by guest receive window & TCP_MAX_INFLIGHT
+            for _ in 0..8 {
+                let win_cap = (flow.guest_window as usize).min(TCP_MAX_INFLIGHT);
+                let in_flight = flow.unacked_to_guest.len();
+                if in_flight >= win_cap {
+                    break;
+                }
+                let avail = (win_cap - in_flight).min(TCP_MSS);
+                if avail == 0 {
+                    break;
+                }
+                match flow.stream.read(&mut buf[..avail]) {
                     Ok(0) => {
-                        let hseq = flow.host_seq;
-                        flow.host_seq = flow.host_seq.wrapping_add(1);
-                        outgoing.push((
-                            key.remote_ip,
-                            key.remote_port,
-                            key.guest_port,
-                            hseq,
-                            flow.guest_seq,
-                            TCP_FIN | TCP_ACK,
-                            Vec::new(),
-                            false,
-                        ));
-                        remove_keys.push(key);
+                        flow.peer_eof = true;
+                        if flow.unacked_to_guest.is_empty() {
+                            let hseq = flow.host_seq;
+                            flow.host_seq = flow.host_seq.wrapping_add(1);
+                            outgoing.push((
+                                key.remote_ip,
+                                key.remote_port,
+                                key.guest_port,
+                                hseq,
+                                flow.guest_seq,
+                                TCP_FIN | TCP_ACK,
+                                Vec::new(),
+                                false,
+                            ));
+                            remove_keys.push(key);
+                        }
                         break;
                     }
                     Ok(n) => {
                         flow.last_activity = now;
+                        flow.last_tx_time = now;
                         let hseq = flow.host_seq;
                         flow.host_seq = flow.host_seq.wrapping_add(n as u32);
+                        flow.unacked_to_guest.extend(buf[..n].iter().copied());
                         outgoing.push((
                             key.remote_ip,
                             key.remote_port,
@@ -839,6 +972,34 @@ fn tcp_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, seg: &[u8]) -> 
     internet_checksum(&pseudo)
 }
 
+const HOST_UPLINK_IFACES: &[&[u8]] = &[
+    b"wlan0\0",
+    b"rmnet_data8\0",
+    b"rmnet_data0\0",
+    b"rmnet_data1\0",
+    b"rmnet_data2\0",
+];
+
+fn is_android_policy_route_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENETUNREACH) | Some(libc::EHOSTUNREACH) | Some(libc::EACCES)
+    )
+}
+
+fn bind_fd_to_iface(fd: libc::c_int, iface_nul: &[u8]) -> bool {
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            iface_nul.as_ptr().cast::<libc::c_void>(),
+            iface_nul.len() as libc::socklen_t,
+        )
+    };
+    rc == 0
+}
+
 fn connect_nonblocking_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
     use std::os::fd::FromRawFd;
     let SocketAddr::V4(v4) = addr else {
@@ -861,7 +1022,7 @@ fn connect_nonblocking_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
         sin_addr: libc::in_addr { s_addr: ip_u32 },
         sin_zero: [0; 8],
     };
-    let rc = unsafe {
+    let mut rc = unsafe {
         libc::connect(
             fd,
             (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
@@ -869,8 +1030,28 @@ fn connect_nonblocking_tcp(addr: SocketAddr) -> std::io::Result<TcpStream> {
         )
     };
     if rc < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+        let mut err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) && is_android_policy_route_err(&err) {
+            for iface in HOST_UPLINK_IFACES {
+                if bind_fd_to_iface(fd, iface) {
+                    rc = unsafe {
+                        libc::connect(
+                            fd,
+                            (&sin as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+                            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                        )
+                    };
+                    if rc == 0 {
+                        break;
+                    }
+                    err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EINPROGRESS) {
+                        break;
+                    }
+                }
+            }
+        }
+        if rc < 0 && err.raw_os_error() != Some(libc::EINPROGRESS) {
             unsafe { libc::close(fd) };
             return Err(err);
         }

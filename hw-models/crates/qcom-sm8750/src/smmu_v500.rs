@@ -38,6 +38,8 @@ const ARM_SMMU_GR0_IDR7: u64 = 0x03c;
 const ARM_SMMU_GR0_SGFAR_LO: u64 = 0x040;
 const ARM_SMMU_GR0_SGFSR: u64 = 0x048;
 const ARM_SMMU_GR0_STLBGSTATUS: u64 = 0x074;
+const ARM_SMMU_GR0_SMR_BASE: u64 = 0x800;
+const ARM_SMMU_GR0_S2CR_BASE: u64 = 0xc00;
 
 // Context Bank offsets (relative to `0x20000 + cb * 0x1000`)
 const ARM_SMMU_CB_BASE: u64 = 0x20000;
@@ -62,9 +64,21 @@ pub struct SmmuContextState {
     pub ttbr1: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SmmuSharedState {
     pub contexts: [SmmuContextState; SMMU_NUM_CONTEXT_BANKS as usize],
+    pub smr: [u32; SMMU_NUM_SMRG as usize],
+    pub s2cr: [u32; SMMU_NUM_SMRG as usize],
+}
+
+impl Default for SmmuSharedState {
+    fn default() -> Self {
+        Self {
+            contexts: std::array::from_fn(|_| SmmuContextState::default()),
+            smr: [0u32; SMMU_NUM_SMRG as usize],
+            s2cr: [0u32; SMMU_NUM_SMRG as usize],
+        }
+    }
 }
 
 impl SmmuSharedState {
@@ -376,6 +390,49 @@ impl SmmuSharedState {
         }
     }
 
+    /// Resolve the SMMU context bank assigned to StreamID `sid` via GR0 `SMR`/`S2CR`.
+    pub fn cb_for_sid(&self, sid: u16) -> Option<usize> {
+        for idx in 0..(SMMU_NUM_SMRG as usize) {
+            let smr = self.smr[idx];
+            if (smr & (1 << 31)) == 0 {
+                continue; // SMR.VALID == 0
+            }
+            let id = (smr & 0x7fff) as u16;
+            let mask = ((smr >> 16) & 0x7fff) as u16;
+            if ((sid ^ id) & !mask) == 0 {
+                let s2cr = self.s2cr[idx];
+                // S2CR.TYPE[17:16] == 0 means Translation Context Bank
+                if ((s2cr >> 16) & 0x3) == 0 {
+                    let cb = (s2cr & 0xff) as usize;
+                    if cb < self.contexts.len() {
+                        return Some(cb);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Translate an IOVA prioritizing the context bank bound to StreamID `sid`.
+    pub fn translate_iova_for_sid<F>(
+        &self,
+        sid: u16,
+        iova: u64,
+        read_u64: F,
+    ) -> Option<(usize, u64)>
+    where
+        F: Fn(u64) -> Option<u64>,
+    {
+        if let Some(cb) = self.cb_for_sid(sid) {
+            if let Some(ctx) = self.contexts.get(cb) {
+                if let Some(pa) = Self::walk_ctx(ctx, iova, &read_u64) {
+                    return Some((cb, pa));
+                }
+            }
+        }
+        self.translate_iova(None, iova, read_u64)
+    }
+
     /// Translate an IOVA across all active context banks (checking `preferred_cb` first).
     pub fn translate_iova<F>(&self, preferred_cb: Option<usize>, iova: u64, read_u64: F) -> Option<(usize, u64)>
     where
@@ -504,6 +561,23 @@ impl Sm8750SmmuV500 {
                 }
                 _ => {
                     self.gr0.insert(reg, val);
+                    if (ARM_SMMU_GR0_SMR_BASE
+                        ..ARM_SMMU_GR0_SMR_BASE + u64::from(SMMU_NUM_SMRG) * 4)
+                        .contains(&reg)
+                    {
+                        let idx = ((reg - ARM_SMMU_GR0_SMR_BASE) / 4) as usize;
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.smr[idx] = val;
+                        }
+                    } else if (ARM_SMMU_GR0_S2CR_BASE
+                        ..ARM_SMMU_GR0_S2CR_BASE + u64::from(SMMU_NUM_SMRG) * 4)
+                        .contains(&reg)
+                    {
+                        let idx = ((reg - ARM_SMMU_GR0_S2CR_BASE) / 4) as usize;
+                        if let Ok(mut st) = self.shared.lock() {
+                            st.s2cr[idx] = val;
+                        }
+                    }
                 }
             }
         } else if reg < 0x2000 {

@@ -32,6 +32,22 @@ The core design goal is to run **unmodified stock Android kernels and ROMs** wit
 
 ---
 
+## Current Status (`samsung-s25-pa1q` → `sony-xperia-1-vii-stock`)
+
+Running **100% unmodified Sony Xperia 1 VII stock Android 17** (`SO-51F`, GKI `6.6.139`, Camino A: Verified Boot **Green**, `device_state=locked`, `flash.locked=1`, `dm-verity` + `SELinux Enforcing`, zero `virtio`/`qemu`/`crosvm` traces) natively on Galaxy S25 over `/dev/gunyah`:
+
+| Subsystem | Status | Notes |
+| :--- | :---: | :--- |
+| **Gunyah EL2 Boot & Auto-Max RAM** | **Working** | Boots unmodified stock ROM to Android 17 home screen with 6–7.5 GiB harvested RAM (`gh-hugepage-reserve` + One UI framework stop) and clean Vol+ + Vol− hardware return to One UI. |
+| **Display & Adreno 830 GPU Proxy** | **Working** | Direct hardware UBWC DRM/KMS scanout (`1080×2340@120Hz`) + native `/dev/kgsl-3d0` PM4/IB command-stream forwarding, brightness/backlight control, and clean suspend/wake. |
+| **Touch, Hardware Keys, Sensors & Haptics** | **Working** | Direct host touchscreen MT-B input, Power + Vol+/− keys, live host `AF_QIPCRTR` SSC sensors (auto-rotation, accel, gyro, mag, proximity, light), and HAL-free CS40L26A LRA haptics. |
+| **Native Stock Wi-Fi (`qca_cld3_peach_v2.ko`)** | **Partial** | PCIe/MHI/QRTR/QMI/HTC/WMI/HTT + Peach v2 Data-Path (`TCL_DATA`, `WBM2SW`, `RXDMA_BUF`, `REO2SW`) verified end-to-end with real AP scanning, association, DHCPv4 (`10.0.2.15`), ARP, and live Internet bursts over `UserspaceNatGateway`; continuous session stability and host uplink handoff are still being refined. |
+| **HAL-Free Audio (`libagm` + AudioReach GPR)** | **Partial** | System/UI PCM 16-bit 48 kHz stereo speaker playback works directly via host `libagm`; media/music format negotiation (`APM_CMD_SET_CFG` 24/32-bit PCM & compressed offload fallback) and DSP volume scaling are in progress. |
+| **Bluetooth 5.4 (`QcaPeachHciEngine`)** | **Partial** | Unmodified stock `btqca` / Android Bluetooth stack powers ON cleanly (`1000+` HCI commands, container BT MAC); host physical BT radio scan/pairing bridge is parked for a later phase. |
+| **TrustZone / KeyMint v3 & Play Integrity** | **In Progress** | SMC/MINK TEE + StrongBox v3 + `ro.boot.vbmeta.digest` alignment wired; full live Play Integrity verification pending stable guest Internet. |
+
+---
+
 ## Repository Layout
 
 ```text

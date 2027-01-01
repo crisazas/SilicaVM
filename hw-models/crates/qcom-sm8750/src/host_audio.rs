@@ -508,7 +508,7 @@ impl AgmApi {
         let _ = unsafe { (self.audio_route_reset)(self.ar_handle, cp.as_ptr()) };
     }
 
-    fn open_speaker_session(&self, rate: u32, channels: u16, bits: u16, period: usize) -> Result<(u64, u32), i32> {
+    fn open_speaker_session(&self, rate: u32, channels: u16, bits: u16, period: usize) -> Result<(u64, u32, String), i32> {
         let spk_aif = self.spk_aif.ok_or(-19)?;
         let _ctl = self.ctl_lock.lock().unwrap();
         self.apply_route("speaker");
@@ -612,15 +612,23 @@ impl AgmApi {
                 rc = unsafe { (self.agm_session_start)(hndl) };
             }
             if rc == 0 {
+                let tag_summary: Vec<String> = tags
+                    .iter()
+                    .map(|(t, mid, miid)| format!("{t:#x}:{mid:#x}@{miid:#x}"))
+                    .collect();
+                let mut vol_hits = 0usize;
+                let mut mute_hits = 0usize;
                 for &(tag, _mid, miid) in &tags {
                     if tag == TAG_STREAM_VOLUME {
                         self.set_master_volume_unity(RX_SESSION_ID, spk_aif, miid);
+                        vol_hits += 1;
                     }
                     if tag == TAG_MUTE {
                         self.set_unmute(RX_SESSION_ID, miid);
+                        mute_hits += 1;
                     }
                 }
-                return Ok((hndl, spk_aif));
+                return Ok((hndl, spk_aif, format!("tags={} vol={} mute={} [{}]", tags.len(), vol_hits, mute_hits, tag_summary.join(","))));
             }
         }
         if hndl != 0 {
@@ -1005,6 +1013,8 @@ fn speaker_worker(
     let mut pcm_accum: Vec<u8> = Vec::with_capacity(8192);
     let mut last_audio = Instant::now();
     let mut periods_written: u64 = 0;
+    let mut session_max_peak: i32 = 0;
+    let mut nonzero_periods: u64 = 0;
 
     loop {
         let next = {
@@ -1026,10 +1036,14 @@ fn speaker_worker(
             if let Some((agm, hndl, spk_aif, _, _, _, _)) = active.as_ref() {
                 if last_audio.elapsed() >= IDLE_CLOSE {
                     agm.close_speaker_session(*hndl, *spk_aif);
-                    log(&format!("speaker OFF (idle after {periods_written} periods)"));
+                    log(&format!(
+                        "speaker OFF (idle after {periods_written} periods, nonzero={nonzero_periods}, max_peak={session_max_peak})"
+                    ));
                     active = None;
                     pcm_accum.clear();
                     periods_written = 0;
+                    session_max_peak = 0;
+                    nonzero_periods = 0;
                 }
             }
             continue;
@@ -1057,12 +1071,14 @@ fn speaker_worker(
         if active.is_none() {
             if let Some(agm) = lazy.get() {
                 match agm.open_speaker_session(rate, ch, bits, agm_period) {
-                    Ok((hndl, spk_aif)) => {
+                    Ok((hndl, spk_aif, tag_info)) => {
                         log(&format!(
-                            "speaker ON: {rate} Hz {ch} ch {bits}-bit agm_period={agm_period} B"
+                            "speaker ON: {rate} Hz {ch} ch {bits}-bit agm_period={agm_period} B {tag_info}"
                         ));
                         active = Some((agm, hndl, spk_aif, rate, ch, bits, agm_period));
                         periods_written = 0;
+                        session_max_peak = 0;
+                        nonzero_periods = 0;
                     }
                     Err(rc) => {
                         log(&format!("speaker open failed rc={rc}; pacing virtually"));
@@ -1077,6 +1093,17 @@ fn speaker_worker(
             let mut failed = false;
             while pcm_accum.len() >= period {
                 let mut chunk: Vec<u8> = pcm_accum.drain(..period).collect();
+                let chunk_peak: i32 = chunk
+                    .chunks_exact(2)
+                    .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs())
+                    .max()
+                    .unwrap_or(0);
+                if chunk_peak > 0 {
+                    nonzero_periods += 1;
+                    if chunk_peak > session_max_peak {
+                        session_max_peak = chunk_peak;
+                    }
+                }
                 let mut cnt = period;
                 let rc = unsafe {
                     (agm.agm_session_write)(hndl, chunk.as_mut_ptr() as *mut c_void, &mut cnt)

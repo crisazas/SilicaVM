@@ -437,6 +437,8 @@ impl FdtBlob {
         const PHANDLE_GPU_CX_GDSC: u32 = 0x501a;
         const PHANDLE_GPU_GX_GDSC: u32 = 0x501b;
         const PHANDLE_GPU_ZAP_MEM: u32 = 0x501c;
+        const PHANDLE_PINCTRL_BT_UART: u32 = 0x501d;
+        const PHANDLE_PINCTRL_BT_SW_CTRL: u32 = 0x501e;
 
         if self
             .root
@@ -1070,6 +1072,36 @@ impl FdtBlob {
                 state.children.push(cfg);
                 tlmm.children.push(state);
             }
+            {
+                let mut bt_state = FdtNode::new("qup_uart5_bt_default");
+                bt_state.set_prop_u32_cells("phandle", &[PHANDLE_PINCTRL_BT_UART]);
+                let mut mux = FdtNode::new("mux");
+                mux.properties
+                    .insert("pins".to_string(), b"gpio94\0gpio95\0gpio96\0".to_vec());
+                mux.set_prop_str("function", "gpio");
+                bt_state.children.push(mux);
+                let mut cfg = FdtNode::new("config");
+                cfg.properties
+                    .insert("pins".to_string(), b"gpio94\0gpio95\0gpio96\0".to_vec());
+                cfg.set_prop_u32_cells("drive-strength", &[2]);
+                cfg.properties.insert("bias-disable".to_string(), Vec::new());
+                bt_state.children.push(cfg);
+                tlmm.children.push(bt_state);
+            }
+            {
+                let mut sw_state = FdtNode::new("bt_sw_ctrl_default");
+                sw_state.set_prop_u32_cells("phandle", &[PHANDLE_PINCTRL_BT_SW_CTRL]);
+                let mut mux = FdtNode::new("mux");
+                mux.set_prop_str("pins", "gpio93");
+                mux.set_prop_str("function", "gpio");
+                sw_state.children.push(mux);
+                let mut cfg = FdtNode::new("config");
+                cfg.set_prop_str("pins", "gpio93");
+                cfg.set_prop_u32_cells("drive-strength", &[2]);
+                cfg.properties.insert("bias-disable".to_string(), Vec::new());
+                sw_state.children.push(cfg);
+                tlmm.children.push(sw_state);
+            }
             soc.children.push(tlmm);
         }
 
@@ -1374,7 +1406,17 @@ impl FdtBlob {
             let mut imem = FdtNode::new("qcom,msm-imem@14680000");
             imem.set_prop_str("compatible", "qcom,msm-imem");
             imem.set_prop_u64_cells("reg", &[0x1468_0000, 0x1000]);
+            // Child 1 cell + parent (/soc) 2 cells + size 1 cell
+            imem.set_prop_u32_cells("ranges", &[0x00, 0x00, 0x1468_0000, 0x1000]);
+            imem.set_prop_u32_cells("#address-cells", &[1]);
+            imem.set_prop_u32_cells("#size-cells", &[1]);
             imem.set_prop_str("status", "okay");
+
+            let mut dump_tbl = FdtNode::new("mem_dump_table@10");
+            dump_tbl.set_prop_str("compatible", "qcom,msm-imem-mem_dump_table");
+            dump_tbl.set_prop_u32_cells("reg", &[0x10, 0x08]);
+            imem.children.push(dump_tbl);
+
             soc.children.push(imem);
         }
 
@@ -1856,19 +1898,12 @@ impl FdtBlob {
         }
 
         // AudioReach DMA-BUF / ION memory bridge (`audpkt_ion_dlkm.ko`) exposing both
-        // `/dev/msm_audio_ion` (requires `qcom,smmu-enabled` + `qcom,smmu-version` + `iommus`
-        // pointing at a disabled `#iommu-cells = <2>` stub so Linux uses direct DMA with zero
-        // `-EPROBE_DEFER`) and `/dev/msm_audio_ion_cma` so `liblx-osal.so` (`ar_shmem_init`)
-        // and `gsl_shmem_alloc` succeed cleanly.
-        const PHANDLE_AUDIO_IOMMU_STUB: u32 = 0x503a;
-        if soc.child("audio-iommu-stub").is_none() {
-            let mut iommu = FdtNode::new("audio-iommu-stub");
-            iommu.set_prop_u32_cells("#iommu-cells", &[2]);
-            iommu.set_prop_u32_cells("phandle", &[PHANDLE_AUDIO_IOMMU_STUB]);
-            iommu.set_prop_str("status", "disabled");
-            soc.children.push(iommu);
-        }
-
+        // `/dev/msm_audio_ion` (bound to real `apps-smmu@15000000` SID 0x1000 so Linux uses
+        // `iommu_dma_ops` directly with ZERO 32-bit `swiotlb` bounce buffers even when guest
+        // RAM > 4 GiB, and the VMM walks its ARM64 LPAE page tables to read live PCM!) and
+        // `/dev/msm_audio_ion_cma` so `liblx-osal.so` (`ar_shmem_init`) and `gsl_shmem_alloc`
+        // succeed cleanly.
+        const PHANDLE_APPS_SMMU: u32 = 0x500f;
         if soc.child("qcom,msm-audio-ion").is_none() {
             let mut aion = FdtNode::new("qcom,msm-audio-ion");
             aion.set_prop_str("compatible", "qcom,msm-audio-ion");
@@ -1876,11 +1911,10 @@ impl FdtBlob {
             aion.properties.insert("qcom,non-hyp-assign".to_string(), Vec::new());
             aion.properties.insert("qcom,smmu-enabled".to_string(), Vec::new());
             aion.set_prop_u32_cells("qcom,smmu-version", &[2]);
-            // Keep SID mask 0 so `msm_audio_ion` does not OR `(sid << 32)` onto DMA32
-            // guest physical addresses (`0x8000_0000..0xffff_ffff`), preserving exact GPAs
-            // for VMM AudioReach GPR shared-memory buffer reads/writes.
+            // Keep SID mask 0 so `msm_audio_ion` passes clean 32-bit IOVAs to GPR MEM_MAP /
+            // WR_BUF without ORing `(sid << 32)` on top.
             aion.set_prop_u64_cells("qcom,smmu-sid-mask", &[0x00]);
-            aion.set_prop_u32_cells("iommus", &[PHANDLE_AUDIO_IOMMU_STUB, 0x1000, 0x80]);
+            aion.set_prop_u32_cells("iommus", &[PHANDLE_APPS_SMMU, 0x1000, 0x80]);
             aion.set_prop_str("status", "okay");
             soc.children.push(aion);
         }
@@ -1999,6 +2033,18 @@ impl FdtBlob {
     pub fn inject_qcom_sm8750_bt_hci(&mut self, bt_uart_spi: u32) {
         const PHANDLE_UFS_CLK: u32 = 0x5001;
         const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
+        const PHANDLE_SUN_TLMM: u32 = 0x5017;
+        const PHANDLE_PINCTRL_BT_UART: u32 = 0x501d;
+        const PHANDLE_PINCTRL_BT_SW_CTRL: u32 = 0x501e;
+
+        let aliases = self.root.ensure_child_mut("aliases");
+        // Stock `msm_geni_serial.ko` looks up `of_alias_get_id(np, "hsuart")`:
+        // binding `hsuart0` creates `/dev/ttyHS0` matching `init.qcom.rc` (`chown bluetooth net_bt`)
+        // and `android.hardware.bluetooth@aidl-service-qti`.
+        aliases.set_prop_str(
+            "hsuart0",
+            "/soc/qcom,qupv3_1_geni_se@ac0000/qcom,qup_uart@a94000",
+        );
 
         let soc = self.root.ensure_child_mut("soc");
         if let Some(qup) = soc.child_mut("qcom,qupv3_1_geni_se@ac0000") {
@@ -2007,9 +2053,18 @@ impl FdtBlob {
                 bt_uart.set_prop_str("compatible", "qcom,msm-geni-serial-hs");
                 bt_uart.set_prop_u64_cells("reg", &[0x00a9_4000, 0x4000]);
                 bt_uart.set_prop_str("reg-names", "se_phys");
+                // Level-high (4) matches `msm_geni_serial.ko` (`IRQF_TRIGGER_HIGH`) + Gunyah `GH_IRQFD_LEVEL`.
                 bt_uart.set_prop_u32_cells("interrupts", &[0, bt_uart_spi, 4]);
                 bt_uart.set_prop_str("clock-names", "se-clk");
                 bt_uart.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+                bt_uart.properties.insert(
+                    "pinctrl-names".to_string(),
+                    b"default\0active\0sleep\0shutdown\0".to_vec(),
+                );
+                bt_uart.set_prop_u32_cells("pinctrl-0", &[PHANDLE_PINCTRL_BT_UART]);
+                bt_uart.set_prop_u32_cells("pinctrl-1", &[PHANDLE_PINCTRL_BT_UART]);
+                bt_uart.set_prop_u32_cells("pinctrl-2", &[PHANDLE_PINCTRL_BT_UART]);
+                bt_uart.set_prop_u32_cells("pinctrl-3", &[PHANDLE_PINCTRL_BT_UART]);
                 bt_uart.set_prop_u32_cells("qcom,wakeup-byte", &[0xfd]);
                 bt_uart
                     .properties
@@ -2027,6 +2082,16 @@ impl FdtBlob {
             let mut bt = FdtNode::new("bt_peach");
             bt.set_prop_str("compatible", "qcom,peach-bt");
             bt.properties.insert("qcom,peach-bt".to_string(), Vec::new());
+            // Required by stock `cnss_utils.ko` (`of_find_node_with_property(NULL, "qcom,wlan")`)
+            // so `cnss_utils.ko` initializes cleanly and unblocks `btpower.ko` (`/dev/btpower`).
+            bt.properties.insert("qcom,wlan".to_string(), Vec::new());
+            // Stock `btpower.ko` `bt_power_populate_dt_pinfo` calls `pinctrl_lookup_state(p, "sw_ctrl")`
+            // without checking `IS_ERR(devm_pinctrl_get(dev))`, so `pinctrl-names` MUST include `sw_ctrl`.
+            bt.properties
+                .insert("pinctrl-names".to_string(), b"default\0sw_ctrl\0".to_vec());
+            bt.set_prop_u32_cells("pinctrl-0", &[PHANDLE_PINCTRL_BT_SW_CTRL]);
+            bt.set_prop_u32_cells("pinctrl-1", &[PHANDLE_PINCTRL_BT_SW_CTRL]);
+            bt.set_prop_u32_cells("qcom,bt-reset-gpio", &[PHANDLE_SUN_TLMM, 92, 0]);
             bt.set_prop_str("clock-names", "bt_rf_clk1");
             bt.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
             for supply in [
@@ -2044,6 +2109,329 @@ impl FdtBlob {
             }
             bt.set_prop_str("status", "okay");
             soc.children.push(bt);
+        }
+    }
+
+    /// Inject SM8750 PCIe0 Root Complex (`/soc/pcie@1c00000`, `qcom,pci-msm`),
+    /// MSI controller (`/soc/qcom,pcie0_msi@16110040`, `qcom,pci-msi`),
+    /// QRTR-MHI transport (`/soc/qcom,qrtr-mhi-cnss`), and WCN7851 platform
+    /// node (`/soc/qcom,cnss-peach@b0000000`, `supported-ids = <0x110e>`) for
+    /// native guest Wi-Fi (`wlan0`) with zero `virtio`.
+    pub fn inject_qcom_sm8750_wlan_peach(&mut self, msi_spis: &[u32]) {
+        const PHANDLE_UFS_CLK: u32 = 0x5001;
+        const PHANDLE_UFS_REG_0P9: u32 = 0x5002;
+        const PHANDLE_UFS_REG_1P2: u32 = 0x5005;
+        const PHANDLE_UFS_REG_1P8: u32 = 0x5006;
+        const PHANDLE_SUN_TLMM: u32 = 0x5017;
+        const PHANDLE_PCIE0_MSI: u32 = 0x5060;
+        const PHANDLE_PCIE0_RC: u32 = 0x5061;
+        const PHANDLE_PCIE0_RP: u32 = 0x5062;
+        const PHANDLE_CNSS_WLAN_MEM: u32 = 0x5063;
+        const PHANDLE_CNSS_PEACH: u32 = 0x5064;
+        const PHANDLE_CNSS_PCI0: u32 = 0x5065;
+        const PHANDLE_PINCTRL_PCIE0: u32 = 0x5067;
+        const PHANDLE_PINCTRL_CNSS: u32 = 0x5068;
+        const PHANDLE_DUMP_MEM: u32 = 0x5069;
+
+        {
+            let resv = self.root.ensure_child_mut("reserved-memory");
+            if resv.child("cnss_wlan_region").is_none() {
+                let mut r = FdtNode::new("cnss_wlan_region");
+                r.set_prop_str("compatible", "shared-dma-pool");
+                r.set_prop_u32_cells("size", &[0x00, 0x0200_0000]);
+                r.set_prop_u32_cells("alignment", &[0x00, 0x0040_0000]);
+                r.set_prop_u32_cells("alloc-ranges", &[0x00, 0x00, 0x00, 0xffff_ffff]);
+                r.properties.insert("reusable".to_string(), Vec::new());
+                r.set_prop_u32_cells("phandle", &[PHANDLE_CNSS_WLAN_MEM]);
+                resv.children.push(r);
+            }
+            if resv.child("dump_mem_region").is_none() {
+                let mut d = FdtNode::new("dump_mem_region");
+                d.set_prop_u32_cells("size", &[0x00, 0x0010_0000]);
+                d.set_prop_u32_cells("alloc-ranges", &[0x00, 0x8000_0000, 0x00, 0x7fff_ffff]);
+                d.set_prop_u32_cells("phandle", &[PHANDLE_DUMP_MEM]);
+                resv.children.push(d);
+            }
+            // Sony stock `rdtags.ko` registers a `rdtags_mem` resource spanning `[0..u64::MAX]`
+            // if no `rdtag_store_region` DT node is found, colliding with PCIe0 BAR/MEM windows.
+            if resv.child("rdtags_mem@9a200000").is_none() {
+                let mut r = FdtNode::new("rdtags_mem@9a200000");
+                r.set_prop_str("compatible", "rdtag_store_region");
+                r.set_prop_u64_cells("reg", &[0x9a20_0000, 0x0001_0000]);
+                r.properties.insert("no-map".to_string(), Vec::new());
+                resv.children.push(r);
+            }
+        }
+
+        let soc = self.root.ensure_child_mut("soc");
+
+        // 0) Qualcomm memory dump table (`memory_dump_v2.ko`, required by `cnss_pci_probe`)
+        if soc.child("mem_dump").is_none() {
+            let mut md = FdtNode::new("mem_dump");
+            md.set_prop_str("compatible", "qcom,mem-dump");
+            md.set_prop_u32_cells("memory-region", &[PHANDLE_DUMP_MEM]);
+            md.set_prop_str("status", "okay");
+            soc.children.push(md);
+        }
+
+        // Dedicated non-overlapping TLMM pinctrl states for PCIe0 and CNSS-Peach
+        if let Some(tlmm) = soc.child_mut("pinctrl@f000000") {
+            for (name, pin, phandle) in [
+                ("pcie0_pin_default", "gpio116", PHANDLE_PINCTRL_PCIE0),
+                ("cnss_pin_default", "gpio117", PHANDLE_PINCTRL_CNSS),
+            ] {
+                if tlmm.child(name).is_none() {
+                    let mut st = FdtNode::new(name);
+                    st.set_prop_u32_cells("phandle", &[phandle]);
+                    let mut mux = FdtNode::new("mux");
+                    mux.set_prop_str("pins", pin);
+                    mux.set_prop_str("function", "gpio");
+                    st.children.push(mux);
+                    let mut cfg = FdtNode::new("config");
+                    cfg.set_prop_str("pins", pin);
+                    cfg.set_prop_u32_cells("drive-strength", &[2]);
+                    cfg.properties.insert("bias-disable".to_string(), Vec::new());
+                    st.children.push(cfg);
+                    tlmm.children.push(st);
+                }
+            }
+        }
+
+        // 1) Qualcomm PCIe0 MSI controller (`qcom,pci-msi`, handled natively by `pci-msm-drv.ko`
+        // via `msm_msi_init` when referenced by `msi-parent`) backed by 32 edge GICv3 SPIs.
+        if soc.child("qcom,pcie0_msi@16110040").is_none() {
+            let mut msi = FdtNode::new("qcom,pcie0_msi@16110040");
+            msi.set_prop_str("compatible", "qcom,pci-msi");
+            msi.properties
+                .insert("msi-controller".to_string(), Vec::new());
+            msi.set_prop_u64_cells("reg", &[0x1711_0040, 0x0]);
+            let mut irqs = Vec::with_capacity(msi_spis.len() * 3);
+            for &spi in msi_spis {
+                irqs.push(0); // GIC_SPI
+                irqs.push(spi);
+                irqs.push(1); // IRQ_TYPE_EDGE_RISING
+            }
+            msi.set_prop_u32_cells("interrupts", &irqs);
+            msi.set_prop_u32_cells("phandle", &[PHANDLE_PCIE0_MSI]);
+            msi.set_prop_str("status", "okay");
+            soc.children.push(msi);
+        }
+
+        // 1b) PCIe CRM-v2 (`qcom,pcie-crm-v2`, label `pcie_crm`) required by CESTA
+        if soc.child("crm@1d01000").is_none() {
+            let mut crm = FdtNode::new("crm@1d01000");
+            crm.set_prop_str("label", "pcie_crm");
+            crm.set_prop_str("compatible", "qcom,pcie-crm-v2");
+            crm.set_prop_u64_cells(
+                "reg",
+                &[
+                    0x01d0_1000,
+                    0x2000,
+                    0x01d0_3000,
+                    0x0400,
+                    0x01d0_3400,
+                    0x0400,
+                    0x01d0_3800,
+                    0x2000,
+                    0x01d0_5800,
+                    0x0700,
+                    0x01d0_5f00,
+                    0x0100,
+                ],
+            );
+            crm.properties.insert(
+                "reg-names".to_string(),
+                b"base\0crm_b\0crm_b_pt\0crm_c\0crm_v\0common\0".to_vec(),
+            );
+            crm.set_prop_u32_cells("interrupts", &[0, 126, 1]);
+            crm.set_prop_str("interrupt-names", "pcie_crm_drv0");
+            crm.set_prop_u32_cells("clocks", &[PHANDLE_UFS_CLK]);
+            crm.set_prop_u32_cells("qcom,hw-drv-ids", &[0, 1]);
+            crm.set_prop_u32_cells("qcom,sw-drv-ids", &[0]);
+            crm.set_prop_str("status", "okay");
+            soc.children.push(crm);
+        }
+
+        // 2) SM8750 PCIe0 Root Complex (`qcom,pci-msm`)
+        if soc.child("pcie@1c00000").is_none() {
+            let mut pcie = FdtNode::new("pcie@1c00000");
+            pcie.set_prop_str("compatible", "qcom,pci-msm");
+            pcie.set_prop_str("device_type", "pci");
+            pcie.set_prop_u64_cells(
+                "reg",
+                &[
+                    0x01c0_0000,
+                    0x3000,
+                    0x01c0_6000,
+                    0x2000,
+                    0x3000_0000,
+                    0x0f1d,
+                    0x3000_0f20,
+                    0x00a8,
+                    0x3000_1000,
+                    0x1000,
+                    0x3010_0000,
+                    0x0010_0000,
+                    0x01d0_7000,
+                    0x7000,
+                ],
+            );
+            pcie.properties.insert(
+                "reg-names".to_string(),
+                b"parf\0phy\0dm_core\0elbi\0iatu\0conf\0pcie_sm\0".to_vec(),
+            );
+            pcie.set_prop_u32_cells("cell-index", &[0]);
+            pcie.set_prop_u32_cells("linux,pci-domain", &[0]);
+            pcie.set_prop_u32_cells("#address-cells", &[3]);
+            pcie.set_prop_u32_cells("#size-cells", &[2]);
+            // Child 3 cells + Parent (/soc) 2 cells + Size 2 cells
+            pcie.set_prop_u32_cells(
+                "ranges",
+                &[
+                    0x0100_0000,
+                    0x00,
+                    0x3020_0000,
+                    0x00,
+                    0x3020_0000,
+                    0x00,
+                    0x0010_0000,
+                    0x0200_0000,
+                    0x00,
+                    0x3030_0000,
+                    0x00,
+                    0x3030_0000,
+                    0x00,
+                    0x03d0_0000,
+                ],
+            );
+            pcie.set_prop_u32_cells(
+                "interrupts",
+                &[0, 121, 4, 0, 122, 4, 0, 123, 4, 0, 124, 4, 0, 125, 4],
+            );
+            pcie.properties.insert(
+                "interrupt-names".to_string(),
+                b"int_global_int\0int_a\0int_b\0int_c\0int_d\0".to_vec(),
+            );
+            // Route PCIe0 MSIs to `pci-msm-drv.ko`'s built-in `qcom,pci-msi` controller
+            pcie.set_prop_u32_cells("msi-parent", &[PHANDLE_PCIE0_MSI]);
+            pcie.set_prop_u32_cells("perst-gpio", &[PHANDLE_SUN_TLMM, 110, 0]);
+            pcie.set_prop_u32_cells("wake-gpio", &[PHANDLE_SUN_TLMM, 112, 0]);
+            pcie.set_prop_u32_cells("qcom,pcie-clkreq-pin", &[111]);
+            pcie.set_prop_u32_cells("qcom,pcie-clkreq-offset", &[0x2c48]);
+            pcie.set_prop_u32_cells("qcom,pcie-sm-branch-offset", &[0x1000]);
+            pcie.set_prop_u32_cells("qcom,pcie-sm-start-offset", &[0x1090]);
+            pcie.set_prop_u32_cells(
+                "qcom,pcie-sm-seq",
+                &[
+                    0x1c01_8081,
+                    0x7007_4002,
+                    0x5002_8000,
+                    0x2800_7003,
+                    0x8080_4002,
+                    0x7002_1c01,
+                    0x1800_1802,
+                    0x7000_5000,
+                    0x1000_4000,
+                    0x8081_4002,
+                    0x1800_1c01,
+                    0x1c01_8080,
+                    0x0000_0100,
+                ],
+            );
+            pcie.set_prop_u32_cells(
+                "qcom,pcie-sm-branch-seq",
+                &[0x04, 0x1c, 0x24, 0x2c, 0x00, 0x00, 0x00],
+            );
+            pcie.properties.insert(
+                "clock-names".to_string(),
+                b"pcie_pipe_clk\0pcie_0_aux_clk\0pcie_0_cfg_ahb_clk\0".to_vec(),
+            );
+            pcie.set_prop_u32_cells(
+                "clocks",
+                &[PHANDLE_UFS_CLK, PHANDLE_UFS_CLK, PHANDLE_UFS_CLK],
+            );
+            pcie.set_prop_u32_cells("qcom,pcie-clock-frequency", &[0, 0, 0]);
+            pcie.set_prop_u32_cells("clock-suppressible", &[0, 0, 0]);
+            pcie.properties
+                .insert("pinctrl-names".to_string(), b"default\0sleep\0".to_vec());
+            pcie.set_prop_u32_cells("pinctrl-0", &[PHANDLE_PINCTRL_PCIE0]);
+            pcie.set_prop_u32_cells("pinctrl-1", &[PHANDLE_PINCTRL_PCIE0]);
+            pcie.set_prop_u32_cells("gdsc-core-vdd-supply", &[PHANDLE_UFS_REG_1P8]);
+            pcie.set_prop_u32_cells("gdsc-phy-vdd-supply", &[PHANDLE_UFS_REG_1P8]);
+            pcie.properties.insert("dma-coherent".to_string(), Vec::new());
+            pcie.set_prop_u32_cells("qcom,boot-option", &[1]);
+            pcie.set_prop_u32_cells("qcom,aux-clk-freq", &[0x14]);
+            pcie.set_prop_u32_cells("qcom,ep-latency", &[0x0a]);
+            pcie.set_prop_u32_cells("qcom,pcie-phy-ver", &[0x5e]);
+            pcie.set_prop_u32_cells("qcom,phy-status-offset", &[0x414]);
+            pcie.set_prop_u32_cells("qcom,phy-status-bit", &[0x06]);
+            pcie.set_prop_u32_cells("qcom,phy-power-down-offset", &[0x440]);
+            pcie.set_prop_u32_cells("phandle", &[PHANDLE_PCIE0_RC]);
+            pcie.set_prop_str("status", "okay");
+
+            let mut rp = FdtNode::new("pcie0_rp");
+            rp.set_prop_u32_cells("reg", &[0, 0, 0, 0, 0]);
+            rp.set_prop_u32_cells("phandle", &[PHANDLE_PCIE0_RP]);
+            let mut ep = FdtNode::new("cnss_pci0");
+            ep.set_prop_u32_cells("reg", &[0, 0, 0, 0, 0]);
+            ep.set_prop_u32_cells("memory-region", &[PHANDLE_CNSS_WLAN_MEM]);
+            ep.set_prop_u32_cells("phandle", &[PHANDLE_CNSS_PCI0]);
+            rp.children.push(ep);
+            pcie.children.push(rp);
+
+            soc.children.push(pcie);
+        }
+
+        // 3) QRTR-MHI client node for WCN7851 (PCI ID 0x110e)
+        if soc.child("qcom,qrtr-mhi-cnss").is_none() {
+            let mut qmhi = FdtNode::new("qcom,qrtr-mhi-cnss");
+            qmhi.set_prop_str("compatible", "qcom,qrtr-mhi");
+            qmhi.set_prop_u32_cells("qcom,dev-id", &[0x110e]);
+            qmhi.set_prop_u32_cells("qcom,net-id", &[1]);
+            qmhi.properties
+                .insert("qcom,low-latency".to_string(), Vec::new());
+            qmhi.set_prop_str("status", "okay");
+            soc.children.push(qmhi);
+        }
+
+        // 4) Qualcomm CNSS2 Peach platform node (`qcom,cnss-peach`)
+        if soc.child("qcom,cnss-peach@b0000000").is_none() {
+            let mut cnss = FdtNode::new("qcom,cnss-peach@b0000000");
+            cnss.set_prop_str("compatible", "qcom,cnss-peach");
+            cnss.set_prop_u64_cells("reg", &[0xb000_0000, 0x10000]);
+            cnss.set_prop_str("reg-names", "smmu_iova_ipa");
+            cnss.set_prop_u32_cells("supported-ids", &[0x110e]);
+            cnss.set_prop_u32_cells("qcom,wlan-rc-num", &[0]);
+            cnss.properties.insert("qcom,wlan".to_string(), Vec::new());
+            cnss.properties
+                .insert("qcom,same-dt-multi-dev".to_string(), Vec::new());
+            cnss.set_prop_u32_cells("wlan-en-gpio", &[PHANDLE_SUN_TLMM, 113, 0]);
+            cnss.set_prop_u32_cells("qcom,bt-en-gpio", &[PHANDLE_SUN_TLMM, 93, 0]);
+            cnss.set_prop_u32_cells("qcom,sw-ctrl-gpio", &[PHANDLE_SUN_TLMM, 114, 0]);
+            cnss.set_prop_u32_cells("qcom,wlan-sw-ctrl-gpio", &[PHANDLE_SUN_TLMM, 115, 0]);
+            cnss.properties.insert(
+                "pinctrl-names".to_string(),
+                b"wlan_en_active\0wlan_en_sleep\0sw_ctrl\0sw_ctrl_wl_cx\0sol_default\0".to_vec(),
+            );
+            for idx in 0..5 {
+                cnss.set_prop_u32_cells(&format!("pinctrl-{idx}"), &[PHANDLE_PINCTRL_CNSS]);
+            }
+            cnss.set_prop_u32_cells("wlan-txrx-intr-cpumask", &[0x03, 0x30]);
+            for (supply, cfg_prop, phandle, uv) in [
+                ("vdd-wlan-io-supply", "qcom,vdd-wlan-io-config", PHANDLE_UFS_REG_1P8, 1_800_000u32),
+                ("vdd-wlan-io12-supply", "qcom,vdd-wlan-io12-config", PHANDLE_UFS_REG_1P2, 1_200_000u32),
+                ("vdd-wlan-aon-supply", "qcom,vdd-wlan-aon-config", PHANDLE_UFS_REG_0P9, 912_000u32),
+                ("vdd-wlan-dig-supply", "qcom,vdd-wlan-dig-config", PHANDLE_UFS_REG_0P9, 912_000u32),
+                ("vdd-wlan-rfa1-supply", "qcom,vdd-wlan-rfa1-config", PHANDLE_UFS_REG_1P8, 1_800_000u32),
+                ("vdd-wlan-rfa2-supply", "qcom,vdd-wlan-rfa2-config", PHANDLE_UFS_REG_1P2, 1_200_000u32),
+                ("vdd-wlan-ant-share-supply", "qcom,vdd-wlan-ant-share-config", PHANDLE_UFS_REG_1P8, 1_800_000u32),
+            ] {
+                cnss.set_prop_u32_cells(supply, &[phandle]);
+                cnss.set_prop_u32_cells(cfg_prop, &[uv, uv, 0, 0, 1]);
+            }
+            cnss.set_prop_u32_cells("phandle", &[PHANDLE_CNSS_PEACH]);
+            cnss.set_prop_str("status", "okay");
+            soc.children.push(cnss);
         }
     }
 
@@ -2373,12 +2761,16 @@ mod tests {
         blob.inject_qcom_sm8750_ipcc_glink(46);
         blob.inject_qcom_sm8750_xhci_net(47);
         blob.inject_qcom_sm8750_bt_hci(48);
+        blob.inject_qcom_sm8750_wlan_peach(&[50, 51, 52, 53]);
         blob.sanitize(&StealthConfig::default());
 
         let reparsed = FdtBlob::from_bytes(&blob.to_bytes()).unwrap();
         let soc = reparsed.root.child("soc").unwrap();
         assert!(soc.child("usb@a600000").is_some());
         assert!(soc.child("bt_peach").is_some());
+        assert!(soc.child("pcie@1c00000").is_some());
+        assert!(soc.child("qcom,pcie0_msi@16110040").is_some());
+        assert!(soc.child("qcom,cnss-peach@b0000000").is_some());
         let qup = soc.child("qcom,qupv3_1_geni_se@ac0000").unwrap();
         assert!(qup.child("qcom,qup_uart@a94000").is_some());
         assert!(reparsed.audit_stealth(DEFAULT_FORBIDDEN_MARKERS).is_empty());

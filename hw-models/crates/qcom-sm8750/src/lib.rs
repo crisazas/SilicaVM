@@ -12,6 +12,7 @@ pub mod host_audio;
 pub mod host_buttons;
 pub mod host_sensors;
 pub mod host_touch;
+pub mod host_wifi;
 pub mod ipcc_glink;
 pub mod keymint_crypto;
 pub mod keymint_ta;
@@ -28,6 +29,7 @@ pub mod thermal;
 pub mod uart;
 pub mod ufs_ice;
 pub mod ufs_phy;
+pub mod wlan_peach;
 pub mod xhci_net;
 
 pub use bt_hci::{
@@ -44,6 +46,9 @@ pub use host_audio::{CaptureRequest, HapticPulse, HostAudioBridge, PlaybackSubmi
 pub use host_buttons::{spawn_host_button_bridge, HostButton};
 pub use host_sensors::{HostSensorBridge, HostSensorSample};
 pub use host_touch::{discover_host_touchscreen, spawn_host_touch_bridge, wake_host_touchscreen};
+pub use host_wifi::{
+    DhcpLease, HostWifiAuth, HostWifiBridge, HostWifiBss, HostWifiSecurity, HostWifiStatus,
+};
 pub use ipcc_glink::{
     build_gpr_rd_done_v2, build_gpr_wr_done_v2, GlinkQrtrSensorHub, GprAudioEvent,
     SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, SM8750_IPCC_BASE,
@@ -76,4 +81,12 @@ pub use uart::Sm8750GeniUart;
 pub use ufs_ice::{Sm8750IceEngine, Sm8750UfsIceStub, UfsLun};
 pub use net_nat::{UserspaceNatGateway, GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
 pub use ufs_phy::{Sm8750UfsPhyStub, SM8750_UFS_PHY_MMIO_BASE};
+pub use wlan_peach::{
+    Sm8750WlanPeach, WlanMmioRegion, SM8750_PCIE0_BAR0_BASE, SM8750_PCIE0_BAR0_SIZE,
+    SM8750_PCIE0_CONF_BASE, SM8750_PCIE0_CONF_SIZE, SM8750_PCIE0_DMCORE_BASE,
+    SM8750_PCIE0_DMCORE_SIZE, SM8750_PCIE0_IATU_BASE, SM8750_PCIE0_IATU_SIZE,
+    SM8750_PCIE0_MSI_DOORBELL_ADDR, SM8750_PCIE0_MSI_VECTORS, SM8750_PCIE0_PARF_BASE,
+    SM8750_PCIE0_PARF_SIZE, SM8750_PCIE0_PHY_BASE, SM8750_PCIE0_PHY_SIZE,
+    SM8750_PCIE0_CRM_BASE, SM8750_PCIE0_CRM_SIZE, SM8750_PCIE0_SM_BASE, SM8750_PCIE0_SM_SIZE,
+};
 pub use xhci_net::{Sm8750XhciNet, SM8750_XHCI_BASE, SM8750_XHCI_SIZE};
