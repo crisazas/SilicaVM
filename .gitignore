@@ -32,7 +32,9 @@ keyboxes/
 *.download
 *.tmp
 *.xml.keybox
+*keybox*.xml
 keybox.xml
+/*.xml
 
 # Local secrets & environment overrides
 .env
