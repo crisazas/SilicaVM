@@ -331,19 +331,24 @@ impl SmmuSharedState {
                 }
             } else {
                 with_page(table_pa, &mut |buf: &[u8; 4096]| {
+                    let entries: [u64; 512] = unsafe {
+                        // SAFETY: `[u8; 4096]` has identical size to `[u64; 512]`; ARM64 is
+                        // little-endian and `read_unaligned` handles any alignment cleanly.
+                        core::ptr::read_unaligned(buf.as_ptr() as *const [u64; 512])
+                    };
                     for grp in 0..128usize {
-                        let base_off = grp * 32;
-                        let d0 = u64::from_le_bytes(buf[base_off..base_off + 8].try_into().unwrap());
-                        let d1 = u64::from_le_bytes(buf[base_off + 8..base_off + 16].try_into().unwrap());
-                        let d2 = u64::from_le_bytes(buf[base_off + 16..base_off + 24].try_into().unwrap());
-                        let d3 = u64::from_le_bytes(buf[base_off + 24..base_off + 32].try_into().unwrap());
+                        let base = grp * 4;
+                        let d0 = u64::from_le(entries[base]);
+                        let d1 = u64::from_le(entries[base + 1]);
+                        let d2 = u64::from_le(entries[base + 2]);
+                        let d3 = u64::from_le(entries[base + 3]);
                         if (d0 | d1 | d2 | d3) == 0 {
                             continue;
                         }
                         let descs = [d0, d1, d2, d3];
                         for (lane, &desc) in descs.iter().enumerate() {
                             if (desc & 0x3) == 3 {
-                                let idx = (grp * 4 + lane) as u64;
+                                let idx = (base + lane) as u64;
                                 let va = va_prefix | (idx << 12);
                                 let page_pa = desc & 0x0000_ffff_ffff_f000;
                                 let writable = (desc & (1u64 << 7)) == 0;
@@ -468,6 +473,116 @@ impl SmmuSharedState {
             off += chunk;
         }
         out
+    }
+
+    /// Zero-copy variant of `translate_range_spans` that inspects guest L1/L2/L3 page-table
+    /// pages directly via `with_page` and reuses `out` across 120 Hz display frames.
+    pub fn translate_range_spans_zero_copy_into<F>(
+        ttbr0: u64,
+        tcr: u32,
+        start_iova: u64,
+        total_len: usize,
+        with_page: &F,
+        out: &mut Vec<(usize, u64, usize)>,
+    ) where
+        F: Fn(u64, &mut dyn FnMut(&[u8; 4096])),
+    {
+        out.clear();
+        let root_pa = ttbr0 & 0x0000_ffff_ffff_f000;
+        if root_pa == 0 || total_len == 0 {
+            return;
+        }
+        let tsz = tcr & 0x3f;
+        let start_level: u32 = if tsz > 0 && tsz <= 24 { 0 } else { 1 };
+        let mut off = 0usize;
+
+        while off < total_len {
+            let iova = start_iova + off as u64;
+            let mut table_pa = root_pa;
+            let mut resolved_block: Option<(u64, u64)> = None;
+            let mut ok = true;
+
+            for level in start_level..3 {
+                let shift = 39 - level * 9;
+                let idx = ((iova >> shift) & 0x1ff) as usize;
+                let mut desc_opt: Option<u64> = None;
+                with_page(table_pa, &mut |buf| {
+                    desc_opt = Some(u64::from_le_bytes(
+                        buf[idx * 8..idx * 8 + 8].try_into().unwrap(),
+                    ));
+                });
+                let Some(desc) = desc_opt else {
+                    ok = false;
+                    break;
+                };
+                let ty = desc & 0x3;
+                if ty == 1 {
+                    let mask = (1u64 << shift) - 1;
+                    let base = (desc & 0x0000_ffff_ffff_f000) & !mask;
+                    resolved_block = Some((base, mask));
+                    break;
+                } else if ty == 3 {
+                    table_pa = desc & 0x0000_ffff_ffff_f000;
+                    if table_pa == 0 {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if let Some((blk_base, blk_mask)) = resolved_block {
+                let pa = blk_base | (iova & blk_mask);
+                let blk_rem = ((blk_mask + 1) - (iova & blk_mask)) as usize;
+                let take = blk_rem.min(total_len - off);
+                if let Some(last) = out.last_mut() {
+                    if last.0 + last.2 == off && last.1 + last.2 as u64 == pa {
+                        last.2 += take;
+                    } else {
+                        out.push((off, pa, take));
+                    }
+                } else {
+                    out.push((off, pa, take));
+                }
+                off += take;
+                continue;
+            }
+
+            // Walk all pages covered by this single L3 table (up to 2 MiB) in one zero-copy borrow.
+            let l3_end_iova = (iova & !0x1f_ffff) + 0x20_0000;
+            let l3_rem = (l3_end_iova - iova) as usize;
+            let window_end = (off + l3_rem).min(total_len);
+            if ok {
+                with_page(table_pa, &mut |l3_buf| {
+                    let mut cur = off;
+                    while cur < window_end {
+                        let cur_iova = start_iova + cur as u64;
+                        let page_off = (cur_iova as usize) & 0xfff;
+                        let chunk = (4096 - page_off).min(window_end - cur);
+                        let l3_idx = ((cur_iova >> 12) & 0x1ff) as usize;
+                        let desc = u64::from_le_bytes(
+                            l3_buf[l3_idx * 8..l3_idx * 8 + 8].try_into().unwrap(),
+                        );
+                        if (desc & 0x3) == 3 {
+                            let pa = (desc & 0x0000_ffff_ffff_f000) | (page_off as u64);
+                            if let Some(last) = out.last_mut() {
+                                if last.0 + last.2 == cur && last.1 + last.2 as u64 == pa {
+                                    last.2 += chunk;
+                                } else {
+                                    out.push((cur, pa, chunk));
+                                }
+                            } else {
+                                out.push((cur, pa, chunk));
+                            }
+                        }
+                        cur += chunk;
+                    }
+                });
+            }
+            off = window_end;
+        }
     }
 
     /// Walk an ARM64 4 KiB LPAE Stage-1 page table rooted at `ttbr0` (with `tcr` T0SZ)

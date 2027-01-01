@@ -1094,6 +1094,7 @@ impl MdssDisplayAdapter {
         let mut page_flip_ok = true;
         let mut presented_count: u64 = 0;
         let mut trace_budget: u32 = 16;
+        let mut spans: Vec<(usize, u64, usize)> = Vec::with_capacity(512);
 
         loop {
             let (frame, ctx) = {
@@ -1179,18 +1180,26 @@ impl MdssDisplayAdapter {
                 if let Some(ufb) = host_ubwc_fbs.get_mut(target_idx) {
                     let dst = ufb.pixels_mut();
                     let total = dst.len();
-                    let spans = SmmuSharedState::translate_range_spans(
+                    SmmuSharedState::translate_range_spans_zero_copy_into(
                         ctx.ttbr0,
                         ctx.tcr,
                         u64::from(frame.meta_iova),
                         total,
-                        &|pa, buf| read_guest_page(&mem, pa, buf),
+                        &|pa, f| {
+                            if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), 4096) {
+                                // SAFETY: `vslice` is a valid 4096-byte slice into crosvm's live guest RAM mmap.
+                                let page = unsafe { &*(vslice.as_ptr() as *const [u8; 4096]) };
+                                f(page);
+                            }
+                        },
+                        &mut spans,
                     );
                     for &(dst_off, pa, len) in &spans {
-                        let _ = mem.read_exact_at_addr(
-                            &mut dst[dst_off..dst_off + len],
-                            GuestAddress(pa),
-                        );
+                        if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), len) {
+                            // SAFETY: `vslice` is valid for `len` bytes of live guest RAM.
+                            let src = unsafe { std::slice::from_raw_parts(vslice.as_ptr(), len) };
+                            dst[dst_off..dst_off + len].copy_from_slice(src);
+                        }
                     }
                     // Drain ARM64 write-combining stores into DRAM before handing the UBWC buffer
                     // to the host DPU so zero un-flushed 64B tiles appear as blue micro-glitches.
@@ -1271,22 +1280,29 @@ impl MdssDisplayAdapter {
                 let copy_h = (frame.height as usize).min(linear_fb.height as usize);
                 if copy_w > 0 && copy_h > 0 {
                     let total = copy_h * src_stride;
-                    let spans = SmmuSharedState::translate_range_spans(
+                    SmmuSharedState::translate_range_spans_zero_copy_into(
                         ctx.ttbr0,
                         ctx.tcr,
                         u64::from(frame.iova),
                         total,
-                        &|pa, buf| read_guest_page(&mem, pa, buf),
+                        &|pa, f| {
+                            if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), 4096) {
+                                let page = unsafe { &*(vslice.as_ptr() as *const [u8; 4096]) };
+                                f(page);
+                            }
+                        },
+                        &mut spans,
                     );
                     let pixels = linear_fb.pixels_mut();
                     if src_stride == dst_stride {
                         for &(dst_off, pa, len) in &spans {
                             let end = (dst_off + len).min(pixels.len());
                             if end > dst_off {
-                                let _ = mem.read_exact_at_addr(
-                                    &mut pixels[dst_off..end],
-                                    GuestAddress(pa),
-                                );
+                                let copy_len = end - dst_off;
+                                if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), copy_len) {
+                                    let src = unsafe { std::slice::from_raw_parts(vslice.as_ptr(), copy_len) };
+                                    pixels[dst_off..end].copy_from_slice(src);
+                                }
                             }
                         }
                     } else {
@@ -2831,19 +2847,38 @@ impl KgslWorkerClient {
     }
 }
 
-struct KgslWorkerPool {
-    workers: Vec<KgslWorkerClient>,
-    ttbr0_hits: HashMap<u64, u32>,
+struct WorkerLaneHandle {
+    slot: usize,
+    tx: std::sync::mpsc::Sender<LaneMsg>,
+    alive: Arc<AtomicBool>,
+    assigned_ttbr0: u64,
+    last_used_seq: u64,
+}
+
+enum LaneMsg {
+    Exec {
+        cmd: PendingGmuCmd,
+        gmu_ttbr0: u64,
+        gmu_tcr: u32,
+    },
+    SyncBarrier(Arc<(std::sync::Mutex<bool>, Condvar)>),
+}
+
+struct KgslLanePool {
+    lanes: Vec<WorkerLaneHandle>,
+    ttbr0_hits: HashMap<u64, u64>,
     seq: u64,
+    next_slot: usize,
     spawn_disabled: bool,
 }
 
-impl Default for KgslWorkerPool {
+impl Default for KgslLanePool {
     fn default() -> Self {
         Self {
-            workers: Vec::with_capacity(MAX_KGSL_WORKERS),
+            lanes: Vec::with_capacity(MAX_KGSL_WORKERS),
             ttbr0_hits: HashMap::with_capacity(64),
             seq: 0,
+            next_slot: 0,
             spawn_disabled: std::env::var("SILICAVM_GPU_SINGLE_PROC")
                 .map(|v| v == "1")
                 .unwrap_or(false),
@@ -2851,30 +2886,316 @@ impl Default for KgslWorkerPool {
     }
 }
 
-impl KgslWorkerPool {
-    fn select_worker(&mut self, mem: &GuestMemory, pt_ttbr0: u64) -> Option<usize> {
+impl KgslLanePool {
+    fn retire_cmd_and_signal(
+        inner: &Arc<std::sync::Mutex<Adreno830MmioProxy>>,
+        mem: &GuestMemory,
+        smmu: &Arc<std::sync::Mutex<SmmuSharedState>>,
+        irq: &Option<Arc<IrqLevelEvent>>,
+        cmd: &PendingGmuCmd,
+        gmu_ttbr0: u64,
+        gmu_tcr: u32,
+    ) {
+        let retired_irq = if let Ok(mut guard) = inner.lock() {
+            let ok = guard.retire_pending_cmd(
+                cmd,
+                |iova| {
+                    let pa = SmmuSharedState::walk_ttbr0(gmu_ttbr0, gmu_tcr, iova, &|p| {
+                        read_guest_u64(mem, p)
+                    })?;
+                    let mut b = [0u8; 4];
+                    mem.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
+                    Some(u32::from_le_bytes(b))
+                },
+                |iova, val| {
+                    let Some(pa) = SmmuSharedState::walk_ttbr0(gmu_ttbr0, gmu_tcr, iova, &|p| {
+                        read_guest_u64(mem, p)
+                    }) else {
+                        return false;
+                    };
+                    mem.write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                        .is_ok()
+                },
+                |gpuaddr, val| {
+                    let Ok(st) = smmu.lock() else {
+                        return false;
+                    };
+                    let Some((_, pa)) =
+                        st.translate_iova(None, gpuaddr, |p| read_guest_u64(mem, p))
+                    else {
+                        return false;
+                    };
+                    mem.write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                        .is_ok()
+                },
+            );
+            ok && guard.hfi_irq_pending()
+        } else {
+            false
+        };
+        if retired_irq {
+            if let Some(ref evt) = irq {
+                let _ = evt.trigger();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_lane(
+        slot: usize,
+        mem: GuestMemory,
+        inner: Arc<std::sync::Mutex<Adreno830MmioProxy>>,
+        smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
+        irq: Option<Arc<IrqLevelEvent>>,
+        submit_counter: Arc<std::sync::atomic::AtomicU64>,
+        err_counter: Arc<std::sync::atomic::AtomicU64>,
+        initial_ttbr0: u64,
+        seq: u64,
+    ) -> Result<WorkerLaneHandle, String> {
+        let mut client = KgslWorkerClient::spawn(slot, &mem, initial_ttbr0, seq)?;
+        let (tx, rx) = std::sync::mpsc::channel::<LaneMsg>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_worker = Arc::clone(&alive);
+
+        let _ = std::thread::Builder::new()
+            .name(format!("silicavm-gpu-w{slot}"))
+            .spawn(move || {
+                let mut spans_buf: Vec<(u64, u64, u64, bool)> = Vec::with_capacity(1024);
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LaneMsg::SyncBarrier(pair) => {
+                            let (lock, cvar) = &*pair;
+                            if let Ok(mut done) = lock.lock() {
+                                *done = true;
+                                cvar.notify_all();
+                            }
+                        }
+                        LaneMsg::Exec {
+                            cmd,
+                            gmu_ttbr0,
+                            gmu_tcr,
+                        } => {
+                            if cmd.msg_id == 130 && !cmd.ibs.is_empty() && cmd.pt_ttbr0 != 0 {
+                                let t_start = Instant::now();
+                                let ib0 = cmd.ibs[0];
+                                let tsz = if SmmuSharedState::walk_table(
+                                    cmd.pt_ttbr0,
+                                    25,
+                                    ib0.0,
+                                    &|p| read_guest_u64(&mem, p),
+                                )
+                                .is_some()
+                                {
+                                    Some(25u32)
+                                } else if SmmuSharedState::walk_table(
+                                    cmd.pt_ttbr0,
+                                    16,
+                                    ib0.0,
+                                    &|p| read_guest_u64(&mem, p),
+                                )
+                                .is_some()
+                                {
+                                    Some(16u32)
+                                } else {
+                                    None
+                                };
+
+                                let exec_res = if let Some(tsz) = tsz {
+                                    SmmuSharedState::enumerate_table_spans_zero_copy_into(
+                                        cmd.pt_ttbr0,
+                                        tsz,
+                                        &|pa, f| {
+                                            if let Ok(vslice) =
+                                                mem.get_slice_at_addr(GuestAddress(pa), 4096)
+                                            {
+                                                let page = unsafe {
+                                                    &*(vslice.as_ptr() as *const [u8; 4096])
+                                                };
+                                                f(page);
+                                            }
+                                        },
+                                        &mut spans_buf,
+                                    );
+                                    if spans_buf.is_empty() {
+                                        Err((
+                                            false,
+                                            format!(
+                                                "0 pages in ttbr0={:#x} (tsz={tsz})",
+                                                cmd.pt_ttbr0
+                                            ),
+                                        ))
+                                    } else {
+                                        let min_va = spans_buf.first().map(|p| p.0).unwrap_or(0);
+                                        let max_va =
+                                            spans_buf.last().map(|p| p.0 + p.2).unwrap_or(0);
+                                        let mut ib_head = [0u32; 4];
+                                        if let Some(ib_pa) = SmmuSharedState::walk_table(
+                                            cmd.pt_ttbr0,
+                                            tsz,
+                                            ib0.0,
+                                            &|p| read_guest_u64(&mem, p),
+                                        ) {
+                                            let mut raw = [0u8; 16];
+                                            if mem
+                                                .read_exact_at_addr(&mut raw, GuestAddress(ib_pa))
+                                                .is_ok()
+                                            {
+                                                for j in 0..4 {
+                                                    ib_head[j] = u32::from_le_bytes(
+                                                        raw[j * 4..(j + 1) * 4].try_into().unwrap(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let walk_us = t_start.elapsed().as_micros();
+                                        client
+                                            .exec_ibs(
+                                                cmd.ctxt_id,
+                                                cmd.ctx_flags,
+                                                cmd.pt_ttbr0,
+                                                min_va,
+                                                max_va,
+                                                &cmd.ibs,
+                                                &spans_buf,
+                                            )
+                                            .map(|rep| (rep, min_va, max_va, ib_head, walk_us))
+                                    }
+                                } else {
+                                    Err((
+                                        false,
+                                        format!(
+                                            "ib0={:#x} unmapped in ttbr0={:#x}",
+                                            ib0.0, cmd.pt_ttbr0
+                                        ),
+                                    ))
+                                };
+
+                                match exec_res {
+                                    Ok((rep, min_va, max_va, head, walk_us)) => {
+                                        let n = submit_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if n <= 8 || n % 2000 == 0 {
+                                            base::info!(
+                                                "[silicavm-gpu] EXEC OK #{} [W{}] ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out=0 miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB vbo={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
+                                                n,
+                                                slot,
+                                                cmd.pt_ttbr0,
+                                                cmd.ctxt_id,
+                                                cmd.ctx_flags,
+                                                cmd.timestamp,
+                                                rep.host_ts,
+                                                cmd.ibs.len(),
+                                                ib0.0,
+                                                ib0.1,
+                                                rep.rebound,
+                                                rep.missed,
+                                                walk_us + rep.in_us,
+                                                rep.gpu_us,
+                                                rep.out_us,
+                                                min_va,
+                                                max_va,
+                                                rep.svm_cnt,
+                                                rep.svm_mb,
+                                                rep.vbo_ent,
+                                                rep.vbo_mb,
+                                                rep.chunks,
+                                                rep.ctxs,
+                                                head[0],
+                                                head[1],
+                                                head[2],
+                                                head[3],
+                                            );
+                                        }
+                                    }
+                                    Err((fatal_ipc, msg)) => {
+                                        let ec = err_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if ec <= 16 || ec % 100 == 0 {
+                                            base::warn!(
+                                                "[silicavm-gpu] EXEC ERR #{} [W{}] ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
+                                                ec,
+                                                slot,
+                                                cmd.pt_ttbr0,
+                                                cmd.ctxt_id,
+                                                cmd.ctx_flags,
+                                                cmd.timestamp,
+                                                ib0.0,
+                                                ib0.1,
+                                                msg
+                                            );
+                                        }
+                                        if fatal_ipc {
+                                            alive_worker.store(false, Ordering::Release);
+                                            Self::retire_cmd_and_signal(
+                                                &inner, &mem, &smmu, &irq, &cmd, gmu_ttbr0, gmu_tcr,
+                                            );
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+
+                            Self::retire_cmd_and_signal(
+                                &inner, &mem, &smmu, &irq, &cmd, gmu_ttbr0, gmu_tcr,
+                            );
+                        }
+                    }
+                }
+                alive_worker.store(false, Ordering::Release);
+            });
+
+        Ok(WorkerLaneHandle {
+            slot,
+            tx,
+            alive,
+            assigned_ttbr0: initial_ttbr0,
+            last_used_seq: seq,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_lane(
+        &mut self,
+        mem: &GuestMemory,
+        inner: &Arc<std::sync::Mutex<Adreno830MmioProxy>>,
+        smmu: &Arc<std::sync::Mutex<SmmuSharedState>>,
+        irq: &Option<Arc<IrqLevelEvent>>,
+        submit_counter: &Arc<std::sync::atomic::AtomicU64>,
+        err_counter: &Arc<std::sync::atomic::AtomicU64>,
+        pt_ttbr0: u64,
+    ) -> Option<usize> {
+        self.lanes.retain(|l| l.alive.load(Ordering::Acquire));
         self.seq = self.seq.wrapping_add(1).max(1);
         let cur_seq = self.seq;
+        let _ = self
+            .ttbr0_hits
+            .entry(pt_ttbr0)
+            .and_modify(|h| *h = h.saturating_add(1))
+            .or_insert(1);
 
-        if let Some(idx) = self.workers.iter().position(|w| w.assigned_ttbr0 == pt_ttbr0) {
-            self.workers[idx].last_used_seq = cur_seq;
+        if let Some(idx) = self.lanes.iter().position(|l| l.assigned_ttbr0 == pt_ttbr0) {
+            self.lanes[idx].last_used_seq = cur_seq;
             return Some(idx);
         }
         if self.spawn_disabled {
             return None;
         }
-        // Lazily populate up to `MAX_KGSL_WORKERS` (3 × 64 GiB = 192 GiB total, less kernel
-        // metadata than a single 240 GiB VBO). Once all 3 workers exist, always route any
-        // overflow `ttbr0` to the least-recently-used worker so `inproc` never allocates a
-        // redundant 4th VBO in crosvm.
-        let _ = self.ttbr0_hits.entry(pt_ttbr0).and_modify(|h| *h = h.saturating_add(1)).or_insert(1);
 
-        if self.workers.len() < MAX_KGSL_WORKERS {
-            let slot = self.workers.len();
-            match KgslWorkerClient::spawn(slot, mem, pt_ttbr0, cur_seq) {
-                Ok(w) => {
-                    self.workers.push(w);
-                    return Some(slot);
+        if self.lanes.len() < MAX_KGSL_WORKERS {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            match Self::spawn_lane(
+                slot,
+                mem.clone(),
+                Arc::clone(inner),
+                Arc::clone(smmu),
+                irq.clone(),
+                Arc::clone(submit_counter),
+                Arc::clone(err_counter),
+                pt_ttbr0,
+                cur_seq,
+            ) {
+                Ok(lane) => {
+                    self.lanes.push(lane);
+                    return Some(self.lanes.len() - 1);
                 }
                 Err(e) => {
                     base::warn!("[silicavm-gpu] isolated KGSL worker unavailable ({e}); using in-process mirror");
@@ -2884,17 +3205,56 @@ impl KgslWorkerPool {
             }
         }
 
-        if let Some((lru_idx, _)) = self
-            .workers
+        // Permanently pin the worker holding the #1 highest-hit `ttbr0` (SurfaceFlinger) so
+        // it is NEVER evicted when multiple foreground/background apps rotate through W1/W2.
+        let pinned_idx = self
+            .lanes
             .iter()
             .enumerate()
-            .min_by_key(|&(_, w)| w.last_used_seq)
-        {
-            self.workers[lru_idx].assigned_ttbr0 = pt_ttbr0;
-            self.workers[lru_idx].last_used_seq = cur_seq;
-            return Some(lru_idx);
+            .max_by_key(|&(_, l)| self.ttbr0_hits.get(&l.assigned_ttbr0).copied().unwrap_or(0))
+            .map(|(i, _)| i);
+
+        let lru_idx = self
+            .lanes
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != pinned_idx || self.lanes.len() == 1)
+            .min_by_key(|&(_, l)| l.last_used_seq)
+            .map(|(i, _)| i);
+
+        if let Some(idx) = lru_idx {
+            self.lanes[idx].assigned_ttbr0 = pt_ttbr0;
+            self.lanes[idx].last_used_seq = cur_seq;
+            return Some(idx);
         }
         None
+    }
+
+    fn sync_all_lanes(&mut self) {
+        self.lanes.retain(|l| l.alive.load(Ordering::Acquire));
+        let mut barriers = Vec::with_capacity(self.lanes.len());
+        for lane in &self.lanes {
+            let pair = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+            if lane.tx.send(LaneMsg::SyncBarrier(Arc::clone(&pair))).is_ok() {
+                barriers.push(pair);
+            }
+        }
+        for pair in barriers {
+            let (lock, cvar) = &*pair;
+            if let Ok(mut done) = lock.lock() {
+                while !*done {
+                    match cvar.wait_timeout(done, std::time::Duration::from_secs(3)) {
+                        Ok((g, res)) => {
+                            done = g;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2940,14 +3300,15 @@ impl AdrenoGpuAdapter {
             .name("silicavm-gpu".to_string())
             .spawn(move || {
                 let mut host_mirror: Option<HostKgslContextMirror> = None;
-                let mut worker_pool = KgslWorkerPool::default();
+                let mut lane_pool = KgslLanePool::default();
                 let mut mirror_sync = GpuMirrorSyncState::default();
-                let mut exec_log_budget: u32 = 8;
-                let mut err_count: u64 = 0;
+                let submit_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let err_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
                 while let Ok(msg) = gpu_rx.recv() {
                     match msg {
                         GpuWorkerMsg::SyncBarrier(pair) => {
+                            lane_pool.sync_all_lanes();
                             let (lock, cvar) = &*pair;
                             if let Ok(mut done) = lock.lock() {
                                 *done = true;
@@ -2959,11 +3320,39 @@ impl AdrenoGpuAdapter {
                             gmu_ttbr0,
                             gmu_tcr,
                         } => {
+                            if has_host_kgsl && cmd.pt_ttbr0 != 0 {
+                                if let Some(lane_idx) = lane_pool.select_lane(
+                                    &worker_mem,
+                                    &worker_inner,
+                                    &worker_smmu,
+                                    &worker_irq,
+                                    &submit_counter,
+                                    &err_counter,
+                                    cmd.pt_ttbr0,
+                                ) {
+                                    if lane_pool.lanes[lane_idx]
+                                        .tx
+                                        .send(LaneMsg::Exec {
+                                            cmd,
+                                            gmu_ttbr0,
+                                            gmu_tcr,
+                                        })
+                                        .is_ok()
+                                    {
+                                        continue;
+                                    }
+                                    // Lane died unexpectedly; fall through to next recv after cleanup.
+                                    lane_pool.lanes[lane_idx]
+                                        .alive
+                                        .store(false, Ordering::Release);
+                                    continue;
+                                }
+                            }
+
                             if has_host_kgsl && cmd.msg_id == 130 && !cmd.ibs.is_empty() {
                                 let ib0 = cmd.ibs.first().copied().unwrap_or((0, 0));
-                                match Self::execute_guest_ibs_on_host(
+                                match Self::execute_guest_ibs_inproc(
                                     &mut host_mirror,
-                                    &mut worker_pool,
                                     &mut mirror_sync,
                                     &worker_mem,
                                     cmd.ctxt_id,
@@ -2972,7 +3361,6 @@ impl AdrenoGpuAdapter {
                                     &cmd.ibs,
                                 ) {
                                     Ok((
-                                        worker_tag,
                                         host_ts,
                                         sin,
                                         sout,
@@ -2985,16 +3373,12 @@ impl AdrenoGpuAdapter {
                                         out_us,
                                         stats,
                                     )) => {
-                                        if exec_log_budget > 0
-                                            || mirror_sync.submit_count % 2000 == 0
-                                        {
-                                            if exec_log_budget > 0 {
-                                                exec_log_budget -= 1;
-                                            }
+                                        let n =
+                                            submit_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if n <= 8 || n % 2000 == 0 {
                                             base::info!(
-                                                "[silicavm-gpu] EXEC OK #{} [{}] ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB vbo={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
-                                                mirror_sync.submit_count,
-                                                worker_tag,
+                                                "[silicavm-gpu] EXEC OK #{} [inproc] ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB vbo={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
+                                                n,
                                                 cmd.pt_ttbr0,
                                                 cmd.ctxt_id,
                                                 cmd.ctx_flags,
@@ -3025,11 +3409,11 @@ impl AdrenoGpuAdapter {
                                         }
                                     }
                                     Err(e) => {
-                                        err_count += 1;
-                                        if err_count <= 16 || err_count % 100 == 0 {
+                                        let ec = err_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if ec <= 16 || ec % 100 == 0 {
                                             base::warn!(
-                                                "[silicavm-gpu] EXEC ERR #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
-                                                err_count,
+                                                "[silicavm-gpu] EXEC ERR #{} [inproc] ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
+                                                ec,
                                                 cmd.pt_ttbr0,
                                                 cmd.ctxt_id,
                                                 cmd.ctx_flags,
@@ -3043,63 +3427,15 @@ impl AdrenoGpuAdapter {
                                 }
                             }
 
-                            // Retire the command into guest memstore + MSGQ and signal HFI IRQ.
-                            let retired_irq = if let Ok(mut guard) = worker_inner.lock() {
-                                let mem_r = &worker_mem;
-                                let mem_w = &worker_mem;
-                                let mem_g = &worker_mem;
-                                let smmu_g = &worker_smmu;
-                                let ok = guard.retire_pending_cmd(
-                                    &cmd,
-                                    |iova| {
-                                        let pa = SmmuSharedState::walk_ttbr0(
-                                            gmu_ttbr0,
-                                            gmu_tcr,
-                                            iova,
-                                            &|p| read_guest_u64(mem_r, p),
-                                        )?;
-                                        let mut b = [0u8; 4];
-                                        mem_r.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
-                                        Some(u32::from_le_bytes(b))
-                                    },
-                                    |iova, val| {
-                                        let Some(pa) = SmmuSharedState::walk_ttbr0(
-                                            gmu_ttbr0,
-                                            gmu_tcr,
-                                            iova,
-                                            &|p| read_guest_u64(mem_w, p),
-                                        ) else {
-                                            return false;
-                                        };
-                                        mem_w
-                                            .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
-                                            .is_ok()
-                                    },
-                                    |gpuaddr, val| {
-                                        let Ok(st) = smmu_g.lock() else {
-                                            return false;
-                                        };
-                                        let Some((_, pa)) = st.translate_iova(
-                                            None,
-                                            gpuaddr,
-                                            |p| read_guest_u64(mem_g, p),
-                                        ) else {
-                                            return false;
-                                        };
-                                        mem_g
-                                            .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
-                                            .is_ok()
-                                    },
-                                );
-                                ok && guard.hfi_irq_pending()
-                            } else {
-                                false
-                            };
-                            if retired_irq {
-                                if let Some(ref evt) = worker_irq {
-                                    let _ = evt.trigger();
-                                }
-                            }
+                            KgslLanePool::retire_cmd_and_signal(
+                                &worker_inner,
+                                &worker_mem,
+                                &worker_smmu,
+                                &worker_irq,
+                                &cmd,
+                                gmu_ttbr0,
+                                gmu_tcr,
+                            );
                         }
                     }
                 }
@@ -3116,13 +3452,11 @@ impl AdrenoGpuAdapter {
         }
     }
 
-    /// Execute a guest `H2F_MSG_ISSUE_CMD` IB list natively on the physical host Adreno 830
-    /// using zero-copy L3 page-table enumeration and per-`ttbr0` isolated host KGSL workers
-    /// (with automatic in-process fallback).
+    /// Fallback in-process executor used only if isolated `silicavm-ctl kgsl-worker` processes
+    /// are unavailable or disabled via `SILICAVM_GPU_SINGLE_PROC=1`.
     #[allow(clippy::type_complexity)]
-    fn execute_guest_ibs_on_host(
+    fn execute_guest_ibs_inproc(
         host_mirror: &mut Option<HostKgslContextMirror>,
-        worker_pool: &mut KgslWorkerPool,
         sync_st: &mut GpuMirrorSyncState,
         mem: &GuestMemory,
         ctxt_id: u32,
@@ -3131,7 +3465,6 @@ impl AdrenoGpuAdapter {
         ibs: &[(u64, u32)],
     ) -> Result<
         (
-            String,
             u32,
             usize,
             usize,
@@ -3151,7 +3484,6 @@ impl AdrenoGpuAdapter {
         }
         let t_start = Instant::now();
         let ib0 = ibs[0].0;
-        // Detect 3-level (T0SZ=25, 39-bit) vs 4-level (T0SZ=16, 48-bit) guest GPU pagetable
         let tsz = if SmmuSharedState::walk_table(pt_ttbr0, 25, ib0, &|p| read_guest_u64(mem, p))
             .is_some()
         {
@@ -3169,7 +3501,6 @@ impl AdrenoGpuAdapter {
             tsz,
             &|pa, f| {
                 if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), 4096) {
-                    // SAFETY: `vslice` is a valid 4096-byte slice into crosvm's live guest RAM mmap.
                     let page = unsafe { &*(vslice.as_ptr() as *const [u8; 4096]) };
                     f(page);
                 }
@@ -3191,56 +3522,6 @@ impl AdrenoGpuAdapter {
             if mem.read_exact_at_addr(&mut raw, GuestAddress(ib_pa)).is_ok() {
                 for j in 0..4 {
                     ib_head[j] = u32::from_le_bytes(raw[j * 4..(j + 1) * 4].try_into().unwrap());
-                }
-            }
-        }
-
-        // Fast path: route hot guest `ttbr0` address spaces to an isolated `silicavm-ctl kgsl-worker`
-        // process so `SurfaceFlinger`, `SystemUI`, and the foreground app each keep their own
-        // hardware Adreno 830 SMMU pagetable & 240 GiB VBO with zero cross-context rebinding.
-        if let Some(w_idx) = worker_pool.select_worker(mem, pt_ttbr0) {
-            let walk_us = t_start.elapsed().as_micros();
-            let slot = worker_pool.workers[w_idx].slot;
-            match worker_pool.workers[w_idx].exec_ibs(
-                ctxt_id,
-                ctx_flags,
-                pt_ttbr0,
-                min_va,
-                max_va,
-                ibs,
-                &sync_st.spans_buf,
-            ) {
-                Ok(rep) => {
-                    sync_st.submit_count += 1;
-                    return Ok((
-                        format!("W{slot}"),
-                        rep.host_ts,
-                        rep.rebound,
-                        0,
-                        rep.missed,
-                        min_va,
-                        max_va,
-                        ib_head,
-                        walk_us + rep.in_us,
-                        rep.gpu_us,
-                        rep.out_us,
-                        (
-                            rep.svm_cnt,
-                            rep.svm_mb,
-                            rep.vbo_ent,
-                            rep.vbo_mb,
-                            rep.chunks,
-                            rep.ctxs,
-                        ),
-                    ));
-                }
-                Err((fatal_ipc, msg)) => {
-                    if fatal_ipc {
-                        base::warn!("[silicavm-gpu] {msg}; dropping worker and falling back in-process");
-                        worker_pool.workers.remove(w_idx);
-                    } else {
-                        return Err(msg);
-                    }
                 }
             }
         }
@@ -3461,7 +3742,6 @@ impl AdrenoGpuAdapter {
             mirror.guest_ctx_count(),
         );
         Ok((
-            "inproc".to_string(),
             host_ts,
             synced_in,
             synced_out,

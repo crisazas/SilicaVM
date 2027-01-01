@@ -64,7 +64,7 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 ## Phase 4 — On-Device Material 3 Expressive App & Multi-Host Expansion
 - [x] Build **`android-app/`** (Kotlin + Jetpack Compose + **Material 3 Expressive**): on-device firmware importer, multi-container SilicaCoW manager, per-container hardware identity & Play Integrity attestation configurator, pre-flight KernelSU/Gunyah/hugepage/thermal diagnostics, 1-tap launch/safe-return controls, and stealth audit viewer.
 - [ ] Add verified `host.toml` support for **Galaxy S25 Ultra (`samsung-s25-ultra-pa3q`)** over the shared `sm8750` host stack.
-- [ ] Add **KVM backend** (`vmm/backends/kvm/`) and `hosts/socs/s5e8835/` for **Galaxy Tab S10 Lite** (`Exynos 1380` with unlocked custom RKP-free kernel) + `mali-jm-proxy` for Mali-G68 MP5.
+- [ ] Add **KVM backend** (`vmm/backends/kvm/`) and `hosts/socs/s5e8835/` for unlocked **Exynos 1380 (`s5e8835`)** hosts — starting with **Galaxy A54 5G (`a54x`, unlocked bootloader)** and **Galaxy Tab S10 Lite** (RKP-free `/dev/kvm` kernel + minimal `initramfs` + `mali-jm-proxy` / universal GSI mode).
 
 ---
 
@@ -72,3 +72,26 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 - [ ] Add guest profiles sharing `SM8750` (e.g. `samsung-s25-ultra-stock`, other Snapdragon 8 Elite devices).
 - [ ] Add `s5e8835` guest profiles (Galaxy A54 / A35 / Tab S9 FE) running same-silicon on Tab S10 Lite.
 - [ ] Evaluate `hw-models/gpu/cross-gpu-emu/` for cross-chip targets (e.g. Adreno 730 or Pixel Tensor Mali-G715 running on an Adreno 830 host).
+
+---
+
+## Architecture Exploration Notes — Unlocked-Bootloader & Non-Gunyah Hosts (Exynos / Multi-SoC)
+
+Captured design options for expanding SilicaVM beyond locked-bootloader Qualcomm Gunyah devices:
+
+### 1. Minimal `initramfs` Host Hypervisor Path (Recommended First Step for Unlocked Hosts — e.g. Galaxy A54 5G `a54x` / Exynos 1380 `s5e8835`)
+- **Primary Target**: **Samsung Galaxy A54 5G (`a54x`, `SM-A546B`/`SM-A546E`, Exynos 1380 `s5e8835`, Mali-G68 MP5, unlocked bootloader)** — shares 100% of `hosts/socs/s5e8835/` with Galaxy Tab S10 Lite.
+- **Concept**: On unlocked-bootloader devices (e.g. Exynos 1380 with an RKP-free `/dev/kvm` kernel), instead of booting full Android/One UI and stopping services to reclaim RAM, boot a lightweight Linux `initramfs` (e.g. via `recovery` or an alternate boot slot) that mounts `/data`, reads a handoff manifest written by `android-app/` (e.g. `/data/silicavm/next_boot.json`), and launches `crosvm` directly.
+- **Benefits**:
+  - ~95% of physical RAM immediately available to the guest VM (no One UI / Zygote / `zram` harvest overhead or framework watchdog).
+  - ~3–5 s boot-to-VM latency and zero contention over DRM/KMS (`/dev/dri/card0`), ALSA audio, input, or `wlan0`.
+  - Clean return to stock Android via normal reboot; works cleanly across any unlocked ARM64 kernel exposing `/dev/kvm`.
+
+### 2. Dual Guest Mode — Universal GSI vs. Same-Silicon Stealth
+To reuse `android-app/`, `silicavm-ctl`, and `SilicaCoW` across many SoCs without diluting Camino A stealth:
+- **Universal Mode (GSI over `/dev/kvm` + `virtio` + `gfxstream`/Vulkan)**:
+  - Maximizes portability across unlocked Exynos, MediaTek, Tensor, and Snapdragon hosts with one generic guest kernel/GSI and minimal per-device porting.
+  - Tradeoff: exposes `virtio` / virtual GPU markers and does not target OEM AVB Green or Play Integrity Strong.
+- **Stealth Mode (Same-Silicon Stock OEM, Camino A)**:
+  - Zero `virtio` traces, Verified Boot Green, SELinux Enforcing, and 3/3 Play Integrity Strong.
+  - Requires a native GPU command-stream proxy and TEE/peripheral models per SoC family (`adreno-kgsl-proxy` + QSEE/MINK on `SM8750` today; `mali-jm-proxy` / Xclipse + TEEGRIS planned for Exynos).

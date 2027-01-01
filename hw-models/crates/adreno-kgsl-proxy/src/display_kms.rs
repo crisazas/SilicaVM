@@ -560,11 +560,11 @@ impl HostDrmDisplay {
             reserved: 0,
             user_data: 0,
         };
-        for attempt in 0..4 {
+        for attempt in 0..10 {
             match drm_ioctl(self.file.as_raw_fd(), DRM_IOCTL_MODE_PAGE_FLIP, &mut flip) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt < 3 => {
-                    std::thread::sleep(std::time::Duration::from_millis(3));
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) && attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(e) => return Err(e),
             }
