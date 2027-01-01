@@ -1278,9 +1278,11 @@ cmd_start() {
   cmd_load_mods
 
   if [ "${switch_mode}" = "full" ]; then
-    # Ignore HUP/PIPE because stopping One UI / zygote terminates the launching Android app
-    # and closes its stdout pipe; runtime.sh must finish harvesting RAM and launching crosvm.
+    # Ignore HUP/PIPE and migrate out of any Android app cgroup because stopping
+    # One UI / zygote terminates the launching SilicaVM app and its cgroup.
     trap '' HUP PIPE
+    echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+    echo $$ > /acct/uid_0/tasks 2>/dev/null || true
     # Snapshot the host's currently connected Wi-Fi SSID BEFORE stopping One UI so we can
     # keep host wlan0 associated with real Internet uplink while One UI WifiService is stopped.
     local host_active_ssid=""

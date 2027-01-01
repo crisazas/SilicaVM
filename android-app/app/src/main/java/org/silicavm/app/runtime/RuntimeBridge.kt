@@ -251,15 +251,22 @@ class RuntimeBridge(
         vcpus: Int,
         thermal: ThermalProfile,
         strongboxMode: String,
-    ): CommandResult = execSu(
-        "$stageDir/runtime.sh instances create" +
-            " --image ${shellQuote(imageId)}" +
-            " --name ${shellQuote(name.trim())}" +
-            " --storage-gb $storageGb" +
-            " --vcpus $vcpus" +
-            " --thermal ${thermal.cliValue}" +
-            " --strongbox ${shellQuote(strongboxMode)}"
-    )
+        keyboxPath: String? = null,
+    ): CommandResult {
+        val cmd = buildString {
+            append("$stageDir/runtime.sh instances create")
+            append(" --image ").append(shellQuote(imageId))
+            append(" --name ").append(shellQuote(name.trim()))
+            append(" --storage-gb ").append(storageGb)
+            append(" --vcpus ").append(vcpus)
+            append(" --thermal ").append(thermal.cliValue)
+            append(" --strongbox ").append(shellQuote(strongboxMode))
+            if (!keyboxPath.isNullOrBlank()) {
+                append(" --keybox ").append(shellQuote(keyboxPath.trim()))
+            }
+        }
+        return execSu(cmd)
+    }
 
     suspend fun resizeContainer(instanceId: String, newStorageGb: Int): CommandResult =
         execSu("$stageDir/runtime.sh instances resize --id ${shellQuote(instanceId)} --storage-gb $newStorageGb")
@@ -381,7 +388,14 @@ class RuntimeBridge(
         thermal: ThermalProfile,
         returnMode: ReturnMode,
     ): CommandResult = execSu(
-        "$stageDir/runtime.sh start --instance ${shellQuote(instanceId)} --cpus $vcpus --thermal ${thermal.cliValue} --mode full --return-mode ${returnMode.cliValue}"
+        "mkdir -p ${shellQuote("$stageDir/logs")} && " +
+            "setsid sh ${shellQuote("$stageDir/runtime.sh")} start" +
+            " --instance ${shellQuote(instanceId)}" +
+            " --cpus $vcpus" +
+            " --thermal ${thermal.cliValue}" +
+            " --mode full" +
+            " --return-mode ${returnMode.cliValue}" +
+            " </dev/null >${shellQuote("$stageDir/logs/app-launch.log")} 2>&1 &"
     )
 
     suspend fun stopVm(): CommandResult = execSu("$stageDir/runtime.sh stop")

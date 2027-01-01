@@ -58,6 +58,8 @@
     <string name="containers_header_subtitle">Isolated SilicaCoW instances sharing read-only OEM base images</string>
     <string name="containers_empty_title">No VM containers yet</string>
     <string name="containers_empty_body">Install an OEM firmware base image in the Images tab, then create one or more isolated containers with independent storage and identities.</string>
+    <string name="action_create_container_from_image">Create container</string>
+    <string name="action_launch_container">Launch %1$s</string>
     <string name="action_new_container">New container</string>
     <string name="container_detail_line">%1$s • Android %2$d • %3$dx%4$d @ %5$d Hz</string>
     <string name="container_storage_line">Storage: %1$s used on disk / %2$d GB allocated</string>

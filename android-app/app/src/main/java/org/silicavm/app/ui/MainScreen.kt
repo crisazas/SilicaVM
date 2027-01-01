@@ -216,18 +216,23 @@ fun MainScreen() {
 
     var vcpus by remember { mutableIntStateOf(8) }
     var thermal by remember { mutableStateOf(ThermalProfile.AUTO) }
-    var returnMode by remember { mutableStateOf(ReturnMode.REBOOT) }
+    var returnMode by remember { mutableStateOf(ReturnMode.FAST) }
     var lastConsoleOutput by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
 
     // Container dialog states
     var showCreateDialog by remember { mutableStateOf(false) }
+    var createPresetImageId by remember { mutableStateOf<String?>(null) }
+    var createKeyboxPath by remember { mutableStateOf<String?>(null) }
+    var createKeyboxName by remember { mutableStateOf<String?>(null) }
+    var createError by remember { mutableStateOf<String?>(null) }
     var resizeTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var identityTargetId by remember { mutableStateOf<String?>(null) }
     var identityError by remember { mutableStateOf<String?>(null) }
     var attestationTargetId by remember { mutableStateOf<String?>(null) }
     var attestationError by remember { mutableStateOf<String?>(null) }
     var pendingKeyboxPath by remember { mutableStateOf<String?>(null) }
+    var pendingKeyboxName by remember { mutableStateOf<String?>(null) }
     var resetTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var deleteContainerTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var deleteImageTarget by remember { mutableStateOf<BaseImageInfo?>(null) }
@@ -252,19 +257,31 @@ fun MainScreen() {
     ) { uri: Uri? ->
         if (uri != null) {
             try {
+                val displayName = queryDisplayName(context, uri)?.let { File(it).name } ?: "keybox.xml"
                 val tmp = File(context.cacheDir, "import-keybox-${System.currentTimeMillis()}.xml")
                 context.contentResolver.openInputStream(uri)?.use { input ->
                     tmp.outputStream().use { output -> input.copyTo(output) }
                 }
                 if (tmp.length() > 0L) {
-                    pendingKeyboxPath = tmp.absolutePath
-                    attestationError = null
+                    if (showCreateDialog) {
+                        createKeyboxPath?.let { File(it).delete() }
+                        createKeyboxPath = tmp.absolutePath
+                        createKeyboxName = displayName
+                        createError = null
+                    } else {
+                        pendingKeyboxPath?.let { File(it).delete() }
+                        pendingKeyboxPath = tmp.absolutePath
+                        pendingKeyboxName = displayName
+                        attestationError = null
+                    }
                 } else {
                     tmp.delete()
-                    attestationError = "Selected keybox.xml file is empty."
+                    val msg = "Selected keybox.xml file is empty."
+                    if (showCreateDialog) createError = msg else attestationError = msg
                 }
             } catch (e: Exception) {
-                attestationError = e.message ?: "Failed to read selected keybox.xml"
+                val msg = e.message ?: "Failed to read selected keybox.xml"
+                if (showCreateDialog) createError = msg else attestationError = msg
             }
         }
     }
@@ -402,7 +419,11 @@ fun MainScreen() {
         floatingActionButton = {
             if (selectedTab == 0 && hostStatus.rootActive && hostStatus.ctlStaged) {
                 ExtendedFloatingActionButton(
-                    onClick = { showCreateDialog = true },
+                    onClick = {
+                        createPresetImageId = null
+                        createError = null
+                        showCreateDialog = true
+                    },
                     icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
                     text = { Text(stringResource(R.string.action_new_container)) },
                     shape = RoundedCornerShape(20.dp),
@@ -474,10 +495,26 @@ fun MainScreen() {
                     onAttestationClick = {
                         attestationError = null
                         pendingKeyboxPath = null
+                        pendingKeyboxName = null
                         attestationTargetId = it.id
                     },
                     onResetClick = { resetTarget = it },
                     onDeleteClick = { deleteContainerTarget = it },
+                    onLaunchInstance = { targetId ->
+                        selectedInstanceId = targetId
+                        scope.launch {
+                            isBusy = true
+                            val res = if (hostStatus.vmRunning) {
+                                bridge.stopVm()
+                            } else {
+                                bridge.startInstance(targetId, vcpus, thermal, returnMode)
+                            }
+                            lastConsoleOutput = listOf(res.stdout, res.stderr)
+                                .filter { it.isNotBlank() }
+                                .joinToString("\n")
+                            refreshAll()
+                        }
+                    },
                     onSmokeTest = {
                         scope.launch {
                             isBusy = true
@@ -531,11 +568,26 @@ fun MainScreen() {
                                 .filter { it.isNotBlank() }
                                 .joinToString("\n")
                             if (res.exitCode == 0) {
+                                val prevIds = baseImages.map { it.id }.toSet()
                                 archivePathInput = ""
                                 imageNameInput = ""
+                                val updatedImages = bridge.fetchBaseImages()
+                                baseImages = updatedImages
+                                val newlyAdded = updatedImages.firstOrNull { it.id !in prevIds }
+                                    ?: updatedImages.lastOrNull()
+                                if (newlyAdded != null) {
+                                    createPresetImageId = newlyAdded.id
+                                    createError = null
+                                    showCreateDialog = true
+                                }
                             }
                             refreshAll()
                         }
+                    },
+                    onCreateContainerFromImage = { img ->
+                        createPresetImageId = img.id
+                        createError = null
+                        showCreateDialog = true
                     },
                     onDeleteImage = { deleteImageTarget = it },
                 )
@@ -616,15 +668,58 @@ fun MainScreen() {
     if (showCreateDialog) {
         CreateContainerDialog(
             images = baseImages,
-            onDismiss = { showCreateDialog = false },
-            onCreate = { imageId, name, storageGb, strongbox ->
+            presetImageId = createPresetImageId,
+            pendingKeyboxName = createKeyboxName,
+            errorMessage = createError,
+            busy = isBusy,
+            onPickKeybox = { keyboxPicker.launch(arrayOf("text/xml", "application/xml", "*/*")) },
+            onClearKeybox = {
+                createKeyboxPath?.let { File(it).delete() }
+                createKeyboxPath = null
+                createKeyboxName = null
+            },
+            onDismiss = {
+                createKeyboxPath?.let { File(it).delete() }
+                createKeyboxPath = null
+                createKeyboxName = null
+                createError = null
                 showCreateDialog = false
+            },
+            onCreate = { imageId, name, storageGb, strongbox ->
                 scope.launch {
                     isBusy = true
-                    val res = bridge.createContainer(imageId, name, storageGb, vcpus, thermal, strongbox)
+                    createError = null
+                    val kbPath = if (strongbox == "emu-keybox") createKeyboxPath else null
+                    val prevInstIds = instances.map { it.id }.toSet()
+                    val res = try {
+                        bridge.createContainer(
+                            imageId = imageId,
+                            name = name,
+                            storageGb = storageGb,
+                            vcpus = vcpus,
+                            thermal = thermal,
+                            strongboxMode = strongbox,
+                            keyboxPath = kbPath,
+                        )
+                    } finally {
+                        createKeyboxPath?.let { File(it).delete() }
+                        createKeyboxPath = null
+                        createKeyboxName = null
+                    }
                     lastConsoleOutput = listOf(res.stdout, res.stderr)
                         .filter { it.isNotBlank() }
                         .joinToString("\n")
+                    if (res.exitCode == 0) {
+                        showCreateDialog = false
+                        val updatedInsts = bridge.fetchInstances()
+                        instances = updatedInsts
+                        updatedInsts.firstOrNull { it.id !in prevInstIds }?.let {
+                            selectedInstanceId = it.id
+                        }
+                        selectedTab = 0
+                    } else {
+                        createError = res.stderr.ifBlank { res.stdout }
+                    }
                     refreshAll()
                 }
             },
@@ -691,6 +786,7 @@ fun MainScreen() {
         ContainerAttestationDialog(
             instance = attestationTarget,
             pendingKeyboxPath = pendingKeyboxPath,
+            pendingKeyboxName = pendingKeyboxName,
             probeReport = strongBoxProbe,
             errorMessage = attestationError,
             busy = isBusy,
@@ -880,19 +976,35 @@ fun MainScreen() {
 @Composable
 private fun CreateContainerDialog(
     images: List<BaseImageInfo>,
+    presetImageId: String?,
+    pendingKeyboxName: String?,
+    errorMessage: String?,
+    busy: Boolean,
+    onPickKeybox: () -> Unit,
+    onClearKeybox: () -> Unit,
     onDismiss: () -> Unit,
     onCreate: (imageId: String, name: String, storageGb: Int, strongbox: String) -> Unit,
 ) {
-    var chosenImageId by remember(images) { mutableStateOf(images.firstOrNull()?.id ?: "") }
-    var name by remember { mutableStateOf("") }
+    val initialImage = images.find { it.id == presetImageId } ?: images.firstOrNull()
+    var chosenImageId by remember(images, presetImageId) { mutableStateOf(initialImage?.id ?: "") }
+    var name by remember(presetImageId) {
+        mutableStateOf(
+            initialImage?.let { img ->
+                if (img.model.isNotBlank() && img.model != "Unknown") "${img.oem.replaceFirstChar { it.uppercase() }} ${img.model}" else ""
+            } ?: ""
+        )
+    }
     var storageGb by remember { mutableIntStateOf(64) }
-    var strongbox by remember { mutableStateOf("host-bridge") }
+    var strongbox by remember { mutableStateOf("emu-keybox") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.container_dialog_new_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 if (images.isEmpty()) {
                     Text(
                         text = stringResource(R.string.container_no_images_hint),
@@ -949,8 +1061,8 @@ private fun CreateContainerDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         listOf(
-                            "host-bridge" to R.string.attestation_mode_host_bridge,
                             "emu-keybox" to R.string.attestation_mode_emu_keybox,
+                            "host-bridge" to R.string.attestation_mode_host_bridge,
                             "synthetic" to R.string.attestation_mode_synthetic,
                         ).forEach { (sb, labelRes) ->
                             FilterChip(
@@ -960,13 +1072,72 @@ private fun CreateContainerDialog(
                             )
                         }
                     }
+
+                    val descRes = when (strongbox) {
+                        "host-bridge" -> R.string.attestation_desc_host_bridge
+                        "emu-keybox" -> R.string.attestation_desc_emu_keybox
+                        else -> R.string.attestation_desc_synthetic
+                    }
+                    Text(
+                        text = stringResource(descRes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    if (strongbox == "emu-keybox") {
+                        Text(
+                            text = if (!pendingKeyboxName.isNullOrBlank()) {
+                                "Selected: $pendingKeyboxName"
+                            } else {
+                                stringResource(R.string.attestation_keybox_status_none)
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (!pendingKeyboxName.isNullOrBlank()) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = onPickKeybox,
+                                enabled = !busy,
+                                shape = RoundedCornerShape(16.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(stringResource(R.string.action_pick_keybox))
+                            }
+                            if (!pendingKeyboxName.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = onClearKeybox,
+                                    enabled = !busy,
+                                    shape = RoundedCornerShape(16.dp),
+                                ) {
+                                    Text(stringResource(R.string.action_clear_keybox))
+                                }
+                            }
+                        }
+                    }
+
+                    if (!errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = { onCreate(chosenImageId, name.ifBlank { "Container" }, storageGb, strongbox) },
-                enabled = images.isNotEmpty() && chosenImageId.isNotBlank(),
+                enabled = !busy && images.isNotEmpty() && chosenImageId.isNotBlank(),
             ) {
                 Text(stringResource(R.string.action_create))
             }
@@ -984,6 +1155,7 @@ private fun CreateContainerDialog(
 private fun ContainerAttestationDialog(
     instance: ContainerInstance,
     pendingKeyboxPath: String?,
+    pendingKeyboxName: String?,
     probeReport: StrongBoxProbeReport?,
     errorMessage: String?,
     busy: Boolean,
@@ -1075,7 +1247,7 @@ private fun ContainerAttestationDialog(
                     val hasKb = !pendingKeyboxPath.isNullOrBlank() || instance.keyboxPath.isNotBlank()
                     Text(
                         text = if (!pendingKeyboxPath.isNullOrBlank()) {
-                            "Ready to import selected keybox.xml on Save"
+                            "Selected: ${pendingKeyboxName ?: "keybox.xml"} (tap Save to install)"
                         } else if (instance.keyboxPath.isNotBlank()) {
                             stringResource(R.string.attestation_keybox_status_set)
                         } else {
@@ -1408,6 +1580,7 @@ private fun ContainersTab(
     onAttestationClick: (ContainerInstance) -> Unit,
     onResetClick: (ContainerInstance) -> Unit,
     onDeleteClick: (ContainerInstance) -> Unit,
+    onLaunchInstance: (String) -> Unit,
     onSmokeTest: () -> Unit,
     onLaunchOrStop: () -> Unit,
 ) {
@@ -1587,6 +1760,28 @@ private fun ContainersTab(
                             )
                         }
                     }
+
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { onLaunchInstance(inst.id) },
+                        enabled = hostStatus.rootActive && hostStatus.crosvmStaged && (!hostStatus.vmRunning || inst.running),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (inst.running) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (inst.running) {
+                                stringResource(R.string.action_stop_vm)
+                            } else {
+                                stringResource(R.string.action_launch_container, inst.name)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1699,32 +1894,25 @@ private fun ContainersTab(
                         }
                     }
 
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(14.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Button(
-                            onClick = onLaunchOrStop,
-                            enabled = hostStatus.vmRunning || selectedInstanceId.isNotBlank(),
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(18.dp),
-                        ) {
-                            Icon(
-                                imageVector = if (hostStatus.vmRunning) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                stringResource(
-                                    if (hostStatus.vmRunning) R.string.action_stop_vm
-                                    else R.string.action_launch_vm
-                                )
-                            )
+                        if (hostStatus.vmRunning) {
+                            Button(
+                                onClick = onLaunchOrStop,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(18.dp),
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_stop_vm))
+                            }
                         }
                         FilledTonalButton(
                             onClick = onSmokeTest,
+                            modifier = if (hostStatus.vmRunning) Modifier else Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(18.dp),
                         ) {
                             Icon(Icons.Rounded.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -1752,6 +1940,7 @@ private fun ImagesTab(
     onOemChange: (String) -> Unit,
     onPickArchive: () -> Unit,
     onInstallArchive: () -> Unit,
+    onCreateContainerFromImage: (BaseImageInfo) -> Unit,
     onDeleteImage: (BaseImageInfo) -> Unit,
 ) {
     LazyColumn(
@@ -1934,6 +2123,17 @@ private fun ImagesTab(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
+                    Spacer(Modifier.height(10.dp))
+                    FilledTonalButton(
+                        onClick = { onCreateContainerFromImage(img) },
+                        enabled = hostStatus.rootActive && hostStatus.ctlStaged && img.ready,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_create_container_from_image))
+                    }
                 }
             }
         }

@@ -465,6 +465,11 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
 
     let inst_dir = safe_child_dir(&root.join("instances"), "instance", &inst_id)?;
     fs::create_dir_all(&inst_dir)?;
+    let installed_keybox_path = if !keybox_path.trim().is_empty() {
+        install_keybox_into_instance(&inst_dir, &keybox_path)?
+    } else {
+        String::new()
+    };
     let overlay_path = inst_dir.join("lun0_overlay.scow");
 
     let (logical, userdata) = create_instance_overlay(
@@ -497,7 +502,7 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
         vcpus,
         thermal_profile,
         strongbox_mode,
-        keybox_path,
+        keybox_path: installed_keybox_path,
         created_epoch_secs: now_epoch_secs(),
     };
     fs::write(
@@ -660,6 +665,38 @@ fn ensure_no_identity_collision(
     Ok(())
 }
 
+fn install_keybox_into_instance(inst_dir: &Path, raw_path: &str) -> io::Result<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let src = Path::new(trimmed);
+    if !src.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("keybox file not found at '{}'", src.display()),
+        ));
+    }
+    // Validate XML syntax before installing into container directory (never print contents!)
+    let xml = fs::read_to_string(src)?;
+    security::ParsedKeybox::parse_xml(&xml).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid keybox.xml: {e}"),
+        )
+    })?;
+    let dst = inst_dir.join("keybox.xml");
+    if src != dst {
+        fs::copy(src, &dst)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+    }
+    Ok(dst.display().to_string())
+}
+
 fn validate_strongbox_mode(mode: &str) -> io::Result<String> {
     let norm = mode.trim().to_ascii_lowercase();
     match norm.as_str() {
@@ -698,36 +735,7 @@ fn cmd_instances_set_attestation(root: &Path, args: &[String]) -> io::Result<()>
         }
         meta.keybox_path.clear();
     } else if let Some(kb) = flag_val(args, "--keybox") {
-        let trimmed = kb.trim();
-        if trimmed.is_empty() {
-            meta.keybox_path.clear();
-        } else {
-            let src = Path::new(trimmed);
-            if !src.is_file() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("keybox file not found at '{}'", src.display()),
-                ));
-            }
-            // Validate XML syntax before installing into container directory (never print contents!)
-            let xml = fs::read_to_string(src)?;
-            security::ParsedKeybox::parse_xml(&xml).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid keybox.xml: {e}"),
-                )
-            })?;
-            let dst = inst_dir.join("keybox.xml");
-            if src != dst {
-                fs::copy(src, &dst)?;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
-            }
-            meta.keybox_path = dst.display().to_string();
-        }
+        meta.keybox_path = install_keybox_into_instance(&inst_dir, &kb)?;
     }
 
     fs::write(
