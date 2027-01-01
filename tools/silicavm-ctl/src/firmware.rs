@@ -535,24 +535,46 @@ fn copy_sparse_into(src_path: &Path, dst: &mut File, dst_offset: u64) -> io::Res
     Ok(size)
 }
 
+/// Return true if `path` ends with an AVB 2.0 `AVBf` footer (last 64 bytes).
+/// Partitions with an `AVBf` footer MUST have an exact GPT partition size matching
+/// `file_sz` so Android `libavb` finds `AVBf` at `partition_size - 64`.
+fn has_avb_footer(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < 64 {
+        return false;
+    }
+    if f.seek(SeekFrom::End(-64)).is_err() {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"AVBf"
+}
+
 /// Assemble the shared read-only sparse 4K-sector UEFI GPT `base_lun0.img`.
 fn build_base_ufs_lun0(
     image_id: &str,
     parts: &BTreeMap<String, PathBuf>,
     out_path: &Path,
 ) -> io::Result<u64> {
-    // Standard Android A/B + Qualcomm UFS LUN 0 partition layout
+    // Standard Android A/B + Qualcomm UFS LUN 0 partition layout.
+    // Note: `min_bytes` is ONLY used for empty/placeholder partitions or non-AVBf partitions;
+    // any partition carrying an `AVBf` footer MUST use its exact `file_sz`.
     let layout_spec: &[(&str, &str, u64)] = &[
         ("vbmeta", "vbmeta_a", 1 * 1024 * 1024),
         ("vbmeta_system", "vbmeta_system_a", 1 * 1024 * 1024),
         ("vbmeta_vendor", "vbmeta_vendor_a", 1 * 1024 * 1024),
-        ("boot", "boot_a", 100 * 1024 * 1024),
-        ("init_boot", "init_boot_a", 8 * 1024 * 1024),
-        ("vendor_boot", "vendor_boot_a", 100 * 1024 * 1024),
-        ("dtbo", "dtbo_a", 24 * 1024 * 1024),
-        ("recovery", "recovery_a", 100 * 1024 * 1024),
+        ("boot", "boot_a", 0),
+        ("init_boot", "init_boot_a", 0),
+        ("vendor_boot", "vendor_boot_a", 0),
+        ("dtbo", "dtbo_a", 0),
+        ("recovery", "recovery_a", 0),
         ("metadata", "metadata", 64 * 1024 * 1024),
-        ("persist", "persist", 64 * 1024 * 1024),
+        ("persist", "persist", 32 * 1024 * 1024),
         ("modem", "modem_a", 256 * 1024 * 1024),
         ("dsp", "dsp_a", 64 * 1024 * 1024),
         ("bluetooth", "bluetooth_a", 16 * 1024 * 1024),
@@ -578,7 +600,13 @@ fn build_base_ufs_lun0(
             .and_then(|p| fs::metadata(p).ok())
             .map(|m| m.len())
             .unwrap_or(0);
-        let part_bytes = file_sz.max(min_bytes).div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+        let exact_avb = maybe_file.map(|p| has_avb_footer(p)).unwrap_or(false);
+        let raw_bytes = if exact_avb && file_sz > 0 {
+            file_sz
+        } else {
+            file_sz.max(min_bytes)
+        };
+        let part_bytes = raw_bytes.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
         if part_bytes == 0 {
             continue;
         }
@@ -998,6 +1026,35 @@ mod tests {
         assert!(cmdline.contains(&format!("androidboot.vbmeta.size={expected_size}")));
         assert!(cmdline.contains(&format!("androidboot.vbmeta.digest={expected_digest}")));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn avbf_partition_uses_exact_file_size_in_gpt() {
+        let tmp = std::env::temp_dir().join(format!("silicavm-gpt-avbf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Create a 12 KiB synthetic boot.img ending with an AVBf footer
+        let mut boot = vec![0u8; 3 * SECTOR_SIZE as usize];
+        let foot_off = boot.len() - 64;
+        boot[foot_off..foot_off + 4].copy_from_slice(b"AVBf");
+        let boot_path = tmp.join("boot.img");
+        fs::write(&boot_path, &boot).unwrap();
+        assert!(has_avb_footer(&boot_path));
+
+        let mut parts = BTreeMap::new();
+        parts.insert("boot".to_string(), boot_path);
+        let out_lun = tmp.join("base_lun0.img");
+        build_base_ufs_lun0("test-img", &parts, &out_lun).unwrap();
+
+        let (gpt, _) = crate::cow::read_base_gpt(&out_lun).unwrap();
+        let boot_part = gpt.iter().find(|p| p.name == "boot_a").expect("boot_a missing");
+        assert_eq!(
+            (boot_part.end_lba - boot_part.start_lba + 1) * SECTOR_SIZE,
+            boot.len() as u64,
+            "boot_a GPT size must match exact file size so AVBf stays at partition EOF - 64"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
