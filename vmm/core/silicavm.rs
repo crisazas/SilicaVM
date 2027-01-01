@@ -31,6 +31,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -750,11 +751,6 @@ fn read_guest_u64(mem: &GuestMemory, pa: u64) -> Option<u64> {
     let mut buf = [0u8; 8];
     mem.read_exact_at_addr(&mut buf, GuestAddress(pa)).ok()?;
     Some(u64::from_le_bytes(buf))
-}
-
-#[inline]
-fn read_guest_page(mem: &GuestMemory, pa: u64, buf: &mut [u8; 4096]) -> bool {
-    mem.read_exact_at_addr(buf, GuestAddress(pa)).is_ok()
 }
 
 /// Fast 4-lane SIMD-friendly 256-bit page fingerprint (4 independent 64-bit lanes inside
@@ -2430,8 +2426,10 @@ impl Default for GpuMirrorSyncState {
 const KGSL_IPC_MAGIC_INIT: u32 = 0x5356_4B57; // "SVKW"
 const KGSL_IPC_MAGIC_EXEC: u32 = 0x5356_4B45; // "SVKE"
 const KGSL_IPC_SPANS_UNCHANGED: u32 = u32::MAX;
-const MAX_KGSL_WORKERS: usize = 3;
-const KGSL_WORKER_VBO_GIB: u64 = 64;
+const MAX_KGSL_WORKERS: usize = 4;
+const KGSL_PRIMARY_WORKER_VBO_GIB: u64 = 64;
+const KGSL_SECONDARY_WORKER_VBO_GIB: u64 = 32;
+const KGSL_WORKER_IO_TIMEOUT_SECS: libc::time_t = 10;
 
 struct KgslWorkerReply {
     host_ts: u32,
@@ -2452,8 +2450,6 @@ struct KgslWorkerClient {
     slot: usize,
     child: std::process::Child,
     ipc_fd: i32,
-    assigned_ttbr0: u64,
-    last_used_seq: u64,
     last_sent_ttbr0: u64,
     last_sent_spans: Vec<(u64, u64, u64, bool)>,
     tx_buf: Vec<u8>,
@@ -2467,6 +2463,15 @@ impl Drop for KgslWorkerClient {
             }
             self.ipc_fd = -1;
         }
+        // If the worker is wedged inside a hung kernel ioctl or didn't exit promptly on EOF,
+        // terminate it so its sparse VBO / KGSL context does not linger behind replacement lanes.
+        for _ in 0..10 {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
@@ -2600,7 +2605,12 @@ impl KgslWorkerClient {
         None
     }
 
-    fn spawn(slot: usize, mem: &GuestMemory, initial_ttbr0: u64, seq: u64) -> Result<Self, String> {
+    fn spawn(
+        slot: usize,
+        mem: &GuestMemory,
+        initial_ttbr0: u64,
+        vbo_gib_cap: u64,
+    ) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::io::IntoRawFd;
         use std::os::unix::net::UnixListener;
@@ -2623,7 +2633,7 @@ impl KgslWorkerClient {
             .arg("--socket")
             .arg(&sock_path)
             .arg("--vbo-gib")
-            .arg(KGSL_WORKER_VBO_GIB.to_string())
+            .arg(vbo_gib_cap.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
@@ -2700,8 +2710,6 @@ impl KgslWorkerClient {
             slot,
             child,
             ipc_fd: parent_fd,
-            assigned_ttbr0: initial_ttbr0,
-            last_used_seq: seq,
             last_sent_ttbr0: 0,
             last_sent_spans: Vec::with_capacity(1024),
             tx_buf: Vec::with_capacity(32768),
@@ -2732,7 +2740,7 @@ impl KgslWorkerClient {
             ));
         }
 
-        Self::set_timeouts(parent_fd, 5);
+        Self::set_timeouts(parent_fd, KGSL_WORKER_IO_TIMEOUT_SECS);
         base::info!(
             "[silicavm-gpu] spawned isolated KGSL worker W{} (pid={}, arena={:#x}..{:#x}, vbos={} ({} GiB), flags={:#x}, coherent={}, ttbr0={:#x})",
             slot,
@@ -2848,9 +2856,10 @@ impl KgslWorkerClient {
 }
 
 struct WorkerLaneHandle {
-    slot: usize,
     tx: std::sync::mpsc::Sender<LaneMsg>,
     alive: Arc<AtomicBool>,
+    pending_jobs: Arc<AtomicUsize>,
+    vbo_gib: u64,
     assigned_ttbr0: u64,
     last_used_seq: u64,
 }
@@ -2943,6 +2952,7 @@ impl KgslLanePool {
     #[allow(clippy::too_many_arguments)]
     fn spawn_lane(
         slot: usize,
+        vbo_gib: u64,
         mem: GuestMemory,
         inner: Arc<std::sync::Mutex<Adreno830MmioProxy>>,
         smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
@@ -2952,10 +2962,12 @@ impl KgslLanePool {
         initial_ttbr0: u64,
         seq: u64,
     ) -> Result<WorkerLaneHandle, String> {
-        let mut client = KgslWorkerClient::spawn(slot, &mem, initial_ttbr0, seq)?;
+        let mut client = KgslWorkerClient::spawn(slot, &mem, initial_ttbr0, vbo_gib)?;
         let (tx, rx) = std::sync::mpsc::channel::<LaneMsg>();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_worker = Arc::clone(&alive);
+        let pending_jobs = Arc::new(AtomicUsize::new(0));
+        let pending_worker = Arc::clone(&pending_jobs);
 
         let _ = std::thread::Builder::new()
             .name(format!("silicavm-gpu-w{slot}"))
@@ -2975,6 +2987,7 @@ impl KgslLanePool {
                             gmu_ttbr0,
                             gmu_tcr,
                         } => {
+                            let mut died = false;
                             if cmd.msg_id == 130 && !cmd.ibs.is_empty() && cmd.pt_ttbr0 != 0 {
                                 let t_start = Instant::now();
                                 let ib0 = cmd.ibs[0];
@@ -3123,11 +3136,7 @@ impl KgslLanePool {
                                             );
                                         }
                                         if fatal_ipc {
-                                            alive_worker.store(false, Ordering::Release);
-                                            Self::retire_cmd_and_signal(
-                                                &inner, &mem, &smmu, &irq, &cmd, gmu_ttbr0, gmu_tcr,
-                                            );
-                                            break;
+                                            died = true;
                                         }
                                     }
                                 }
@@ -3136,19 +3145,77 @@ impl KgslLanePool {
                             Self::retire_cmd_and_signal(
                                 &inner, &mem, &smmu, &irq, &cmd, gmu_ttbr0, gmu_tcr,
                             );
+                            pending_worker.fetch_sub(1, Ordering::AcqRel);
+                            if died {
+                                alive_worker.store(false, Ordering::Release);
+                                break;
+                            }
                         }
                     }
                 }
                 alive_worker.store(false, Ordering::Release);
+                // Drain any commands or barriers still queued in `rx` so guest fence timestamps
+                // and dispatcher barriers NEVER deadlock if a worker process exits or times out.
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        LaneMsg::SyncBarrier(pair) => {
+                            let (lock, cvar) = &*pair;
+                            if let Ok(mut done) = lock.lock() {
+                                *done = true;
+                                cvar.notify_all();
+                            }
+                        }
+                        LaneMsg::Exec {
+                            cmd,
+                            gmu_ttbr0,
+                            gmu_tcr,
+                        } => {
+                            Self::retire_cmd_and_signal(
+                                &inner, &mem, &smmu, &irq, &cmd, gmu_ttbr0, gmu_tcr,
+                            );
+                            pending_worker.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+                drop(client);
             });
 
         Ok(WorkerLaneHandle {
-            slot,
             tx,
             alive,
+            pending_jobs,
+            vbo_gib,
             assigned_ttbr0: initial_ttbr0,
             last_used_seq: seq,
         })
+    }
+
+    /// Wait until all in-flight and queued commands on `lane` have retired so that its
+    /// previous `ttbr0` can NEVER run concurrently on two separate host KGSL contexts.
+    fn drain_lane(lane: &WorkerLaneHandle) -> bool {
+        if lane.pending_jobs.load(Ordering::Acquire) == 0 {
+            return lane.alive.load(Ordering::Acquire);
+        }
+        let pair = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        if lane.tx.send(LaneMsg::SyncBarrier(Arc::clone(&pair))).is_err() {
+            lane.alive.store(false, Ordering::Release);
+            return false;
+        }
+        let deadline = Instant::now() + std::time::Duration::from_secs(11);
+        let (lock, cvar) = &*pair;
+        if let Ok(mut done) = lock.lock() {
+            while !*done {
+                if !lane.alive.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    break;
+                }
+                match cvar.wait_timeout(done, std::time::Duration::from_millis(250)) {
+                    Ok((g, _)) => done = g,
+                    Err(_) => return false,
+                }
+            }
+            return *done && lane.alive.load(Ordering::Acquire);
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3162,7 +3229,6 @@ impl KgslLanePool {
         err_counter: &Arc<std::sync::atomic::AtomicU64>,
         pt_ttbr0: u64,
     ) -> Option<usize> {
-        self.lanes.retain(|l| l.alive.load(Ordering::Acquire));
         self.seq = self.seq.wrapping_add(1).max(1);
         let cur_seq = self.seq;
         let _ = self
@@ -3171,61 +3237,95 @@ impl KgslLanePool {
             .and_modify(|h| *h = h.saturating_add(1))
             .or_insert(1);
 
-        if let Some(idx) = self.lanes.iter().position(|l| l.assigned_ttbr0 == pt_ttbr0) {
-            self.lanes[idx].last_used_seq = cur_seq;
-            return Some(idx);
-        }
-        if self.spawn_disabled {
-            return None;
-        }
+        for _attempt in 0..2 {
+            self.lanes.retain(|l| l.alive.load(Ordering::Acquire));
 
-        if self.lanes.len() < MAX_KGSL_WORKERS {
-            let slot = self.next_slot;
-            self.next_slot += 1;
-            match Self::spawn_lane(
-                slot,
-                mem.clone(),
-                Arc::clone(inner),
-                Arc::clone(smmu),
-                irq.clone(),
-                Arc::clone(submit_counter),
-                Arc::clone(err_counter),
-                pt_ttbr0,
-                cur_seq,
-            ) {
-                Ok(lane) => {
-                    self.lanes.push(lane);
-                    return Some(self.lanes.len() - 1);
-                }
-                Err(e) => {
-                    base::warn!("[silicavm-gpu] isolated KGSL worker unavailable ({e}); using in-process mirror");
-                    self.spawn_disabled = true;
-                    return None;
+            if let Some(idx) = self.lanes.iter().position(|l| l.assigned_ttbr0 == pt_ttbr0) {
+                self.lanes[idx].last_used_seq = cur_seq;
+                return Some(idx);
+            }
+            if self.spawn_disabled {
+                return None;
+            }
+
+            if self.lanes.len() < MAX_KGSL_WORKERS {
+                let slot = self.next_slot;
+                self.next_slot += 1;
+                let has_primary_vbo = self
+                    .lanes
+                    .iter()
+                    .any(|l| l.vbo_gib >= KGSL_PRIMARY_WORKER_VBO_GIB);
+                let vbo_gib = if has_primary_vbo {
+                    KGSL_SECONDARY_WORKER_VBO_GIB
+                } else {
+                    KGSL_PRIMARY_WORKER_VBO_GIB
+                };
+                match Self::spawn_lane(
+                    slot,
+                    vbo_gib,
+                    mem.clone(),
+                    Arc::clone(inner),
+                    Arc::clone(smmu),
+                    irq.clone(),
+                    Arc::clone(submit_counter),
+                    Arc::clone(err_counter),
+                    pt_ttbr0,
+                    cur_seq,
+                ) {
+                    Ok(lane) => {
+                        self.lanes.push(lane);
+                        return Some(self.lanes.len() - 1);
+                    }
+                    Err(e) => {
+                        base::warn!("[silicavm-gpu] isolated KGSL worker unavailable ({e}); using in-process mirror");
+                        self.spawn_disabled = true;
+                        return None;
+                    }
                 }
             }
-        }
 
-        // Permanently pin the worker holding the #1 highest-hit `ttbr0` (SurfaceFlinger) so
-        // it is NEVER evicted when multiple foreground/background apps rotate through W1/W2.
-        let pinned_idx = self
-            .lanes
-            .iter()
-            .enumerate()
-            .max_by_key(|&(_, l)| self.ttbr0_hits.get(&l.assigned_ttbr0).copied().unwrap_or(0))
-            .map(|(i, _)| i);
+            // Permanently pin the worker holding the #1 highest-hit `ttbr0` (SurfaceFlinger) so
+            // it is NEVER evicted when multiple foreground/background apps rotate through W1..W3.
+            let pinned_idx = self
+                .lanes
+                .iter()
+                .enumerate()
+                .max_by_key(|&(_, l)| self.ttbr0_hits.get(&l.assigned_ttbr0).copied().unwrap_or(0))
+                .map(|(i, _)| i);
 
-        let lru_idx = self
-            .lanes
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| Some(i) != pinned_idx || self.lanes.len() == 1)
-            .min_by_key(|&(_, l)| l.last_used_seq)
-            .map(|(i, _)| i);
+            // Prefer evicting an idle non-pinned lane (`pending_jobs == 0`) first to avoid any
+            // stall; if all non-pinned lanes are busy, drain the LRU lane before reassigning it
+            // so the evicted `ttbr0` can NEVER run concurrently on two separate host contexts.
+            let idle_lru = self
+                .lanes
+                .iter()
+                .enumerate()
+                .filter(|&(i, l)| {
+                    (Some(i) != pinned_idx || self.lanes.len() == 1)
+                        && l.pending_jobs.load(Ordering::Acquire) == 0
+                })
+                .min_by_key(|&(_, l)| l.last_used_seq)
+                .map(|(i, _)| i);
 
-        if let Some(idx) = lru_idx {
-            self.lanes[idx].assigned_ttbr0 = pt_ttbr0;
-            self.lanes[idx].last_used_seq = cur_seq;
-            return Some(idx);
+            let victim_idx = idle_lru.or_else(|| {
+                self.lanes
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| Some(i) != pinned_idx || self.lanes.len() == 1)
+                    .min_by_key(|&(_, l)| l.last_used_seq)
+                    .map(|(i, _)| i)
+            });
+
+            if let Some(idx) = victim_idx {
+                if !Self::drain_lane(&self.lanes[idx]) {
+                    // Lane died or wedged during drain; remove it and retry spawning a fresh one.
+                    self.lanes[idx].alive.store(false, Ordering::Release);
+                    continue;
+                }
+                self.lanes[idx].assigned_ttbr0 = pt_ttbr0;
+                self.lanes[idx].last_used_seq = cur_seq;
+                return Some(idx);
+            }
         }
         None
     }
@@ -3320,34 +3420,64 @@ impl AdrenoGpuAdapter {
                             gmu_ttbr0,
                             gmu_tcr,
                         } => {
-                            if has_host_kgsl && cmd.pt_ttbr0 != 0 {
-                                if let Some(lane_idx) = lane_pool.select_lane(
-                                    &worker_mem,
-                                    &worker_inner,
-                                    &worker_smmu,
-                                    &worker_irq,
-                                    &submit_counter,
-                                    &err_counter,
-                                    cmd.pt_ttbr0,
-                                ) {
-                                    if lane_pool.lanes[lane_idx]
-                                        .tx
-                                        .send(LaneMsg::Exec {
-                                            cmd,
-                                            gmu_ttbr0,
-                                            gmu_tcr,
-                                        })
-                                        .is_ok()
-                                    {
-                                        continue;
-                                    }
-                                    // Lane died unexpectedly; fall through to next recv after cleanup.
+                            let mut pending_cmd = Some(cmd);
+                            if has_host_kgsl
+                                && pending_cmd.as_ref().is_some_and(|c| c.pt_ttbr0 != 0)
+                            {
+                                for _retry in 0..2 {
+                                    let ttbr0 = pending_cmd.as_ref().unwrap().pt_ttbr0;
+                                    let Some(lane_idx) = lane_pool.select_lane(
+                                        &worker_mem,
+                                        &worker_inner,
+                                        &worker_smmu,
+                                        &worker_irq,
+                                        &submit_counter,
+                                        &err_counter,
+                                        ttbr0,
+                                    ) else {
+                                        break;
+                                    };
                                     lane_pool.lanes[lane_idx]
-                                        .alive
-                                        .store(false, Ordering::Release);
-                                    continue;
+                                        .pending_jobs
+                                        .fetch_add(1, Ordering::AcqRel);
+                                    let to_send = pending_cmd.take().unwrap();
+                                    match lane_pool.lanes[lane_idx].tx.send(LaneMsg::Exec {
+                                        cmd: to_send,
+                                        gmu_ttbr0,
+                                        gmu_tcr,
+                                    }) {
+                                        Ok(()) => {
+                                            break;
+                                        }
+                                        Err(std::sync::mpsc::SendError(LaneMsg::Exec {
+                                            cmd: returned_cmd,
+                                            ..
+                                        })) => {
+                                            // Lane died right before send; recover `cmd` so it is
+                                            // NEVER dropped without retiring, and retry once.
+                                            lane_pool.lanes[lane_idx]
+                                                .pending_jobs
+                                                .fetch_sub(1, Ordering::AcqRel);
+                                            lane_pool.lanes[lane_idx]
+                                                .alive
+                                                .store(false, Ordering::Release);
+                                            pending_cmd = Some(returned_cmd);
+                                        }
+                                        Err(_) => {
+                                            lane_pool.lanes[lane_idx]
+                                                .pending_jobs
+                                                .fetch_sub(1, Ordering::AcqRel);
+                                            lane_pool.lanes[lane_idx]
+                                                .alive
+                                                .store(false, Ordering::Release);
+                                            break;
+                                        }
+                                    }
                                 }
                             }
+                            let Some(cmd) = pending_cmd else {
+                                continue;
+                            };
 
                             if has_host_kgsl && cmd.msg_id == 130 && !cmd.ibs.is_empty() {
                                 let ib0 = cmd.ibs.first().copied().unwrap_or((0, 0));
