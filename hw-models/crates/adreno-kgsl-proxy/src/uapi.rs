@@ -117,8 +117,8 @@ pub struct KgslGpuobjAlloc {
 pub struct KgslGpuobjFree {
     pub flags: u64,
     pub ptr: u64,
-    pub obj_type: u32,
     pub id: u32,
+    pub obj_type: u32,
     pub len: u32,
     pub padding: u32,
 }

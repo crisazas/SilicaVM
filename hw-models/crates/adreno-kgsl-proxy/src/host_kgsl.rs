@@ -654,9 +654,12 @@ impl HostKgslContextMirror {
     const TARGET_VBO_TOTAL_BYTES: u64 = 256 * 1024 * 1024 * 1024;
     /// Maximum number of sparse VBOs chained if host KGSL caps a single VBO below 256 GiB.
     const MAX_CHUNKS_VBO: usize = 16;
-    /// Preferred sparse VBO window sizes (256 GiB -> 2 GiB) at zero RAM cost.
-    const VBO_FALLBACK_SIZES: [u64; 11] = [
-        256 * 1024 * 1024 * 1024,
+    /// Preferred sparse VBO window sizes (240 GiB -> 2 GiB) at zero RAM cost.
+    /// On SM8750 Adreno 830 the host non-SVM GPU VA aperture is 256 GiB (`0x40_0000_0000 ..
+    /// 0x80_0000_0000`), so starting at 240 GiB reserves `0x40_0000_0000 .. 0x7C_0000_0000`
+    /// in a single contiguous VBO while leaving 16 GiB of clean headroom for `import_useraddr`
+    /// guest-RAM chunks.
+    const VBO_FALLBACK_SIZES: [u64; 10] = [
         240 * 1024 * 1024 * 1024,
         224 * 1024 * 1024 * 1024,
         192 * 1024 * 1024 * 1024,
