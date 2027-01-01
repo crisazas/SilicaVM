@@ -254,6 +254,116 @@ impl SmmuSharedState {
         out
     }
 
+    /// Zero-copy ARM64 LPAE Stage-1 page table enumerator that inspects each 4 KiB
+    /// page-table page directly in host-mapped guest RAM without stack `memcpy`s, skips
+    /// 32-byte all-zero runs in a single bitwise OR, and reuses `out` across submissions.
+    pub fn enumerate_table_spans_zero_copy_into<F>(
+        ttbr: u64,
+        tsz: u32,
+        with_page: &F,
+        out: &mut Vec<(u64, u64, u64, bool)>,
+    ) where
+        F: Fn(u64, &mut dyn FnMut(&[u8; 4096])),
+    {
+        #[inline(always)]
+        fn push_coalesced(
+            out: &mut Vec<(u64, u64, u64, bool)>,
+            va: u64,
+            pa: u64,
+            size: u64,
+            writable: bool,
+        ) {
+            if let Some(last) = out.last_mut() {
+                if last.3 == writable && last.0 + last.2 == va && last.1 + last.2 == pa {
+                    last.2 += size;
+                    return;
+                }
+            }
+            out.push((va, pa, size, writable));
+        }
+
+        fn walk_level_zc<F: Fn(u64, &mut dyn FnMut(&[u8; 4096]))>(
+            table_pa: u64,
+            level: u32,
+            va_prefix: u64,
+            with_page: &F,
+            out: &mut Vec<(u64, u64, u64, bool)>,
+        ) {
+            let shift = 39 - level * 9;
+            let page_size = 1u64 << shift;
+            if level < 3 {
+                // Collect next-level table PAs while inspecting the page zero-copy so we don't
+                // hold nested page slices across recursion.
+                let mut children: Vec<(u64, u64)> = Vec::new();
+                with_page(table_pa, &mut |buf: &[u8; 4096]| {
+                    for grp in 0..128usize {
+                        let base_off = grp * 32;
+                        let d0 = u64::from_le_bytes(buf[base_off..base_off + 8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(buf[base_off + 8..base_off + 16].try_into().unwrap());
+                        let d2 = u64::from_le_bytes(buf[base_off + 16..base_off + 24].try_into().unwrap());
+                        let d3 = u64::from_le_bytes(buf[base_off + 24..base_off + 32].try_into().unwrap());
+                        if (d0 | d1 | d2 | d3) == 0 {
+                            continue;
+                        }
+                        let descs = [d0, d1, d2, d3];
+                        for (lane, &desc) in descs.iter().enumerate() {
+                            let ty = desc & 0x3;
+                            if ty == 0 {
+                                continue;
+                            }
+                            let idx = (grp * 4 + lane) as u64;
+                            let va = va_prefix | (idx << shift);
+                            if ty == 1 {
+                                let base = (desc & 0x0000_ffff_ffff_f000) & !(page_size - 1);
+                                let writable = (desc & (1u64 << 7)) == 0;
+                                push_coalesced(out, va, base, page_size, writable);
+                            } else if ty == 3 {
+                                let next_pa = desc & 0x0000_ffff_ffff_f000;
+                                if next_pa != 0 {
+                                    children.push((next_pa, va));
+                                }
+                            }
+                        }
+                    }
+                });
+                for (next_pa, va) in children {
+                    walk_level_zc(next_pa, level + 1, va, with_page, out);
+                }
+            } else {
+                with_page(table_pa, &mut |buf: &[u8; 4096]| {
+                    for grp in 0..128usize {
+                        let base_off = grp * 32;
+                        let d0 = u64::from_le_bytes(buf[base_off..base_off + 8].try_into().unwrap());
+                        let d1 = u64::from_le_bytes(buf[base_off + 8..base_off + 16].try_into().unwrap());
+                        let d2 = u64::from_le_bytes(buf[base_off + 16..base_off + 24].try_into().unwrap());
+                        let d3 = u64::from_le_bytes(buf[base_off + 24..base_off + 32].try_into().unwrap());
+                        if (d0 | d1 | d2 | d3) == 0 {
+                            continue;
+                        }
+                        let descs = [d0, d1, d2, d3];
+                        for (lane, &desc) in descs.iter().enumerate() {
+                            if (desc & 0x3) == 3 {
+                                let idx = (grp * 4 + lane) as u64;
+                                let va = va_prefix | (idx << 12);
+                                let page_pa = desc & 0x0000_ffff_ffff_f000;
+                                let writable = (desc & (1u64 << 7)) == 0;
+                                push_coalesced(out, va, page_pa, 4096, writable);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        out.clear();
+        let root_pa = ttbr & 0x0000_ffff_ffff_f000;
+        if root_pa == 0 {
+            return;
+        }
+        let start_level: u32 = if tsz > 0 && tsz <= 24 { 0 } else { 1 };
+        walk_level_zc(root_pa, start_level, 0, with_page, out);
+    }
+
     /// Translate a contiguous IOVA range `[start_iova, start_iova + total_len)` into
     /// coalesced `(buf_offset, pa, len)` spans by reading each L3 table page once.
     pub fn translate_range_spans<F>(

@@ -111,6 +111,21 @@ pub struct GmuRetireEvent {
     pub memstore_updated: bool,
 }
 
+/// Pending GMU context-queue command drained from guest memory for asynchronous
+/// execution on the dedicated host GPU worker thread.
+#[derive(Debug, Clone)]
+pub struct PendingGmuCmd {
+    pub msg_id: u8,
+    pub ctxt_id: u32,
+    pub ctx_flags: u32,
+    pub pt_ttbr0: u64,
+    pub timestamp: u32,
+    pub ibs: Vec<(u64, u32)>,
+    pub qbase: u64,
+    pub sop_gpuaddr: u64,
+    pub eop_gpuaddr: u64,
+}
+
 pub struct Adreno830MmioProxy {
     base: u64,
     chip_id: u32,
@@ -486,6 +501,165 @@ impl Adreno830MmioProxy {
             self.gmu2host_intr_info |= HFI_IRQ_MSGQ_MASK;
         }
         events
+    }
+
+    /// Fast non-blocking drain of pending `H2F_MSG_ISSUE_CMD` (`130`) and `H2F_MSG_ISSUE_SYNCOBJ`
+    /// (`152`) commands from all registered per-context queues, advancing each queue's `ridx`
+    /// immediately so the guest vCPU returns in microseconds while the host GPU worker thread
+    /// executes IBs asynchronously.
+    pub fn drain_context_queues<R, W>(
+        &mut self,
+        read_gmu_u32: R,
+        write_gmu_u32: W,
+    ) -> Vec<PendingGmuCmd>
+    where
+        R: Fn(u64) -> Option<u32>,
+        W: Fn(u64, u32) -> bool,
+    {
+        let mut cmds = Vec::new();
+        if self.contexts.is_empty() {
+            return cmds;
+        }
+        let ctxs: Vec<GmuContextQueue> = self.contexts.values().cloned().collect();
+        for ctx in ctxs {
+            let qbase = u64::from(ctx.queue_gmuaddr);
+            if qbase == 0 {
+                continue;
+            }
+            let size_dw = read_gmu_u32(qbase + 0x04).unwrap_or(0);
+            if size_dw < 16 || size_dw > 65536 {
+                continue;
+            }
+            let mut ridx = read_gmu_u32(qbase + 0x14).unwrap_or(0);
+            let widx = read_gmu_u32(qbase + 0x18).unwrap_or(0);
+            let data_base = qbase + 0x30;
+
+            let mut drained = 0usize;
+            while ridx != widx && drained < 64 {
+                let Some(hdr) = read_gmu_u32(data_base + u64::from(ridx) * 4) else {
+                    break;
+                };
+                let msg_id = (hdr & 0xff) as u8;
+                let pkt_dw = ((hdr >> 8) & 0xff) as u8;
+                let step = (u32::from(pkt_dw).max(1) + 3) & !3;
+
+                let rd = |off: u32| -> u32 {
+                    read_gmu_u32(data_base + u64::from((ridx + off) % size_dw) * 4).unwrap_or(0)
+                };
+
+                if msg_id == 130 {
+                    let ts = rd(3);
+                    let num_ibs = rd(6);
+                    let mut ibs = Vec::with_capacity((num_ibs as usize).min(16));
+                    for k in 0..num_ibs.min(16) {
+                        let base_dw = 8 + k * 3;
+                        let addr = u64::from(rd(base_dw)) | (u64::from(rd(base_dw + 1)) << 32);
+                        let sz = rd(base_dw + 2);
+                        if addr != 0 && sz != 0 {
+                            ibs.push((addr, sz));
+                        }
+                    }
+                    self.submissions_count += 1;
+                    cmds.push(PendingGmuCmd {
+                        msg_id,
+                        ctxt_id: ctx.ctxt_id,
+                        ctx_flags: ctx.ctx_flags,
+                        pt_ttbr0: ctx.pt_ttbr0,
+                        timestamp: ts,
+                        ibs,
+                        qbase,
+                        sop_gpuaddr: ctx.sop_gpuaddr,
+                        eop_gpuaddr: ctx.eop_gpuaddr,
+                    });
+                } else if msg_id == 152 {
+                    let sync_ts = rd(3);
+                    cmds.push(PendingGmuCmd {
+                        msg_id,
+                        ctxt_id: ctx.ctxt_id,
+                        ctx_flags: ctx.ctx_flags,
+                        pt_ttbr0: ctx.pt_ttbr0,
+                        timestamp: sync_ts,
+                        ibs: Vec::new(),
+                        qbase,
+                        sop_gpuaddr: ctx.sop_gpuaddr,
+                        eop_gpuaddr: ctx.eop_gpuaddr,
+                    });
+                }
+
+                ridx = (ridx + step) % size_dw;
+                drained += 1;
+            }
+
+            if drained > 0 {
+                let _ = write_gmu_u32(qbase + 0x14, ridx);
+            }
+        }
+        cmds
+    }
+
+    /// Retire a previously drained `PendingGmuCmd` after its host GPU execution completes,
+    /// updating guest `sop`/`eop` memstore timestamps, appending `F2H_MSG_TS_RETIRE` or
+    /// `F2H_MSG_SYNC_COMPLETE` to `MSGQ`, and raising `HFI_IRQ_MSGQ_MASK`.
+    pub fn retire_pending_cmd<R, W, G>(
+        &mut self,
+        cmd: &PendingGmuCmd,
+        read_gmu_u32: R,
+        write_gmu_u32: W,
+        write_gpu_u32: G,
+    ) -> bool
+    where
+        R: Fn(u64) -> Option<u32>,
+        W: Fn(u64, u32) -> bool,
+        G: Fn(u64, u32) -> bool,
+    {
+        if self.hfi_qtbl_gmuaddr == 0 {
+            return false;
+        }
+        let qtbl = u64::from(self.hfi_qtbl_gmuaddr);
+        let msg_data_base = u64::from(read_gmu_u32(qtbl + 0x5c).unwrap_or(0));
+        let msgq_size = read_gmu_u32(qtbl + 0x60).unwrap_or(0);
+        if msg_data_base == 0 || msgq_size < 16 || msgq_size > 16384 {
+            return false;
+        }
+        let mut msg_widx = read_gmu_u32(qtbl + 0x74).unwrap_or(0);
+
+        if cmd.msg_id == 130 {
+            if cmd.sop_gpuaddr != 0 {
+                let _ = write_gpu_u32(cmd.sop_gpuaddr, cmd.timestamp);
+            }
+            if cmd.eop_gpuaddr != 0 {
+                let _ = write_gpu_u32(cmd.eop_gpuaddr, cmd.timestamp);
+            }
+            let seq = self.f2h_seq & 0x0fff;
+            self.f2h_seq = self.f2h_seq.wrapping_add(1);
+            let retire_hdr = (u32::from(seq) << 20) | (14u32 << 8) | 133u32;
+            let mut pkt = [0u32; 16];
+            pkt[0] = retire_hdr;
+            pkt[1] = cmd.ctxt_id;
+            pkt[2] = cmd.timestamp;
+            for (i, &w) in pkt.iter().enumerate() {
+                let idx = (msg_widx + i as u32) % msgq_size;
+                let _ = write_gmu_u32(msg_data_base + u64::from(idx) * 4, w);
+            }
+            msg_widx = (msg_widx + 16) % msgq_size;
+        } else if cmd.msg_id == 152 {
+            let _ = write_gmu_u32(cmd.qbase + 0x10, cmd.timestamp);
+            let seq = self.f2h_seq & 0x0fff;
+            self.f2h_seq = self.f2h_seq.wrapping_add(1);
+            let sync_hdr = (u32::from(seq) << 20) | (4u32 << 8) | 153u32;
+            let pkt = [sync_hdr, 0u32, cmd.ctxt_id, cmd.timestamp];
+            for (i, &w) in pkt.iter().enumerate() {
+                let idx = (msg_widx + i as u32) % msgq_size;
+                let _ = write_gmu_u32(msg_data_base + u64::from(idx) * 4, w);
+            }
+            msg_widx = (msg_widx + 4) % msgq_size;
+        } else {
+            return false;
+        }
+
+        let _ = write_gmu_u32(qtbl + 0x74, msg_widx);
+        self.gmu2host_intr_info |= HFI_IRQ_MSGQ_MASK;
+        true
     }
 
     /// Submit a guest PM4 dword stream directly to the attached physical Adreno 830 GPU.

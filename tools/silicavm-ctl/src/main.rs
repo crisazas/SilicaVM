@@ -4,6 +4,7 @@
 
 mod cow;
 mod firmware;
+mod kgsl_worker;
 mod model;
 mod strongbox_bridge;
 
@@ -1135,6 +1136,13 @@ fn main() {
             }
         }
         ("button-sentinel", _) => cmd_button_sentinel(&raw_args[idx + 1..]),
+        ("kgsl-worker", _) => {
+            let ipc_fd = env::var("SILICAVM_KGSL_IPC_FD")
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(3);
+            kgsl_worker::run_kgsl_worker(ipc_fd)
+        }
         ("images", "list") => cmd_images_list(&root, has_flag(rest, "--json")),
         ("images", "adopt-legacy") => cmd_images_adopt_legacy(&root, rest),
         ("images", "import") => cmd_images_import(&root, rest),

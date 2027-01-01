@@ -24,7 +24,8 @@ pub mod uapi;
 pub use display_kms::{DisplayConnectorSummary, DumbFramebuffer, HostDrmDisplay, DRM_CARD_PATH};
 pub use host_kgsl::{HostGpuObject, HostGpuProperties, HostKgslContextMirror, HostKgslDevice};
 pub use mmio::{
-    Adreno830MmioProxy, GmuContextQueue, GmuRetireEvent, HfiPacketTrace, REG_GMU_HOST2GMU_INTR_SET,
+    Adreno830MmioProxy, GmuContextQueue, GmuRetireEvent, HfiPacketTrace, PendingGmuCmd,
+    REG_GMU_HOST2GMU_INTR_SET,
 };
 pub use pm4::{Pm4RewriteReport, Pm4StreamRewriter, ShadowGpuVaTable};
 pub use touch_input::{HostTouchBridge, HostTouchInfo, TouchContact};

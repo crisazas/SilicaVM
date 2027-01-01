@@ -44,6 +44,8 @@ use adreno_kgsl_proxy::DumbFramebuffer;
 use adreno_kgsl_proxy::HostDrmDisplay;
 use adreno_kgsl_proxy::HostKgslContextMirror;
 use adreno_kgsl_proxy::HostKgslDevice;
+use adreno_kgsl_proxy::PendingGmuCmd;
+use base::AsRawDescriptor;
 use core_bus::AccessWidth;
 use core_bus::MmioDevice;
 use devices::Bus;
@@ -2385,12 +2387,15 @@ impl Suspendable for WlanPeachWindowAdapter {
 }
 
 /// Live Adreno 830 + Gen8 GMU HFI adapter: walks `kgsl-smmu` ARM64 LPAE page tables
-/// on `HOST2GMU_INTR_SET`, drains `CMDQ`, writes `HFI_F2H_MSG_ACK` into `MSGQ`, and
-/// signals `gmu_hfi_evt` / `kgsl_evt` GICv3 SPIs.
+/// zero-copy, drains `CMDQ` / per-context queues in ~15 µs on the guest vCPU, and offloads
+/// native Adreno 830 execution to a dedicated asynchronous host GPU worker thread backed by
+/// an LRU pool of isolated per-`ttbr0` `silicavm-ctl kgsl-worker` processes (eliminating
+/// VBO rebind thrashing between `SurfaceFlinger` and foreground apps).
 struct GpuMirrorSyncState {
     last_ttbr0: u64,
     page_hashes: HashMap<u64, [u64; 4]>,
     wr_pages: Vec<(u64, u64, [u64; 4])>,
+    spans_buf: Vec<(u64, u64, u64, bool)>,
     submit_count: u64,
 }
 
@@ -2400,22 +2405,508 @@ impl Default for GpuMirrorSyncState {
             last_ttbr0: 0,
             page_hashes: HashMap::with_capacity(8192),
             wr_pages: Vec::with_capacity(8192),
+            spans_buf: Vec::with_capacity(1024),
             submit_count: 0,
         }
     }
 }
 
+const KGSL_IPC_MAGIC_INIT: u32 = 0x5356_4B57; // "SVKW"
+const KGSL_IPC_MAGIC_EXEC: u32 = 0x5356_4B45; // "SVKE"
+const KGSL_IPC_SPANS_UNCHANGED: u32 = u32::MAX;
+const MAX_KGSL_WORKERS: usize = 4;
+
+struct KgslWorkerReply {
+    host_ts: u32,
+    rebound: usize,
+    missed: usize,
+    svm_cnt: usize,
+    svm_mb: usize,
+    vbo_ent: usize,
+    vbo_mb: usize,
+    chunks: usize,
+    ctxs: usize,
+    in_us: u128,
+    gpu_us: u128,
+    out_us: u128,
+}
+
+struct KgslWorkerClient {
+    slot: usize,
+    child: std::process::Child,
+    ipc_fd: i32,
+    assigned_ttbr0: u64,
+    last_used_seq: u64,
+    last_sent_ttbr0: u64,
+    last_sent_spans: Vec<(u64, u64, u64, bool)>,
+    tx_buf: Vec<u8>,
+}
+
+impl Drop for KgslWorkerClient {
+    fn drop(&mut self) {
+        if self.ipc_fd >= 0 {
+            unsafe {
+                libc::close(self.ipc_fd);
+            }
+            self.ipc_fd = -1;
+        }
+        let _ = self.child.wait();
+    }
+}
+
+impl KgslWorkerClient {
+    fn write_all_fd(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            let rc = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "kgsl-worker IPC short write",
+                ));
+            }
+            buf = &buf[rc as usize..];
+        }
+        Ok(())
+    }
+
+    fn read_exact_fd(fd: i32, mut buf: &mut [u8]) -> std::io::Result<()> {
+        while !buf.is_empty() {
+            let rc = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "kgsl-worker IPC closed",
+                ));
+            }
+            buf = &mut buf[rc as usize..];
+        }
+        Ok(())
+    }
+
+    fn set_timeouts(fd: i32, secs: libc::time_t) {
+        let tv = libc::timeval {
+            tv_sec: secs,
+            tv_usec: 0,
+        };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDTIMEO,
+                &tv as *const libc::timeval as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
+    }
+
+    fn send_init_with_fds(fd: i32, payload: &[u8], fds: &[i32]) -> std::io::Result<()> {
+        let fds_bytes = fds.len() * std::mem::size_of::<i32>();
+        let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes as u32) } as usize;
+        let mut cmsg_buf = vec![0u8; cmsg_space];
+
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cmsg_buf.len() as _;
+
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(std::io::Error::other("CMSG_FIRSTHDR returned null"));
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes as u32) as _;
+            let dst = libc::CMSG_DATA(cmsg) as *mut i32;
+            for (i, &raw) in fds.iter().enumerate() {
+                std::ptr::write_unaligned(dst.add(i), raw);
+            }
+            loop {
+                let rc = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
+                if rc < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    fn find_ctl_bin() -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("SILICAVM_CTL_BIN") {
+            let pb = std::path::PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+        let default = std::path::PathBuf::from("/data/local/tmp/silicavm/silicavm-ctl-android-arm64");
+        if default.is_file() {
+            return Some(default);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sib = dir.join("silicavm-ctl-android-arm64");
+                if sib.is_file() {
+                    return Some(sib);
+                }
+            }
+        }
+        None
+    }
+
+    fn spawn(slot: usize, mem: &GuestMemory, initial_ttbr0: u64, seq: u64) -> Result<Self, String> {
+        use std::os::unix::process::CommandExt;
+
+        let bin = Self::find_ctl_bin().ok_or_else(|| "silicavm-ctl-android-arm64 not found".to_string())?;
+        let mut fds = [-1i32; 2];
+        let rc = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if rc < 0 {
+            return Err(format!("socketpair failed: {}", std::io::Error::last_os_error()));
+        }
+        let parent_fd = fds[0];
+        let child_fd = fds[1];
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("kgsl-worker")
+            .env("SILICAVM_KGSL_IPC_FD", "3")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit());
+        unsafe {
+            cmd.pre_exec(move || {
+                if child_fd != 3 {
+                    if libc::dup2(child_fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(child_fd);
+                } else if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    libc::close(parent_fd);
+                    libc::close(child_fd);
+                }
+                return Err(format!("spawn {} kgsl-worker failed: {e}", bin.display()));
+            }
+        };
+        unsafe {
+            libc::close(child_fd);
+        }
+
+        // Collect unique memfd descriptors and region metadata.
+        let mut unique_fds: Vec<i32> = Vec::new();
+        let mut region_entries: Vec<(u64, u64, u64, u32)> = Vec::new();
+        for r in mem.regions() {
+            if r.size < 4096 {
+                continue;
+            }
+            let raw = r.shm.as_raw_descriptor();
+            let fd_idx = match unique_fds.iter().position(|&f| f == raw) {
+                Some(i) => i as u32,
+                None => {
+                    if unique_fds.len() >= 16 {
+                        continue;
+                    }
+                    unique_fds.push(raw);
+                    (unique_fds.len() - 1) as u32
+                }
+            };
+            region_entries.push((r.guest_addr.0, r.shm_offset, r.size as u64, fd_idx));
+        }
+
+        let mut init_buf = Vec::with_capacity(12 + region_entries.len() * 32);
+        init_buf.extend_from_slice(&KGSL_IPC_MAGIC_INIT.to_le_bytes());
+        init_buf.extend_from_slice(&(unique_fds.len() as u32).to_le_bytes());
+        init_buf.extend_from_slice(&(region_entries.len() as u32).to_le_bytes());
+        for &(gpa, shm_off, sz, fd_idx) in &region_entries {
+            init_buf.extend_from_slice(&gpa.to_le_bytes());
+            init_buf.extend_from_slice(&shm_off.to_le_bytes());
+            init_buf.extend_from_slice(&sz.to_le_bytes());
+            init_buf.extend_from_slice(&fd_idx.to_le_bytes());
+            init_buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        let mut worker = Self {
+            slot,
+            child,
+            ipc_fd: parent_fd,
+            assigned_ttbr0: initial_ttbr0,
+            last_used_seq: seq,
+            last_sent_ttbr0: 0,
+            last_sent_spans: Vec::with_capacity(1024),
+            tx_buf: Vec::with_capacity(32768),
+        };
+        Self::set_timeouts(parent_fd, 15);
+        Self::send_init_with_fds(parent_fd, &init_buf, &unique_fds)
+            .map_err(|e| format!("send init SCM_RIGHTS failed: {e}"))?;
+
+        let mut rep = [0u8; 48];
+        Self::read_exact_fd(parent_fd, &mut rep)
+            .map_err(|e| format!("read init reply failed: {e}"))?;
+        let status = u32::from_le_bytes(rep[0..4].try_into().unwrap());
+        let vbo_cnt = u32::from_le_bytes(rep[4..8].try_into().unwrap());
+        let vbo_gib = u32::from_le_bytes(rep[8..12].try_into().unwrap());
+        let coherent = u32::from_le_bytes(rep[12..16].try_into().unwrap()) != 0;
+        let vbo_base = u64::from_le_bytes(rep[16..24].try_into().unwrap());
+        let vbo_end = u64::from_le_bytes(rep[24..32].try_into().unwrap());
+        let flags = u64::from_le_bytes(rep[32..40].try_into().unwrap());
+        let err_len = u32::from_le_bytes(rep[40..44].try_into().unwrap()) as usize;
+        let mut err_buf = vec![0u8; err_len.min(4096)];
+        if !err_buf.is_empty() {
+            let _ = Self::read_exact_fd(parent_fd, &mut err_buf);
+        }
+        if status != 0 {
+            return Err(format!(
+                "kgsl-worker init error: {}",
+                String::from_utf8_lossy(&err_buf)
+            ));
+        }
+
+        Self::set_timeouts(parent_fd, 5);
+        base::info!(
+            "[silicavm-gpu] spawned isolated KGSL worker W{} (pid={}, arena={:#x}..{:#x}, vbos={} ({} GiB), flags={:#x}, coherent={}, ttbr0={:#x})",
+            slot,
+            worker.child.id(),
+            vbo_base,
+            vbo_end,
+            vbo_cnt,
+            vbo_gib,
+            flags,
+            coherent,
+            initial_ttbr0,
+        );
+        Ok(worker)
+    }
+
+    fn exec_ibs(
+        &mut self,
+        ctxt_id: u32,
+        ctx_flags: u32,
+        pt_ttbr0: u64,
+        min_va: u64,
+        max_va: u64,
+        ibs: &[(u64, u32)],
+        spans: &[(u64, u64, u64, bool)],
+    ) -> Result<KgslWorkerReply, (bool, String)> {
+        let unchanged = self.last_sent_ttbr0 == pt_ttbr0 && self.last_sent_spans.as_slice() == spans;
+        let num_spans_wire = if unchanged {
+            KGSL_IPC_SPANS_UNCHANGED
+        } else {
+            spans.len() as u32
+        };
+
+        self.tx_buf.clear();
+        self.tx_buf.extend_from_slice(&KGSL_IPC_MAGIC_EXEC.to_le_bytes());
+        self.tx_buf.extend_from_slice(&ctxt_id.to_le_bytes());
+        self.tx_buf.extend_from_slice(&ctx_flags.to_le_bytes());
+        self.tx_buf.extend_from_slice(&(ibs.len() as u32).to_le_bytes());
+        self.tx_buf.extend_from_slice(&num_spans_wire.to_le_bytes());
+        self.tx_buf.extend_from_slice(&0u32.to_le_bytes());
+        self.tx_buf.extend_from_slice(&pt_ttbr0.to_le_bytes());
+        self.tx_buf.extend_from_slice(&min_va.to_le_bytes());
+        self.tx_buf.extend_from_slice(&max_va.to_le_bytes());
+        for &(addr, sz) in ibs {
+            self.tx_buf.extend_from_slice(&addr.to_le_bytes());
+            self.tx_buf.extend_from_slice(&u64::from(sz).to_le_bytes());
+        }
+        if !unchanged {
+            for &(va, pa, sz, wr) in spans {
+                self.tx_buf.extend_from_slice(&va.to_le_bytes());
+                self.tx_buf.extend_from_slice(&pa.to_le_bytes());
+                let sz_wr = (sz & !1u64) | u64::from(wr);
+                self.tx_buf.extend_from_slice(&sz_wr.to_le_bytes());
+            }
+        }
+
+        if let Err(e) = Self::write_all_fd(self.ipc_fd, &self.tx_buf) {
+            return Err((true, format!("worker W{} write failed: {e}", self.slot)));
+        }
+        let mut rep = [0u8; 72];
+        if let Err(e) = Self::read_exact_fd(self.ipc_fd, &mut rep) {
+            return Err((true, format!("worker W{} read failed: {e}", self.slot)));
+        }
+        let status = u32::from_le_bytes(rep[0..4].try_into().unwrap());
+        let host_ts = u32::from_le_bytes(rep[4..8].try_into().unwrap());
+        let rebound = u32::from_le_bytes(rep[8..12].try_into().unwrap()) as usize;
+        let missed = u32::from_le_bytes(rep[12..16].try_into().unwrap()) as usize;
+        let svm_cnt = u32::from_le_bytes(rep[16..20].try_into().unwrap()) as usize;
+        let svm_mb = u32::from_le_bytes(rep[20..24].try_into().unwrap()) as usize;
+        let vbo_ent = u32::from_le_bytes(rep[24..28].try_into().unwrap()) as usize;
+        let vbo_mb = u32::from_le_bytes(rep[28..32].try_into().unwrap()) as usize;
+        let chunks = u32::from_le_bytes(rep[32..36].try_into().unwrap()) as usize;
+        let ctxs = u32::from_le_bytes(rep[36..40].try_into().unwrap()) as usize;
+        let in_us = u64::from_le_bytes(rep[40..48].try_into().unwrap()) as u128;
+        let gpu_us = u64::from_le_bytes(rep[48..56].try_into().unwrap()) as u128;
+        let out_us = u64::from_le_bytes(rep[56..64].try_into().unwrap()) as u128;
+        let err_len = u32::from_le_bytes(rep[64..68].try_into().unwrap()) as usize;
+        let mut err_buf = vec![0u8; err_len.min(4096)];
+        if !err_buf.is_empty() {
+            if let Err(e) = Self::read_exact_fd(self.ipc_fd, &mut err_buf) {
+                return Err((true, format!("worker W{} read err failed: {e}", self.slot)));
+            }
+        }
+        if !unchanged {
+            self.last_sent_ttbr0 = pt_ttbr0;
+            self.last_sent_spans.clear();
+            self.last_sent_spans.extend_from_slice(spans);
+        }
+        if status != 0 {
+            return Err((
+                false,
+                format!(
+                    "worker W{}: {}",
+                    self.slot,
+                    String::from_utf8_lossy(&err_buf)
+                ),
+            ));
+        }
+        Ok(KgslWorkerReply {
+            host_ts,
+            rebound,
+            missed,
+            svm_cnt,
+            svm_mb,
+            vbo_ent,
+            vbo_mb,
+            chunks,
+            ctxs,
+            in_us,
+            gpu_us,
+            out_us,
+        })
+    }
+}
+
+struct KgslWorkerPool {
+    workers: Vec<KgslWorkerClient>,
+    ttbr0_hits: HashMap<u64, u32>,
+    seq: u64,
+    spawn_disabled: bool,
+}
+
+impl Default for KgslWorkerPool {
+    fn default() -> Self {
+        Self {
+            workers: Vec::with_capacity(MAX_KGSL_WORKERS),
+            ttbr0_hits: HashMap::with_capacity(64),
+            seq: 0,
+            spawn_disabled: std::env::var("SILICAVM_GPU_SINGLE_PROC")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+        }
+    }
+}
+
+impl KgslWorkerPool {
+    fn select_worker(&mut self, mem: &GuestMemory, pt_ttbr0: u64) -> Option<usize> {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        let cur_seq = self.seq;
+
+        if let Some(idx) = self.workers.iter().position(|w| w.assigned_ttbr0 == pt_ttbr0) {
+            self.workers[idx].last_used_seq = cur_seq;
+            return Some(idx);
+        }
+        if self.spawn_disabled {
+            return None;
+        }
+        let hits = self.ttbr0_hits.entry(pt_ttbr0).or_insert(0);
+        *hits = hits.saturating_add(1);
+        if *hits < 2 {
+            return None;
+        }
+
+        if self.workers.len() < MAX_KGSL_WORKERS {
+            let slot = self.workers.len();
+            match KgslWorkerClient::spawn(slot, mem, pt_ttbr0, cur_seq) {
+                Ok(w) => {
+                    self.workers.push(w);
+                    return Some(slot);
+                }
+                Err(e) => {
+                    base::warn!("[silicavm-gpu] isolated KGSL worker unavailable ({e}); using in-process mirror");
+                    self.spawn_disabled = true;
+                    return None;
+                }
+            }
+        }
+
+        // Reuse the least-recently-used persistent worker if it has been idle for >= 64 submits
+        // (avoids thrashing when >4 contexts compete simultaneously).
+        if let Some((lru_idx, _)) = self
+            .workers
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, w)| w.last_used_seq)
+        {
+            if cur_seq.saturating_sub(self.workers[lru_idx].last_used_seq) >= 64 {
+                self.workers[lru_idx].assigned_ttbr0 = pt_ttbr0;
+                self.workers[lru_idx].last_used_seq = cur_seq;
+                return Some(lru_idx);
+            }
+        }
+        None
+    }
+}
+
+enum GpuWorkerMsg {
+    ExecCmd {
+        cmd: PendingGmuCmd,
+        gmu_ttbr0: u64,
+        gmu_tcr: u32,
+    },
+    SyncBarrier(Arc<(std::sync::Mutex<bool>, Condvar)>),
+}
+
 struct AdrenoGpuAdapter {
-    inner: Adreno830MmioProxy,
+    inner: Arc<std::sync::Mutex<Adreno830MmioProxy>>,
     mem: GuestMemory,
     smmu: Arc<std::sync::Mutex<SmmuSharedState>>,
-    kgsl_evt: Option<IrqLevelEvent>,
-    gmu_hfi_evt: Option<IrqLevelEvent>,
-    host_mirror: Option<HostKgslContextMirror>,
-    mirror_sync: GpuMirrorSyncState,
+    kgsl_evt: Option<Arc<IrqLevelEvent>>,
+    gmu_hfi_evt: Option<Arc<IrqLevelEvent>>,
+    gpu_tx: std::sync::mpsc::Sender<GpuWorkerMsg>,
     trace_budget: u32,
-    gpu_exec_log_budget: u32,
-    gpu_err_count: u64,
 }
 
 impl AdrenoGpuAdapter {
@@ -2426,33 +2917,227 @@ impl AdrenoGpuAdapter {
         kgsl_evt: Option<IrqLevelEvent>,
         gmu_hfi_evt: Option<IrqLevelEvent>,
     ) -> Self {
+        let has_host_kgsl = inner.has_host_kgsl();
+        let inner_arc = Arc::new(std::sync::Mutex::new(inner));
+        let kgsl_evt_arc = kgsl_evt.map(Arc::new);
+        let gmu_hfi_evt_arc = gmu_hfi_evt.map(Arc::new);
+        let (gpu_tx, gpu_rx) = std::sync::mpsc::channel::<GpuWorkerMsg>();
+
+        let worker_inner = inner_arc.clone();
+        let worker_mem = mem.clone();
+        let worker_smmu = smmu.clone();
+        let worker_irq = gmu_hfi_evt_arc.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("silicavm-gpu".to_string())
+            .spawn(move || {
+                let mut host_mirror: Option<HostKgslContextMirror> = None;
+                let mut worker_pool = KgslWorkerPool::default();
+                let mut mirror_sync = GpuMirrorSyncState::default();
+                let mut exec_log_budget: u32 = 8;
+                let mut err_count: u64 = 0;
+
+                while let Ok(msg) = gpu_rx.recv() {
+                    match msg {
+                        GpuWorkerMsg::SyncBarrier(pair) => {
+                            let (lock, cvar) = &*pair;
+                            if let Ok(mut done) = lock.lock() {
+                                *done = true;
+                                cvar.notify_all();
+                            }
+                        }
+                        GpuWorkerMsg::ExecCmd {
+                            cmd,
+                            gmu_ttbr0,
+                            gmu_tcr,
+                        } => {
+                            if has_host_kgsl && cmd.msg_id == 130 && !cmd.ibs.is_empty() {
+                                let ib0 = cmd.ibs.first().copied().unwrap_or((0, 0));
+                                match Self::execute_guest_ibs_on_host(
+                                    &mut host_mirror,
+                                    &mut worker_pool,
+                                    &mut mirror_sync,
+                                    &worker_mem,
+                                    cmd.ctxt_id,
+                                    cmd.ctx_flags,
+                                    cmd.pt_ttbr0,
+                                    &cmd.ibs,
+                                ) {
+                                    Ok((
+                                        worker_tag,
+                                        host_ts,
+                                        sin,
+                                        sout,
+                                        missed,
+                                        min_va,
+                                        max_va,
+                                        head,
+                                        in_us,
+                                        gpu_us,
+                                        out_us,
+                                        stats,
+                                    )) => {
+                                        if exec_log_budget > 0
+                                            || mirror_sync.submit_count % 2000 == 0
+                                        {
+                                            if exec_log_budget > 0 {
+                                                exec_log_budget -= 1;
+                                            }
+                                            base::info!(
+                                                "[silicavm-gpu] EXEC OK #{} [{}] ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB vbo={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
+                                                mirror_sync.submit_count,
+                                                worker_tag,
+                                                cmd.pt_ttbr0,
+                                                cmd.ctxt_id,
+                                                cmd.ctx_flags,
+                                                cmd.timestamp,
+                                                host_ts,
+                                                cmd.ibs.len(),
+                                                ib0.0,
+                                                ib0.1,
+                                                sin,
+                                                sout,
+                                                missed,
+                                                in_us,
+                                                gpu_us,
+                                                out_us,
+                                                min_va,
+                                                max_va,
+                                                stats.0,
+                                                stats.1,
+                                                stats.2,
+                                                stats.3,
+                                                stats.4,
+                                                stats.5,
+                                                head[0],
+                                                head[1],
+                                                head[2],
+                                                head[3],
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        err_count += 1;
+                                        if err_count <= 16 || err_count % 100 == 0 {
+                                            base::warn!(
+                                                "[silicavm-gpu] EXEC ERR #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
+                                                err_count,
+                                                cmd.pt_ttbr0,
+                                                cmd.ctxt_id,
+                                                cmd.ctx_flags,
+                                                cmd.timestamp,
+                                                ib0.0,
+                                                ib0.1,
+                                                e
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Retire the command into guest memstore + MSGQ and signal HFI IRQ.
+                            let retired_irq = if let Ok(mut guard) = worker_inner.lock() {
+                                let mem_r = &worker_mem;
+                                let mem_w = &worker_mem;
+                                let mem_g = &worker_mem;
+                                let smmu_g = &worker_smmu;
+                                let ok = guard.retire_pending_cmd(
+                                    &cmd,
+                                    |iova| {
+                                        let pa = SmmuSharedState::walk_ttbr0(
+                                            gmu_ttbr0,
+                                            gmu_tcr,
+                                            iova,
+                                            &|p| read_guest_u64(mem_r, p),
+                                        )?;
+                                        let mut b = [0u8; 4];
+                                        mem_r.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
+                                        Some(u32::from_le_bytes(b))
+                                    },
+                                    |iova, val| {
+                                        let Some(pa) = SmmuSharedState::walk_ttbr0(
+                                            gmu_ttbr0,
+                                            gmu_tcr,
+                                            iova,
+                                            &|p| read_guest_u64(mem_w, p),
+                                        ) else {
+                                            return false;
+                                        };
+                                        mem_w
+                                            .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                                            .is_ok()
+                                    },
+                                    |gpuaddr, val| {
+                                        let Ok(st) = smmu_g.lock() else {
+                                            return false;
+                                        };
+                                        let Some((_, pa)) = st.translate_iova(
+                                            None,
+                                            gpuaddr,
+                                            |p| read_guest_u64(mem_g, p),
+                                        ) else {
+                                            return false;
+                                        };
+                                        mem_g
+                                            .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                                            .is_ok()
+                                    },
+                                );
+                                ok && guard.hfi_irq_pending()
+                            } else {
+                                false
+                            };
+                            if retired_irq {
+                                if let Some(ref evt) = worker_irq {
+                                    let _ = evt.trigger();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
         Self {
-            inner,
+            inner: inner_arc,
             mem,
             smmu,
-            kgsl_evt,
-            gmu_hfi_evt,
-            host_mirror: None,
-            mirror_sync: GpuMirrorSyncState::default(),
+            kgsl_evt: kgsl_evt_arc,
+            gmu_hfi_evt: gmu_hfi_evt_arc,
+            gpu_tx,
             trace_budget: 16,
-            gpu_exec_log_budget: 8,
-            gpu_err_count: 0,
         }
     }
 
     /// Execute a guest `H2F_MSG_ISSUE_CMD` IB list natively on the physical host Adreno 830
-    /// using batched L3 page-table enumeration, 128-bit per-page content fingerprints (zero
-    /// full-arena snapshot allocation/copies), read-only span caching within the same `ttbr0`,
-    /// and diff-only writeback so concurrent guest CPU command buffer writes are never clobbered.
+    /// using zero-copy L3 page-table enumeration and per-`ttbr0` isolated host KGSL workers
+    /// (with automatic in-process fallback).
+    #[allow(clippy::type_complexity)]
     fn execute_guest_ibs_on_host(
         host_mirror: &mut Option<HostKgslContextMirror>,
+        worker_pool: &mut KgslWorkerPool,
         sync_st: &mut GpuMirrorSyncState,
         mem: &GuestMemory,
         ctxt_id: u32,
         ctx_flags: u32,
         pt_ttbr0: u64,
         ibs: &[(u64, u32)],
-    ) -> Result<(u32, usize, usize, usize, u64, u64, [u32; 4], u128, u128, u128), String> {
+    ) -> Result<
+        (
+            String,
+            u32,
+            usize,
+            usize,
+            usize,
+            u64,
+            u64,
+            [u32; 4],
+            u128,
+            u128,
+            u128,
+            (usize, usize, usize, usize, usize, usize),
+        ),
+        String,
+    > {
         if pt_ttbr0 == 0 || ibs.is_empty() {
             return Err("empty ttbr0 or ibs".to_string());
         }
@@ -2471,11 +3156,85 @@ impl AdrenoGpuAdapter {
             return Err(format!("ib0={ib0:#x} unmapped in ttbr0={pt_ttbr0:#x}"));
         };
 
-        let spans = SmmuSharedState::enumerate_table_spans(pt_ttbr0, tsz, &|pa, buf| {
-            read_guest_page(mem, pa, buf)
-        });
-        if spans.is_empty() {
+        SmmuSharedState::enumerate_table_spans_zero_copy_into(
+            pt_ttbr0,
+            tsz,
+            &|pa, f| {
+                if let Ok(vslice) = mem.get_slice_at_addr(GuestAddress(pa), 4096) {
+                    // SAFETY: `vslice` is a valid 4096-byte slice into crosvm's live guest RAM mmap.
+                    let page = unsafe { &*(vslice.as_ptr() as *const [u8; 4096]) };
+                    f(page);
+                }
+            },
+            &mut sync_st.spans_buf,
+        );
+        if sync_st.spans_buf.is_empty() {
             return Err(format!("0 pages in ttbr0={pt_ttbr0:#x} (tsz={tsz})"));
+        }
+
+        let min_va = sync_st.spans_buf.first().map(|p| p.0).unwrap_or(0);
+        let max_va = sync_st.spans_buf.last().map(|p| p.0 + p.2).unwrap_or(0);
+
+        let mut ib_head = [0u32; 4];
+        if let Some(ib_pa) =
+            SmmuSharedState::walk_table(pt_ttbr0, tsz, ib0, &|p| read_guest_u64(mem, p))
+        {
+            let mut raw = [0u8; 16];
+            if mem.read_exact_at_addr(&mut raw, GuestAddress(ib_pa)).is_ok() {
+                for j in 0..4 {
+                    ib_head[j] = u32::from_le_bytes(raw[j * 4..(j + 1) * 4].try_into().unwrap());
+                }
+            }
+        }
+
+        // Fast path: route hot guest `ttbr0` address spaces to an isolated `silicavm-ctl kgsl-worker`
+        // process so `SurfaceFlinger`, `SystemUI`, and the foreground app each keep their own
+        // hardware Adreno 830 SMMU pagetable & 240 GiB VBO with zero cross-context rebinding.
+        if let Some(w_idx) = worker_pool.select_worker(mem, pt_ttbr0) {
+            let walk_us = t_start.elapsed().as_micros();
+            let slot = worker_pool.workers[w_idx].slot;
+            match worker_pool.workers[w_idx].exec_ibs(
+                ctxt_id,
+                ctx_flags,
+                pt_ttbr0,
+                min_va,
+                max_va,
+                ibs,
+                &sync_st.spans_buf,
+            ) {
+                Ok(rep) => {
+                    sync_st.submit_count += 1;
+                    return Ok((
+                        format!("W{slot}"),
+                        rep.host_ts,
+                        rep.rebound,
+                        0,
+                        rep.missed,
+                        min_va,
+                        max_va,
+                        ib_head,
+                        walk_us + rep.in_us,
+                        rep.gpu_us,
+                        rep.out_us,
+                        (
+                            rep.svm_cnt,
+                            rep.svm_mb,
+                            rep.vbo_ent,
+                            rep.vbo_mb,
+                            rep.chunks,
+                            rep.ctxs,
+                        ),
+                    ));
+                }
+                Err((fatal_ipc, msg)) => {
+                    if fatal_ipc {
+                        base::warn!("[silicavm-gpu] {msg}; dropping worker and falling back in-process");
+                        worker_pool.workers.remove(w_idx);
+                    } else {
+                        return Err(msg);
+                    }
+                }
+            }
         }
 
         if host_mirror.is_none() {
@@ -2504,14 +3263,12 @@ impl AdrenoGpuAdapter {
                 m.arena_coherent(),
                 pt_ttbr0,
                 tsz,
-                spans.len(),
+                sync_st.spans_buf.len(),
             );
             *host_mirror = Some(m);
         }
         let mirror = host_mirror.as_mut().unwrap();
-
-        let min_va = spans.first().map(|p| p.0).unwrap_or(0);
-        let max_va = spans.last().map(|p| p.0 + p.2).unwrap_or(0);
+        let spans = &sync_st.spans_buf;
 
         let non_svm_base = mirror.non_svm_base();
         let non_svm_end = mirror.non_svm_end();
@@ -2534,7 +3291,7 @@ impl AdrenoGpuAdapter {
             // exceeds the host sparse VBO window. Addresses above `non_svm_end` belong to host
             // `import_useraddr` guest-RAM backing chunks; letting the physical GPU dereference them
             // would DMA-corrupt guest kernel DRAM.
-            if let Some((bad_va, bad_sz)) = mirror.find_uncovered_non_svm_span(&spans) {
+            if let Some((bad_va, bad_sz)) = mirror.find_uncovered_non_svm_span(spans) {
                 return Err(format!(
                     "guest non-SVM span {bad_va:#x}..{:#x} outside host VBO ({non_svm_base:#x}..{non_svm_end:#x}, vbos={}); refusing submission to prevent DMA corruption",
                     bad_va.saturating_add(bad_sz),
@@ -2545,7 +3302,7 @@ impl AdrenoGpuAdapter {
             // Zero-Copy Direct-DMA VBO path: bind changed guest SMMU VA->PA ranges directly
             // into the host sparse VBO(s) backed by Gunyah-shared guest DRAM (0 CPU copies, 0 hashing).
             let (rebound, vbo_missed) = mirror
-                .sync_vbo_spans(pt_ttbr0, &spans)
+                .sync_vbo_spans(pt_ttbr0, spans)
                 .map_err(|e| format!("sync_vbo_spans failed: {e}"))?;
             synced_in = rebound;
             missed += vbo_missed;
@@ -2568,7 +3325,7 @@ impl AdrenoGpuAdapter {
                     mirror.guest_ctx_count(),
                 );
             }
-            for &(va, pa, sz, wr) in &spans {
+            for &(va, pa, sz, wr) in spans {
                 if va >= non_svm_base {
                     continue;
                 }
@@ -2598,13 +3355,13 @@ impl AdrenoGpuAdapter {
             }
         } else {
             // Legacy shadow-arena fallback (copies changed pages into host shadow GPU object).
-            for &(va, _pa, sz, _wr) in &spans {
+            for &(va, _pa, sz, _wr) in spans {
                 if va < non_svm_base || va >= 0x50_0000_0000 {
                     mirror.ensure_svm_range(va, sz as usize);
                 }
             }
 
-            for &(va, pa, sz, wr) in &spans {
+            for &(va, pa, sz, wr) in spans {
                 let len = sz as usize;
                 let Some(dst_span) = mirror.slice_mut(va, len) else {
                     missed += len / 4096;
@@ -2655,16 +3412,6 @@ impl AdrenoGpuAdapter {
         }
         let in_us = t_start.elapsed().as_micros();
 
-        let mut ib_head = [0u32; 4];
-        if let Some(ib_pa) = SmmuSharedState::walk_table(pt_ttbr0, tsz, ib0, &|p| read_guest_u64(mem, p)) {
-            let mut raw = [0u8; 16];
-            if mem.read_exact_at_addr(&mut raw, GuestAddress(ib_pa)).is_ok() {
-                for j in 0..4 {
-                    ib_head[j] = u32::from_le_bytes(raw[j * 4..(j + 1) * 4].try_into().unwrap());
-                }
-            }
-        }
-
         let t_gpu = Instant::now();
         let host_ibs: Vec<(u64, u64)> = ibs.iter().map(|&(a, sz)| (a, u64::from(sz))).collect();
         let host_ts = mirror
@@ -2697,7 +3444,16 @@ impl AdrenoGpuAdapter {
         let out_us = t_out.elapsed().as_micros();
         sync_st.submit_count += 1;
 
+        let stats = (
+            mirror.svm_region_count(),
+            mirror.svm_total_bytes() / (1024 * 1024),
+            mirror.bound_vbo_entries(),
+            (mirror.bound_vbo_bytes() / (1024 * 1024)) as usize,
+            mirror.imported_ram_chunks(),
+            mirror.guest_ctx_count(),
+        );
         Ok((
+            "inproc".to_string(),
             host_ts,
             synced_in,
             synced_out,
@@ -2708,14 +3464,40 @@ impl AdrenoGpuAdapter {
             in_us,
             gpu_us,
             out_us,
+            stats,
         ))
     }
 
+    fn sync_gpu_worker(&self) {
+        let pair = Arc::new((std::sync::Mutex::new(false), Condvar::new()));
+        if self.gpu_tx.send(GpuWorkerMsg::SyncBarrier(pair.clone())).is_ok() {
+            let (lock, cvar) = &*pair;
+            if let Ok(mut done) = lock.lock() {
+                while !*done {
+                    match cvar.wait_timeout(done, std::time::Duration::from_secs(3)) {
+                        Ok((g, res)) => {
+                            done = g;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_hfi_doorbell(&mut self) -> bool {
-        if !self.inner.take_hfi_doorbell() {
+        let (has_doorbell, qtbl) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            (guard.take_hfi_doorbell(), u64::from(guard.hfi_qtbl_gmuaddr()))
+        };
+        if !has_doorbell {
             return false;
         }
-        let qtbl = u64::from(self.inner.hfi_qtbl_gmuaddr());
         let Ok(st) = self.smmu.lock() else {
             return false;
         };
@@ -2734,182 +3516,87 @@ impl AdrenoGpuAdapter {
         let ctx = st.contexts[cb_idx].clone();
         drop(st);
 
-        let mem_r = self.mem.clone();
-        let mem_w = self.mem.clone();
-        let ctx_r = ctx.clone();
-        let ctx_w = ctx.clone();
-        let traces = self.inner.process_hfi_cmdq(
-            move |iova| {
-                let pa = SmmuSharedState::walk_ttbr0(ctx_r.ttbr0, ctx_r.tcr, iova, &|p| {
-                    read_guest_u64(&mem_r, p)
-                })?;
-                let mut b = [0u8; 4];
-                mem_r.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
-                Some(u32::from_le_bytes(b))
-            },
-            move |iova, val| {
-                let Some(pa) = SmmuSharedState::walk_ttbr0(ctx_w.ttbr0, ctx_w.tcr, iova, &|p| {
-                    read_guest_u64(&mem_w, p)
-                }) else {
-                    return false;
-                };
-                mem_w
-                    .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
-                    .is_ok()
-            },
-        );
-        let mem_qr = self.mem.clone();
-        let mem_qw = self.mem.clone();
-        let mem_gw = self.mem.clone();
-        let ctx_qr = ctx.clone();
-        let ctx_qw = ctx;
-        let smmu_gw = self.smmu.clone();
-        let has_host_kgsl = self.inner.has_host_kgsl();
-        let host_mirror = &mut self.host_mirror;
-        let mirror_sync = &mut self.mirror_sync;
-        let mem_exec = &self.mem;
-        let exec_log_budget = &mut self.gpu_exec_log_budget;
-        let err_count = &mut self.gpu_err_count;
-        let retires = self.inner.process_context_queues(
-            move |iova| {
-                let pa = SmmuSharedState::walk_ttbr0(ctx_qr.ttbr0, ctx_qr.tcr, iova, &|p| {
-                    read_guest_u64(&mem_qr, p)
-                })?;
-                let mut b = [0u8; 4];
-                mem_qr.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
-                Some(u32::from_le_bytes(b))
-            },
-            move |iova, val| {
-                let Some(pa) = SmmuSharedState::walk_ttbr0(ctx_qw.ttbr0, ctx_qw.tcr, iova, &|p| {
-                    read_guest_u64(&mem_qw, p)
-                }) else {
-                    return false;
-                };
-                mem_qw
-                    .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
-                    .is_ok()
-            },
-            move |gpuaddr, val| {
-                let Ok(st) = smmu_gw.lock() else {
-                    return false;
-                };
-                let Some((_, pa)) = st.translate_iova(None, gpuaddr, |p| read_guest_u64(&mem_gw, p))
-                else {
-                    return false;
-                };
-                mem_gw
-                    .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
-                    .is_ok()
-            },
-            |ctxt_id, ctx_flags, pt_ttbr0, guest_ts, ibs| {
-                if !has_host_kgsl {
-                    return;
-                }
-                let ib0 = ibs.first().copied().unwrap_or((0, 0));
-                match Self::execute_guest_ibs_on_host(
-                    host_mirror,
-                    mirror_sync,
-                    mem_exec,
-                    ctxt_id,
-                    ctx_flags,
-                    pt_ttbr0,
-                    ibs,
-                )
-                {
-                    Ok((host_ts, sin, sout, missed, min_va, max_va, head, in_us, gpu_us, out_us)) => {
-                        if *exec_log_budget > 0 || mirror_sync.submit_count % 2000 == 0 {
-                            if *exec_log_budget > 0 {
-                                *exec_log_budget -= 1;
-                            }
-                            let (svm_cnt, svm_mb, chunks, ctxs, vbo_ent, vbo_mb) = host_mirror
-                                .as_ref()
-                                .map(|m| {
-                                    (
-                                        m.svm_region_count(),
-                                        m.svm_total_bytes() / (1024 * 1024),
-                                        m.imported_ram_chunks(),
-                                        m.guest_ctx_count(),
-                                        m.bound_vbo_entries(),
-                                        m.bound_vbo_bytes() / (1024 * 1024),
-                                    )
-                                })
-                                .unwrap_or((0, 0, 0, 0, 0, 0));
-                            base::info!(
-                                "[silicavm-gpu] EXEC OK #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB vbo={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
-                                mirror_sync.submit_count,
-                                pt_ttbr0,
-                                ctxt_id,
-                                ctx_flags,
-                                guest_ts,
-                                host_ts,
-                                ibs.len(),
-                                ib0.0,
-                                ib0.1,
-                                sin,
-                                sout,
-                                missed,
-                                in_us,
-                                gpu_us,
-                                out_us,
-                                min_va,
-                                max_va,
-                                svm_cnt,
-                                svm_mb,
-                                vbo_ent,
-                                vbo_mb,
-                                chunks,
-                                ctxs,
-                                head[0],
-                                head[1],
-                                head[2],
-                                head[3],
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        *err_count += 1;
-                        if *err_count <= 16 || *err_count % 100 == 0 {
-                            base::warn!(
-                                "[silicavm-gpu] EXEC ERR #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
-                                *err_count,
-                                pt_ttbr0,
-                                ctxt_id,
-                                ctx_flags,
-                                guest_ts,
-                                ib0.0,
-                                ib0.1,
-                                e
-                            );
-                        }
-                    }
-                }
-            },
-        );
-        if !traces.is_empty() || !retires.is_empty() {
-            for t in &traces {
-                if self.trace_budget > 0 {
-                    self.trace_budget -= 1;
-                    base::info!(
-                        "[silicavm-gmu] HFI CMD id={} dw={} type={} seq={} hdr={:#010x} d1={:#x} d2={:#x} -> ACK (irq={})",
-                        t.msg_id,
-                        t.size_dwords,
-                        t.msg_type,
-                        t.seqnum,
-                        t.raw_hdr,
-                        t.d1,
-                        t.d2,
-                        self.inner.hfi_irq_pending()
-                    );
-                }
+        let (traces, pending_cmds, hfi_irq_now) = {
+            let Ok(mut guard) = self.inner.lock() else {
+                return false;
+            };
+            let mem_r = &self.mem;
+            let mem_w = &self.mem;
+            let traces = guard.process_hfi_cmdq(
+                |iova| {
+                    let pa = SmmuSharedState::walk_ttbr0(ctx.ttbr0, ctx.tcr, iova, &|p| {
+                        read_guest_u64(mem_r, p)
+                    })?;
+                    let mut b = [0u8; 4];
+                    mem_r.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
+                    Some(u32::from_le_bytes(b))
+                },
+                |iova, val| {
+                    let Some(pa) = SmmuSharedState::walk_ttbr0(ctx.ttbr0, ctx.tcr, iova, &|p| {
+                        read_guest_u64(mem_w, p)
+                    }) else {
+                        return false;
+                    };
+                    mem_w
+                        .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                        .is_ok()
+                },
+            );
+            let pending_cmds = guard.drain_context_queues(
+                |iova| {
+                    let pa = SmmuSharedState::walk_ttbr0(ctx.ttbr0, ctx.tcr, iova, &|p| {
+                        read_guest_u64(mem_r, p)
+                    })?;
+                    let mut b = [0u8; 4];
+                    mem_r.read_exact_at_addr(&mut b, GuestAddress(pa)).ok()?;
+                    Some(u32::from_le_bytes(b))
+                },
+                |iova, val| {
+                    let Some(pa) = SmmuSharedState::walk_ttbr0(ctx.ttbr0, ctx.tcr, iova, &|p| {
+                        read_guest_u64(mem_w, p)
+                    }) else {
+                        return false;
+                    };
+                    mem_w
+                        .write_all_at_addr(&val.to_le_bytes(), GuestAddress(pa))
+                        .is_ok()
+                },
+            );
+            (traces, pending_cmds, guard.hfi_irq_pending())
+        };
+
+        for t in &traces {
+            if self.trace_budget > 0 {
+                self.trace_budget -= 1;
+                base::info!(
+                    "[silicavm-gmu] HFI CMD id={} dw={} type={} seq={} hdr={:#010x} d1={:#x} d2={:#x} -> ACK (irq={})",
+                    t.msg_id,
+                    t.size_dwords,
+                    t.msg_type,
+                    t.seqnum,
+                    t.raw_hdr,
+                    t.d1,
+                    t.d2,
+                    hfi_irq_now
+                );
             }
-            if self.inner.hfi_irq_pending() {
-                if let Some(ref evt) = self.gmu_hfi_evt {
-                    let _ = evt.trigger();
-                }
-            }
-            return true;
         }
-        false
+        if !traces.is_empty() && hfi_irq_now {
+            if let Some(ref evt) = self.gmu_hfi_evt {
+                let _ = evt.trigger();
+            }
+        }
+
+        let had_cmds = !pending_cmds.is_empty();
+        for cmd in pending_cmds {
+            let _ = self.gpu_tx.send(GpuWorkerMsg::ExecCmd {
+                cmd,
+                gmu_ttbr0: ctx.ttbr0,
+                gmu_tcr: ctx.tcr,
+            });
+        }
+
+        !traces.is_empty() || had_cmds
     }
 }
 
@@ -2919,29 +3606,42 @@ impl BusDevice for AdrenoGpuAdapter {
     }
 
     fn debug_label(&self) -> String {
-        self.inner.debug_label().to_owned()
+        self.inner
+            .lock()
+            .map(|g| g.debug_label().to_owned())
+            .unwrap_or_else(|_| "adreno-830-kgsl-proxy".to_string())
     }
 
     fn read(&mut self, info: BusAccessInfo, data: &mut [u8]) {
-        let val = self.inner.read(info.offset, width_from_len(data.len()));
+        let val = self
+            .inner
+            .lock()
+            .map(|mut g| g.read(info.offset, width_from_len(data.len())))
+            .unwrap_or(0);
         write_le_value(val, data);
     }
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
         let val = read_le_value(data);
-        let prev_hfi_irq = self.inner.hfi_irq_pending();
-        self.inner
-            .write(info.offset, width_from_len(data.len()), val);
+        // Before halting/resetting the GMU (suspend/reset), drain any in-flight async GPU jobs.
+        if (info.offset & !3) == 0x1f820 * 4 && val != 0 {
+            self.sync_gpu_worker();
+        }
+        let (prev_hfi_irq, cur_hfi_irq, cur_kgsl_irq) = match self.inner.lock() {
+            Ok(mut g) => {
+                let prev = g.hfi_irq_pending();
+                g.write(info.offset, width_from_len(data.len()), val);
+                (prev, g.hfi_irq_pending(), g.irq_pending())
+            }
+            Err(_) => (false, false, false),
+        };
         let had_doorbell = self.handle_hfi_doorbell();
-        if !had_doorbell
-            && self.inner.hfi_irq_pending()
-            && (!prev_hfi_irq || info.offset == 0x1f991 * 4)
-        {
+        if !had_doorbell && cur_hfi_irq && (!prev_hfi_irq || info.offset == 0x1f991 * 4) {
             if let Some(ref evt) = self.gmu_hfi_evt {
                 let _ = evt.trigger();
             }
         }
-        if self.inner.irq_pending() {
+        if cur_kgsl_irq {
             if let Some(ref evt) = self.kgsl_evt {
                 let _ = evt.trigger();
             }
