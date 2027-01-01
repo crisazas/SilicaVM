@@ -1137,11 +1137,19 @@ fn main() {
         }
         ("button-sentinel", _) => cmd_button_sentinel(&raw_args[idx + 1..]),
         ("kgsl-worker", _) => {
-            let ipc_fd = env::var("SILICAVM_KGSL_IPC_FD")
-                .ok()
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(3);
-            kgsl_worker::run_kgsl_worker(ipc_fd)
+            let sub_args = &raw_args[idx + 1..];
+            let vbo_gib = flag_val(sub_args, "--vbo-gib")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(64);
+            if let Some(sock) = flag_val(sub_args, "--socket") {
+                kgsl_worker::run_kgsl_worker_socket(Path::new(&sock), vbo_gib)
+            } else {
+                let ipc_fd = env::var("SILICAVM_KGSL_IPC_FD")
+                    .ok()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(3);
+                kgsl_worker::run_kgsl_worker_fd(ipc_fd, vbo_gib)
+            }
         }
         ("images", "list") => cmd_images_list(&root, has_flag(rest, "--json")),
         ("images", "adopt-legacy") => cmd_images_adopt_legacy(&root, rest),

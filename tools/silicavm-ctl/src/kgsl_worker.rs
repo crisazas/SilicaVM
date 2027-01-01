@@ -14,7 +14,9 @@
 use adreno_kgsl_proxy::HostKgslContextMirror;
 use std::collections::HashMap;
 use std::io;
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::ptr;
 use std::time::Instant;
 
@@ -234,7 +236,12 @@ fn send_exec_reply(
     write_all_fd(fd, &out)
 }
 
-pub fn run_kgsl_worker(ipc_fd: RawFd) -> io::Result<()> {
+pub fn run_kgsl_worker_socket(sock_path: &Path, vbo_gib: u64) -> io::Result<()> {
+    let stream = UnixStream::connect(sock_path)?;
+    run_kgsl_worker_fd(stream.as_raw_fd(), vbo_gib)
+}
+
+pub fn run_kgsl_worker_fd(ipc_fd: RawFd, vbo_gib: u64) -> io::Result<()> {
     // Ensure we never become an orphan if parent crosvm exits unexpectedly.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
@@ -297,7 +304,8 @@ pub fn run_kgsl_worker(ipc_fd: RawFd) -> io::Result<()> {
         unsafe { libc::close(fd); }
     }
 
-    let mut mirror = match HostKgslContextMirror::new_zero_copy_vbo(ram_regions) {
+    let vbo_cap_bytes = vbo_gib.clamp(2, 240) * 1024 * 1024 * 1024;
+    let mut mirror = match HostKgslContextMirror::new_zero_copy_vbo_with_cap(ram_regions, vbo_cap_bytes) {
         Ok(m) => m,
         Err(e) => {
             let _ = send_init_reply(ipc_fd, 1, 0, 0, 0, 0, 0, false, &format!("new_zero_copy_vbo failed: {e}"));

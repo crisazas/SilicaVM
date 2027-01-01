@@ -2414,7 +2414,8 @@ impl Default for GpuMirrorSyncState {
 const KGSL_IPC_MAGIC_INIT: u32 = 0x5356_4B57; // "SVKW"
 const KGSL_IPC_MAGIC_EXEC: u32 = 0x5356_4B45; // "SVKE"
 const KGSL_IPC_SPANS_UNCHANGED: u32 = u32::MAX;
-const MAX_KGSL_WORKERS: usize = 4;
+const MAX_KGSL_WORKERS: usize = 3;
+const KGSL_WORKER_VBO_GIB: u64 = 64;
 
 struct KgslWorkerReply {
     host_ts: u32,
@@ -2584,56 +2585,67 @@ impl KgslWorkerClient {
     }
 
     fn spawn(slot: usize, mem: &GuestMemory, initial_ttbr0: u64, seq: u64) -> Result<Self, String> {
-        use std::os::unix::process::CommandExt;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixListener;
 
         let bin = Self::find_ctl_bin().ok_or_else(|| "silicavm-ctl-android-arm64 not found".to_string())?;
-        let mut fds = [-1i32; 2];
-        let rc = unsafe {
-            libc::socketpair(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-                0,
-                fds.as_mut_ptr(),
-            )
-        };
-        if rc < 0 {
-            return Err(format!("socketpair failed: {}", std::io::Error::last_os_error()));
-        }
-        let parent_fd = fds[0];
-        let child_fd = fds[1];
+        let sock_path = format!(
+            "/data/local/tmp/silicavm/kgsl-w{}-{}.sock",
+            std::process::id(),
+            slot
+        );
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)
+            .map_err(|e| format!("bind {sock_path} failed: {e}"))?;
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
 
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.arg("kgsl-worker")
-            .env("SILICAVM_KGSL_IPC_FD", "3")
+        // Spawn WITHOUT `pre_exec` so Rust uses `posix_spawn`/`vfork` instead of `fork()`ing
+        // the 26.5 GiB crosvm address space.
+        let mut child = match std::process::Command::new(&bin)
+            .arg("kgsl-worker")
+            .arg("--socket")
+            .arg(&sock_path)
+            .arg("--vbo-gib")
+            .arg(KGSL_WORKER_VBO_GIB.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::inherit());
-        unsafe {
-            cmd.pre_exec(move || {
-                if child_fd != 3 {
-                    if libc::dup2(child_fd, 3) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    libc::close(child_fd);
-                } else if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = match cmd.spawn() {
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+        {
             Ok(c) => c,
             Err(e) => {
-                unsafe {
-                    libc::close(parent_fd);
-                    libc::close(child_fd);
-                }
+                let _ = std::fs::remove_file(&sock_path);
                 return Err(format!("spawn {} kgsl-worker failed: {e}", bin.display()));
             }
         };
-        unsafe {
-            libc::close(child_fd);
-        }
+
+        // Wait up to 5 seconds for the worker to connect, then unlink the socket path immediately.
+        let _ = listener.set_nonblocking(true);
+        let accept_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= accept_deadline {
+                        let _ = std::fs::remove_file(&sock_path);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("timed out waiting for kgsl-worker W{slot} to connect"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&sock_path);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("accept kgsl-worker W{slot} failed: {e}"));
+                }
+            }
+        };
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = stream.set_nonblocking(false);
+        let parent_fd = stream.into_raw_fd();
 
         // Collect unique memfd descriptors and region metadata.
         let mut unique_fds: Vec<i32> = Vec::new();
@@ -2851,11 +2863,11 @@ impl KgslWorkerPool {
         if self.spawn_disabled {
             return None;
         }
-        let hits = self.ttbr0_hits.entry(pt_ttbr0).or_insert(0);
-        *hits = hits.saturating_add(1);
-        if *hits < 2 {
-            return None;
-        }
+        // Lazily populate up to `MAX_KGSL_WORKERS` (3 × 64 GiB = 192 GiB total, less kernel
+        // metadata than a single 240 GiB VBO). Once all 3 workers exist, always route any
+        // overflow `ttbr0` to the least-recently-used worker so `inproc` never allocates a
+        // redundant 4th VBO in crosvm.
+        let _ = self.ttbr0_hits.entry(pt_ttbr0).and_modify(|h| *h = h.saturating_add(1)).or_insert(1);
 
         if self.workers.len() < MAX_KGSL_WORKERS {
             let slot = self.workers.len();
@@ -2872,19 +2884,15 @@ impl KgslWorkerPool {
             }
         }
 
-        // Reuse the least-recently-used persistent worker if it has been idle for >= 64 submits
-        // (avoids thrashing when >4 contexts compete simultaneously).
         if let Some((lru_idx, _)) = self
             .workers
             .iter()
             .enumerate()
             .min_by_key(|&(_, w)| w.last_used_seq)
         {
-            if cur_seq.saturating_sub(self.workers[lru_idx].last_used_seq) >= 64 {
-                self.workers[lru_idx].assigned_ttbr0 = pt_ttbr0;
-                self.workers[lru_idx].last_used_seq = cur_seq;
-                return Some(lru_idx);
-            }
+            self.workers[lru_idx].assigned_ttbr0 = pt_ttbr0;
+            self.workers[lru_idx].last_used_seq = cur_seq;
+            return Some(lru_idx);
         }
         None
     }

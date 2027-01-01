@@ -703,8 +703,18 @@ impl HostKgslContextMirror {
         }
     }
 
-    /// Construct a zero-copy VBO mirror over `ram_regions` (`(guest_pa_start, host_va_start, size)`).
-    pub fn new_zero_copy_vbo(mut ram_regions: Vec<(u64, u64, u64)>) -> io::Result<Self> {
+    /// Construct a zero-copy VBO mirror over `ram_regions` (`(guest_pa_start, host_va_start, size)`)
+    /// using the full default VBO window (up to 240 GiB).
+    pub fn new_zero_copy_vbo(ram_regions: Vec<(u64, u64, u64)>) -> io::Result<Self> {
+        Self::new_zero_copy_vbo_with_cap(ram_regions, Self::TARGET_VBO_TOTAL_BYTES)
+    }
+
+    /// Construct a zero-copy VBO mirror capped at `max_vbo_bytes` (e.g. 64 GiB per isolated
+    /// multi-process worker so 3 workers stay below a single 240 GiB kernel VBO footprint).
+    pub fn new_zero_copy_vbo_with_cap(
+        mut ram_regions: Vec<(u64, u64, u64)>,
+        max_vbo_bytes: u64,
+    ) -> io::Result<Self> {
         ram_regions.retain(|&(_, hva, sz)| hva != 0 && sz >= 4096);
         ram_regions.sort_by_key(|&(gpa, _, _)| gpa);
         if ram_regions.is_empty() {
@@ -713,6 +723,8 @@ impl HostKgslContextMirror {
                 "no guest RAM regions provided for zero-copy VBO",
             ));
         }
+        let target_vbo_bytes = max_vbo_bytes
+            .clamp(2 * 1024 * 1024 * 1024, Self::TARGET_VBO_TOTAL_BYTES);
         let total_ram_bytes: u64 = ram_regions
             .iter()
             .fold(0u64, |acc, &(_, _, sz)| acc.saturating_add(sz));
@@ -726,9 +738,12 @@ impl HostKgslContextMirror {
         let mut vbos: Vec<HostVboObject> = Vec::new();
         let mut total_vbo_bytes = 0u64;
 
-        // Allocate the primary sparse VBO at the largest size that still leaves `ram_headroom`
-        // bytes free in the host non-SVM aperture for lazy `import_useraddr` chunks.
+        // Allocate the primary sparse VBO at the largest size <= `target_vbo_bytes` that still
+        // leaves `ram_headroom` bytes free in the host non-SVM aperture for `import_useraddr`.
         for &sz in &Self::VBO_FALLBACK_SIZES {
+            if sz > target_vbo_bytes {
+                continue;
+            }
             match dev.alloc_vbo(sz) {
                 Ok(obj) => {
                     if Self::has_non_svm_headroom(&dev, ram_headroom) || sz <= 2 * 1024 * 1024 * 1024 {
@@ -748,13 +763,12 @@ impl HostKgslContextMirror {
             }));
         }
 
-        // If host KGSL capped the first single VBO below 128 GiB (e.g. 16/32 GiB per-object cap),
-        // opportunistically chain additional sparse VBOs up to 256 GiB while preserving
-        // `ram_headroom` for `import_useraddr`. When a single VBO already covers >= 128 GiB
-        // (e.g. 240–256 GiB), keep it as one contiguous gap-free VBO.
-        if total_vbo_bytes < 128 * 1024 * 1024 * 1024 {
-            while total_vbo_bytes < Self::TARGET_VBO_TOTAL_BYTES && vbos.len() < Self::MAX_CHUNKS_VBO {
-                let remaining = Self::TARGET_VBO_TOTAL_BYTES - total_vbo_bytes;
+        // If host KGSL capped the first single VBO below `target_vbo_bytes` (e.g. 16/32 GiB
+        // per-object cap), opportunistically chain additional sparse VBOs up to `target_vbo_bytes`.
+        let chain_threshold = (128 * 1024 * 1024 * 1024).min(target_vbo_bytes);
+        if total_vbo_bytes < chain_threshold {
+            while total_vbo_bytes < target_vbo_bytes && vbos.len() < Self::MAX_CHUNKS_VBO {
+                let remaining = target_vbo_bytes - total_vbo_bytes;
                 let mut added = false;
                 for &sz in &Self::VBO_FALLBACK_SIZES {
                     if sz > remaining {
