@@ -619,10 +619,27 @@ pub struct HostKgslContextMirror {
     last_vbo_ttbr0: u64,
     last_vbo_spans: Vec<(u64, u64, u64)>,
     svm_regions: BTreeMap<u64, HostGpuObject>,
+    svm_lru: HashMap<u64, u64>,
+    svm_total_bytes: usize,
+    svm_seq: u64,
     guest_ctxs: HashMap<(u64, u32), u32>,
+    ctx_lru: HashMap<(u64, u32), u64>,
+    ctx_seq: u64,
 }
 
 impl HostKgslContextMirror {
+    /// Hard cap on host KGSL shmem pinned for guest SVM ranges (`KGSL_MEMFLAGS_USE_CPU_MAP`).
+    /// Without bounded LRU eviction, ASLR SVM allocations across short-lived Android guest
+    /// processes accumulate indefinitely into gigabytes of unevictable `KgslShmemUsage`,
+    /// starving the host kernel of non-CMA RAM and triggering `System is deadlocked on memory`.
+    const MAX_SVM_BYTES: usize = 96 * 1024 * 1024;
+    /// Target byte budget after an LRU eviction sweep (gives headroom before the next sweep).
+    const SVM_EVICT_TARGET_BYTES: usize = 48 * 1024 * 1024;
+    /// Proactively free SVM objects that have not been referenced in this many GPU submissions
+    /// so dead guest processes release host `KgslShmemUsage` promptly even below `MAX_SVM_BYTES`.
+    const SVM_IDLE_EVICT_SUBMISSIONS: u64 = 512;
+    /// Maximum number of host Adreno draw contexts kept alive concurrently.
+    const MAX_GUEST_CTXS: usize = 64;
     /// Preferred sparse VBO window sizes (8 GiB -> 4 GiB -> 2 GiB) at zero RAM cost.
     const VBO_FALLBACK_SIZES: [u64; 3] = [
         8 * 1024 * 1024 * 1024,
@@ -683,7 +700,12 @@ impl HostKgslContextMirror {
             last_vbo_ttbr0: 0,
             last_vbo_spans: Vec::new(),
             svm_regions: BTreeMap::new(),
+            svm_lru: HashMap::new(),
+            svm_total_bytes: 0,
+            svm_seq: 0,
             guest_ctxs: HashMap::new(),
+            ctx_lru: HashMap::new(),
+            ctx_seq: 0,
         })
     }
 
@@ -719,7 +741,12 @@ impl HostKgslContextMirror {
             last_vbo_ttbr0: 0,
             last_vbo_spans: Vec::new(),
             svm_regions: BTreeMap::new(),
+            svm_lru: HashMap::new(),
+            svm_total_bytes: 0,
+            svm_seq: 0,
             guest_ctxs: HashMap::new(),
+            ctx_lru: HashMap::new(),
+            ctx_seq: 0,
         })
     }
 
@@ -729,6 +756,18 @@ impl HostKgslContextMirror {
 
     pub fn imported_ram_chunks(&self) -> usize {
         self.ram_chunks.len()
+    }
+
+    pub fn svm_total_bytes(&self) -> usize {
+        self.svm_total_bytes
+    }
+
+    pub fn svm_region_count(&self) -> usize {
+        self.svm_regions.len()
+    }
+
+    pub fn guest_ctx_count(&self) -> usize {
+        self.guest_ctxs.len()
     }
 
     pub fn non_svm_base(&self) -> u64 {
@@ -1000,9 +1039,85 @@ impl HostKgslContextMirror {
         fence(Ordering::SeqCst);
     }
 
-    /// Ensure an SVM region `[va, va + len)` (`< non_svm_base`) is pinned at 1:1 GPU VA,
-    /// allocating only unmapped sub-ranges to avoid overlapping existing SVM pins.
+    /// Mark all SVM regions overlapped by `active_spans` (`(va, len)`) as live for the
+    /// upcoming submission and evict stale/excess host `KgslShmemUsage` objects.
+    ///
+    /// Safe because `execute_ibs_for_ctx()` waits synchronously for GPU retirement before
+    /// returning, so zero GPU commands are in flight when the next submission begins.
+    /// Returns `(evicted_count, evicted_bytes)`.
+    pub fn begin_svm_submission(&mut self, active_spans: &[(u64, u64)]) -> (usize, usize) {
+        self.svm_seq = self.svm_seq.wrapping_add(1).max(1);
+        let cur_seq = self.svm_seq;
+        for &(va, sz) in active_spans {
+            if sz == 0 {
+                continue;
+            }
+            let start = va & !0xfff;
+            let end = (va.saturating_add(sz).saturating_add(0xfff)) & !0xfff;
+            if let Some((&k, obj)) = self.svm_regions.range(..=start).next_back() {
+                if k + obj.size as u64 > start {
+                    self.svm_lru.insert(k, cur_seq);
+                }
+            }
+            let keys: Vec<u64> = self.svm_regions.range(start..end).map(|(&k, _)| k).collect();
+            for k in keys {
+                self.svm_lru.insert(k, cur_seq);
+            }
+        }
+        // Reclaim idle objects from exited guest processes periodically, or immediately when
+        // above the hard byte cap.
+        if self.svm_total_bytes > Self::MAX_SVM_BYTES {
+            self.evict_svm_regions(cur_seq, Self::SVM_EVICT_TARGET_BYTES, false)
+        } else if (cur_seq % 64) == 0 && !self.svm_regions.is_empty() {
+            self.evict_svm_regions(cur_seq, 0, true)
+        } else {
+            (0, 0)
+        }
+    }
+
+    fn evict_svm_regions(
+        &mut self,
+        cur_seq: u64,
+        target_bytes: usize,
+        idle_only: bool,
+    ) -> (usize, usize) {
+        let mut candidates: Vec<(u64, u64)> = self
+            .svm_regions
+            .keys()
+            .filter_map(|&k| {
+                let last = self.svm_lru.get(&k).copied().unwrap_or(0);
+                if last >= cur_seq {
+                    return None;
+                }
+                if idle_only && cur_seq.saturating_sub(last) < Self::SVM_IDLE_EVICT_SUBMISSIONS {
+                    return None;
+                }
+                Some((last, k))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(last, k)| (last, k));
+        let mut evicted_count = 0usize;
+        let mut evicted_bytes = 0usize;
+        for (_, k) in candidates {
+            if !idle_only && self.svm_total_bytes <= target_bytes {
+                break;
+            }
+            if let Some(obj) = self.svm_regions.remove(&k) {
+                let sz = obj.size;
+                self.svm_lru.remove(&k);
+                self.svm_total_bytes = self.svm_total_bytes.saturating_sub(sz);
+                let _ = self.dev.free_gpuobj(obj);
+                evicted_count += 1;
+                evicted_bytes += sz;
+            }
+        }
+        (evicted_count, evicted_bytes)
+    }
+
+    /// Ensure an SVM region `[va, va + len)` (`< non_svm_base` or `>= non_svm_end`) is pinned
+    /// at 1:1 GPU VA, allocating only unmapped sub-ranges while honoring `MAX_SVM_BYTES`.
     pub fn ensure_svm_range(&mut self, va: u64, len: usize) -> bool {
+        let cur_seq = self.svm_seq.max(1);
         let mut cur = va & !0xfff;
         let end = (va + len as u64 + 0xfff) & !0xfff;
         let mut all_ok = true;
@@ -1011,6 +1126,7 @@ impl HostKgslContextMirror {
             if let Some((&k, obj)) = self.svm_regions.range(..=cur).next_back() {
                 let reg_end = k + obj.size as u64;
                 if reg_end > cur {
+                    self.svm_lru.insert(k, cur_seq);
                     cur = reg_end;
                     continue;
                 }
@@ -1025,7 +1141,14 @@ impl HostKgslContextMirror {
             if seg_end <= cur {
                 break;
             }
-            if let Ok(obj) = self.dev.alloc_gpuobj_at(cur, (seg_end - cur) as usize) {
+            let seg_len = (seg_end - cur) as usize;
+            if self.svm_total_bytes.saturating_add(seg_len) > Self::MAX_SVM_BYTES {
+                let target = Self::SVM_EVICT_TARGET_BYTES.saturating_sub(seg_len);
+                let _ = self.evict_svm_regions(cur_seq, target, false);
+            }
+            if let Ok(obj) = self.dev.alloc_gpuobj_at(cur, seg_len) {
+                self.svm_total_bytes = self.svm_total_bytes.saturating_add(obj.size);
+                self.svm_lru.insert(cur, cur_seq);
                 self.svm_regions.insert(cur, obj);
             } else {
                 all_ok = false;
@@ -1098,11 +1221,30 @@ impl HostKgslContextMirror {
                 ));
             }
         }
+        self.ctx_seq = self.ctx_seq.wrapping_add(1).max(1);
+        let cur_ctx_seq = self.ctx_seq;
         let host_ctx = match self.guest_ctxs.get(&key).copied() {
-            Some(id) => id,
+            Some(id) => {
+                self.ctx_lru.insert(key, cur_ctx_seq);
+                id
+            }
             None => {
+                if self.guest_ctxs.len() >= Self::MAX_GUEST_CTXS {
+                    if let Some(oldest_key) = self
+                        .ctx_lru
+                        .iter()
+                        .min_by_key(|&(_, &seq)| seq)
+                        .map(|(&k, _)| k)
+                    {
+                        self.ctx_lru.remove(&oldest_key);
+                        if let Some(old_id) = self.guest_ctxs.remove(&oldest_key) {
+                            self.dev.destroy_draw_context(old_id);
+                        }
+                    }
+                }
                 let id = self.dev.create_draw_context_with_flags(guest_ctx_flags)?;
                 self.guest_ctxs.insert(key, id);
+                self.ctx_lru.insert(key, cur_ctx_seq);
                 id
             }
         };
@@ -1115,6 +1257,7 @@ impl HostKgslContextMirror {
         if let Err(ref e) = res {
             if matches!(e.raw_os_error(), Some(35) | Some(110)) {
                 if let Some(dead) = self.guest_ctxs.remove(&key) {
+                    self.ctx_lru.remove(&key);
                     self.dev.destroy_draw_context(dead);
                 }
             }

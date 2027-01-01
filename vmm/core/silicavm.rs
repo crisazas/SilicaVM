@@ -56,6 +56,7 @@ use devices::IrqEdgeEvent;
 use devices::IrqEventSource;
 use devices::IrqLevelEvent;
 use devices::Suspendable;
+use qcom_sm8750::build_gpr_packet;
 use qcom_sm8750::build_gpr_rd_done_v2;
 use qcom_sm8750::build_gpr_wr_done_v2;
 use qcom_sm8750::build_sm8750_cmd_db_image;
@@ -1477,6 +1478,7 @@ struct IpccGlinkAdapter {
     self_weak: Option<Weak<Mutex<IpccGlinkAdapter>>>,
     sensor_sample_log_counts: std::collections::HashMap<String, u8>,
     audio_log_budget: u32,
+    last_logged_audio_cfg: Option<(u32, u32, u16, u16, u16, u16, bool, u32, bool)>,
     log_budget: u32,
 }
 
@@ -1498,6 +1500,7 @@ impl IpccGlinkAdapter {
             self_weak: None,
             sensor_sample_log_counts: std::collections::HashMap::new(),
             audio_log_budget: 16,
+            last_logged_audio_cfg: None,
             log_budget: 24,
         }
     }
@@ -1645,23 +1648,24 @@ impl IpccGlinkAdapter {
 }
 
 /// Convert Qualcomm AudioReach PCM (`S16_LE`, `S24_3LE`, `S24_LE` in 32-bit, `S32_LE`)
-/// to host `S16_LE` with Q13 master volume scaling, silencing compressed offload frames.
+/// to host `S16_LE` with Q28 per-stream * device volume scaling (`0x1000_0000` = 0 dB),
+/// silencing compressed offload frames.
 fn normalize_audio_to_s16le(
     raw: &[u8],
     bits_per_sample: u16,
     q_factor: u16,
     alignment: u16,
     is_compressed: bool,
-    gain_q13: u16,
+    gain_q28: u32,
     muted: bool,
 ) -> Vec<u8> {
     let apply_gain = |s: i16| -> i16 {
-        if muted || gain_q13 == 0 {
+        if muted || gain_q28 == 0 {
             0
-        } else if gain_q13 >= 0x2000 {
+        } else if gain_q28 >= 0x1000_0000 {
             s
         } else {
-            ((i32::from(s) * i32::from(gain_q13)) >> 13) as i16
+            ((i64::from(s) * i64::from(gain_q28)) >> 28) as i16
         }
     };
 
@@ -1698,7 +1702,7 @@ fn normalize_audio_to_s16le(
             out
         }
         _ => {
-            if !muted && gain_q13 >= 0x2000 {
+            if !muted && gain_q28 >= 0x1000_0000 {
                 return raw.to_vec();
             }
             let mut out = Vec::with_capacity(raw.len());
@@ -1755,10 +1759,17 @@ impl BusDevice for IpccGlinkAdapter {
                 for ev in self.hub.take_audio_events() {
                     match ev {
                         GprAudioEvent::SetCfgOutOfBand {
+                            src_domain,
+                            dst_domain,
+                            src_port,
                             dst_port,
+                            token,
+                            opcode,
                             guest_pa,
                             payload_size,
                         } => {
+                            const GPR_IBASIC_RSP_RESULT: u32 = 0x0200_1005;
+                            const AR_EUNSUPPORTED: u32 = 5;
                             let len = (payload_size as usize).min(65536);
                             let mut cfg = vec![0u8; len];
                             let _ = Self::read_audio_iova_buf(
@@ -1767,7 +1778,26 @@ impl BusDevice for IpccGlinkAdapter {
                                 guest_pa,
                                 &mut cfg,
                             );
-                            let _ = self.hub.apply_audio_set_cfg(dst_port, &cfg);
+                            let saw_compressed =
+                                self.hub.apply_audio_set_cfg(src_port, dst_port, &cfg);
+                            for t in self.hub.take_qmi_traces() {
+                                base::info!("[silicavm-glink] (oob set_cfg): {t}");
+                            }
+                            let rsp_status = if saw_compressed { AR_EUNSUPPORTED } else { 0 };
+                            let mut p = Vec::with_capacity(8);
+                            p.extend_from_slice(&opcode.to_le_bytes());
+                            p.extend_from_slice(&rsp_status.to_le_bytes());
+                            let rsp = build_gpr_packet(
+                                dst_domain,
+                                src_domain,
+                                dst_port,
+                                src_port,
+                                token,
+                                GPR_IBASIC_RSP_RESULT,
+                                &p,
+                            );
+                            self.hub.push_gpr_response(rsp);
+                            let _ = self.flush_async_rx();
                         }
                         GprAudioEvent::WriteBuffer {
                             src_domain,
@@ -1790,7 +1820,7 @@ impl BusDevice for IpccGlinkAdapter {
                             q_factor,
                             alignment,
                             is_compressed,
-                            gain_q13,
+                            gain_q28,
                             muted,
                         } => {
                             let len = (data_size as usize).min(65536);
@@ -1804,26 +1834,42 @@ impl BusDevice for IpccGlinkAdapter {
                             .unwrap_or(guest_pa);
                             // Normalize 24-bit packed (`S24_3LE`), 24-in-32 (`S24_LE`), and
                             // 32-bit (`S32_LE`) media streams cleanly to `S16_LE`, apply guest
-                            // DSP master gain/mute, and silence any compressed offload buffers
-                            // so music never bursts into full-scale static.
+                            // DSP per-session Q28 gain/mute, and silence any compressed offload
+                            // buffers so music never bursts into full-scale static.
                             let pcm = normalize_audio_to_s16le(
                                 &raw,
                                 bits_per_sample,
                                 q_factor,
                                 alignment,
                                 is_compressed,
-                                gain_q13,
+                                gain_q28,
                                 muted,
                             );
-                            if self.audio_log_budget > 0 {
-                                self.audio_log_budget -= 1;
+                            let cur_cfg = (
+                                dst_port,
+                                sample_rate,
+                                channels,
+                                bits,
+                                bits_per_sample,
+                                q_factor,
+                                is_compressed,
+                                gain_q28,
+                                muted,
+                            );
+                            let cfg_changed = self.last_logged_audio_cfg != Some(cur_cfg);
+                            if self.audio_log_budget > 0 || cfg_changed {
+                                if self.audio_log_budget > 0 {
+                                    self.audio_log_budget -= 1;
+                                }
+                                self.last_logged_audio_cfg = Some(cur_cfg);
                                 let peak: i32 = pcm
                                     .chunks_exact(2)
                                     .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs())
                                     .max()
                                     .unwrap_or(0);
                                 base::info!(
-                                    "[silicavm-audio] GPR WR_BUF h={} iova={:#x} pa={:#x} len={}->{} peak={} {}Hz {}ch {}b/bps={} q={} comp={} gain={:#x} tok={:#x}",
+                                    "[silicavm-audio] GPR WR_BUF dst={:#x} h={} iova={:#x} pa={:#x} len={}->{} peak={} {}Hz {}ch {}b/bps={} q={} al={} comp={} gain_q28={:#x} mute={} raw8={:02x?} tok={:#x}",
+                                    dst_port,
                                     data_handle,
                                     guest_pa,
                                     resolved_pa,
@@ -1835,8 +1881,11 @@ impl BusDevice for IpccGlinkAdapter {
                                     bits,
                                     bits_per_sample,
                                     q_factor,
+                                    alignment,
                                     is_compressed,
-                                    gain_q13,
+                                    gain_q28,
+                                    muted,
+                                    &raw[..raw.len().min(8)],
                                     token
                                 );
                             }
@@ -1858,6 +1907,7 @@ impl BusDevice for IpccGlinkAdapter {
                             {
                                 let weak_c = Weak::clone(weak);
                                 audio.submit_playback(PlaybackSubmission {
+                                    stream_id: dst_port,
                                     rate: sample_rate,
                                     channels,
                                     bits: 16,
@@ -2167,12 +2217,10 @@ impl BusDevice for BtGeniUartAdapter {
         );
         let is_bt_fw_chunk = self.uart.hci().last_hci_opcode == 0xfc00
             && matches!(self.uart.hci().last_hci_sub, 0x01 | 0x1e);
-        if (!is_bt_fw_chunk && (got_cmd || got_tx || got_rx))
-            || (is_xfer_reg && self.log_budget > 0)
+        if ((!is_bt_fw_chunk && (got_cmd || got_tx || got_rx)) || is_xfer_reg)
+            && self.log_budget > 0
         {
-            if !got_cmd && !got_tx && !got_rx && self.log_budget > 0 {
-                self.log_budget -= 1;
-            }
+            self.log_budget -= 1;
             base::info!(
                 "[silicavm-bt] W off={:#x} val={:#x} tx=({}:{:02x?}) rx=({}:{:02x?}) cmds={} op={:#06x} sub={:#04x} irq={}",
                 info.offset,
@@ -2488,7 +2536,24 @@ impl AdrenoGpuAdapter {
             synced_in = rebound;
             missed += vbo_missed;
 
-            // Handle any rare SVM allocations outside `[non_svm_base, non_svm_end)`.
+            // Handle any rare SVM allocations outside `[non_svm_base, non_svm_end)`, pruning
+            // stale host KGSL shmem objects first so `KgslShmemUsage` remains bounded.
+            let active_svm_spans: Vec<(u64, u64)> = spans
+                .iter()
+                .filter(|&&(va, _, sz, _)| va < non_svm_base || va + sz > non_svm_end)
+                .map(|&(va, _, sz, _)| (va, sz))
+                .collect();
+            let (evicted_cnt, evicted_bytes) = mirror.begin_svm_submission(&active_svm_spans);
+            if evicted_cnt > 0 {
+                base::info!(
+                    "[silicavm-gpu] evicted {} stale SVM objs ({} MiB freed, live={} objs / {} MiB, ctxs={})",
+                    evicted_cnt,
+                    evicted_bytes / (1024 * 1024),
+                    mirror.svm_region_count(),
+                    mirror.svm_total_bytes() / (1024 * 1024),
+                    mirror.guest_ctx_count(),
+                );
+            }
             for &(va, pa, sz, wr) in &spans {
                 if va >= non_svm_base && va + sz <= non_svm_end {
                     continue;
@@ -2738,12 +2803,23 @@ impl AdrenoGpuAdapter {
                 )
                 {
                     Ok((host_ts, sin, sout, missed, min_va, max_va, head, in_us, gpu_us, out_us)) => {
-                        if *exec_log_budget > 0 || mirror_sync.submit_count % 200 == 0 {
+                        if *exec_log_budget > 0 || mirror_sync.submit_count % 2000 == 0 {
                             if *exec_log_budget > 0 {
                                 *exec_log_budget -= 1;
                             }
+                            let (svm_cnt, svm_mb, chunks, ctxs) = host_mirror
+                                .as_ref()
+                                .map(|m| {
+                                    (
+                                        m.svm_region_count(),
+                                        m.svm_total_bytes() / (1024 * 1024),
+                                        m.imported_ram_chunks(),
+                                        m.guest_ctx_count(),
+                                    )
+                                })
+                                .unwrap_or((0, 0, 0, 0));
                             base::info!(
-                                "[silicavm-gpu] EXEC OK #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} head=[{:#x},{:#x},{:#x},{:#x}]",
+                                "[silicavm-gpu] EXEC OK #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
                                 mirror_sync.submit_count,
                                 pt_ttbr0,
                                 ctxt_id,
@@ -2761,6 +2837,10 @@ impl AdrenoGpuAdapter {
                                 out_us,
                                 min_va,
                                 max_va,
+                                svm_cnt,
+                                svm_mb,
+                                chunks,
+                                ctxs,
                                 head[0],
                                 head[1],
                                 head[2],
@@ -3589,38 +3669,46 @@ pub fn register_platform_devices(
                 )
                 .map_err(|e| format!("failed to insert sm8750-ipcc: {e}"))?;
 
-            // Block 4A: Zero-VirtIO, HAL-free Internet via USB xHCI 1.10 (`generic-xhci`) +
-            // virtual USB 2.0 CDC-ECM Ethernet (`cdc_ether` -> `eth0`) + Userspace NAT gateway.
+            // Block 4A: Optional USB xHCI 1.10 CDC-ECM Ethernet (`usb0`) fallback.
+            // Disabled by default so stock guest Android uses native PCIe Wi-Fi (`wlan0`,
+            // `TRANSPORT_WIFI`) exclusively with zero IP/MAC/route collision with `usb0`.
+            // Set `SILICAVM_ENABLE_USB_NET=1` to re-enable for debugging.
             let container_ident = SyntheticIdentity::from_env();
-            let (xhci_spi, xhci_evt) =
-                allocate_level_spi(irq_chip, system_allocator, "sm8750-xhci-net")?;
-            ALLOCATED_XHCI_SPI.store(xhci_spi, Ordering::SeqCst);
-            let xhci_dev = Sm8750XhciNet::new(SM8750_XHCI_BASE, container_ident.wifi_mac);
-            let xhci_range = xhci_dev.mmio_range();
-            let xhci_adapter = Arc::new(Mutex::new(XhciNetAdapter::new(
-                xhci_dev,
-                mem.clone(),
-                xhci_evt,
-            )));
-            {
-                let xhci_poller = Arc::downgrade(&xhci_adapter);
-                let _ = std::thread::Builder::new()
-                    .name("silicavm-nat-poll".to_string())
-                    .spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_millis(8));
-                        let Some(dev) = xhci_poller.upgrade() else {
-                            break;
-                        };
-                        let _ = dev.lock().poll_nat_async();
-                    });
+            let enable_usb_net = matches!(
+                std::env::var("SILICAVM_ENABLE_USB_NET").as_deref(),
+                Ok("1") | Ok("true") | Ok("yes")
+            );
+            if enable_usb_net {
+                let (xhci_spi, xhci_evt) =
+                    allocate_level_spi(irq_chip, system_allocator, "sm8750-xhci-net")?;
+                ALLOCATED_XHCI_SPI.store(xhci_spi, Ordering::SeqCst);
+                let xhci_dev = Sm8750XhciNet::new(SM8750_XHCI_BASE, container_ident.wifi_mac);
+                let xhci_range = xhci_dev.mmio_range();
+                let xhci_adapter = Arc::new(Mutex::new(XhciNetAdapter::new(
+                    xhci_dev,
+                    mem.clone(),
+                    xhci_evt,
+                )));
+                {
+                    let xhci_poller = Arc::downgrade(&xhci_adapter);
+                    let _ = std::thread::Builder::new()
+                        .name("silicavm-nat-poll".to_string())
+                        .spawn(move || loop {
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                            let Some(dev) = xhci_poller.upgrade() else {
+                                break;
+                            };
+                            let _ = dev.lock().poll_nat_async();
+                        });
+                }
+                mmio_bus
+                    .insert(
+                        Arc::clone(&xhci_adapter) as Arc<Mutex<dyn BusDevice>>,
+                        xhci_range.base,
+                        xhci_range.size,
+                    )
+                    .map_err(|e| format!("failed to insert sm8750-xhci-net: {e}"))?;
             }
-            mmio_bus
-                .insert(
-                    Arc::clone(&xhci_adapter) as Arc<Mutex<dyn BusDevice>>,
-                    xhci_range.base,
-                    xhci_range.size,
-                )
-                .map_err(|e| format!("failed to insert sm8750-xhci-net: {e}"))?;
 
             // Block 4B: Zero-VirtIO Bluetooth 5.4 HCI via SM8750 GENI HS-UART (`ttyHS0`)
             // + QCA WCN7850 (`peach`) H4/IBS controller exposing container's `bt_mac`.

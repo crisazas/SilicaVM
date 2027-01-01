@@ -13,6 +13,68 @@ use core_bus::AccessWidth;
 
 use crate::host_wifi::{HostWifiBridge, HostWifiBss, HostWifiSecurity};
 use crate::net_nat::UserspaceNatGateway;
+use crate::net_tap::HostTapBackend;
+
+enum WlanNetBackend {
+    Tap(HostTapBackend),
+    Userspace(UserspaceNatGateway),
+}
+
+impl WlanNetBackend {
+    fn from_env(wifi_mac: [u8; 6], traces: &mut Vec<String>) -> Self {
+        if let Ok(dev) = std::env::var("SILICAVM_NET_TAP") {
+            let dev = dev.trim();
+            if !dev.is_empty() && dev != "0" && dev != "off" {
+                match HostTapBackend::open(dev, wifi_mac) {
+                    Ok(tap) => {
+                        traces.push(format!(
+                            "WLAN net backend: host Linux TAP '{}' (kernel NAT/MASQUERADE)",
+                            tap.dev_name()
+                        ));
+                        return Self::Tap(tap);
+                    }
+                    Err(e) => {
+                        traces.push(format!(
+                            "WLAN net backend: failed to open TAP '{dev}' ({e}), falling back to userspace NAT"
+                        ));
+                    }
+                }
+            }
+        }
+        Self::Userspace(UserspaceNatGateway::new(wifi_mac))
+    }
+
+    fn rx_guest_frame(&mut self, frame: &[u8]) {
+        match self {
+            Self::Tap(tap) => tap.rx_guest_frame(frame),
+            Self::Userspace(nat) => nat.rx_guest_frame(frame),
+        }
+    }
+
+    fn poll_tx_frames(&mut self) -> Vec<Vec<u8>> {
+        match self {
+            Self::Tap(tap) => tap.poll_tx_frames(),
+            Self::Userspace(nat) => nat.poll_tx_frames(),
+        }
+    }
+
+    fn stats_tag(&self) -> String {
+        match self {
+            Self::Tap(tap) => format!(
+                "tap={} tx={} rx={} tso={}",
+                tap.dev_name(),
+                tap.tx_frames(),
+                tap.rx_frames(),
+                tap.tso_segments()
+            ),
+            Self::Userspace(nat) => format!(
+                "tcp={} udp={}",
+                nat.active_tcp_count(),
+                nat.active_udp_count()
+            ),
+        }
+    }
+}
 
 /// Stock SM8750 PCIe0 MMIO windows (matches `/soc/pcie@1c00000` in stock Xperia DT).
 pub const SM8750_PCIE0_PARF_BASE: u64 = 0x01c0_0000;
@@ -345,6 +407,10 @@ pub struct Sm8750WlanPeach {
     dp_rxdma_buf: DpSrngState,
     dp_tx_frames: u64,
     dp_rx_frames: u64,
+    reo_tp_writes: u64,
+    wbm_tp_writes: u64,
+    dp_poll_ticks: u64,
+    pending_wbm_comp: VecDeque<(u32, u32, u32)>,
     /// HTC / WMI control plane state.
     htc_ctrl_rx_ce: Option<u32>,
     htc_ready_sent: bool,
@@ -353,9 +419,9 @@ pub struct Sm8750WlanPeach {
     htt_ep_id: u8,
     wmi_rx_ce: Option<u32>,
     wmi_ready_sent: bool,
-    /// Host S25 WCN7850 physical Wi-Fi bridge (lazy) & userspace NAT gateway for native wlan0 Internet.
+    /// Host S25 WCN7850 physical Wi-Fi bridge (lazy) & Layer-2 network backend (host TAP or userspace NAT).
     host_wifi: HostWifiBridge,
-    nat: UserspaceNatGateway,
+    net: WlanNetBackend,
     cached_bss: Vec<HostWifiBss>,
     connected_bssid: Option<[u8; 6]>,
     connected_ssid: String,
@@ -388,6 +454,8 @@ pub struct Sm8750WlanPeach {
 
 impl Sm8750WlanPeach {
     pub fn new(wifi_mac: [u8; 6]) -> Self {
+        let mut traces = Vec::new();
+        let net = WlanNetBackend::from_env(wifi_mac, &mut traces);
         let mut dev = Self {
             wifi_mac,
             parf_regs: BTreeMap::new(),
@@ -411,6 +479,10 @@ impl Sm8750WlanPeach {
             dp_rxdma_buf: DpSrngState::default(),
             dp_tx_frames: 0,
             dp_rx_frames: 0,
+            reo_tp_writes: 0,
+            wbm_tp_writes: 0,
+            dp_poll_ticks: 0,
+            pending_wbm_comp: VecDeque::new(),
             htc_ctrl_rx_ce: None,
             htc_ready_sent: false,
             htc_next_ep: 1,
@@ -419,7 +491,7 @@ impl Sm8750WlanPeach {
             wmi_rx_ce: None,
             wmi_ready_sent: false,
             host_wifi: HostWifiBridge::new_lazy(),
-            nat: UserspaceNatGateway::new(wifi_mac),
+            net,
             cached_bss: Vec::new(),
             connected_bssid: None,
             connected_ssid: String::new(),
@@ -438,7 +510,7 @@ impl Sm8750WlanPeach {
             qrtr_tx_queue: VecDeque::new(),
             qrtr_announced: false,
             qmi_ind_seq: 1,
-            traces: Vec::new(),
+            traces,
             pending_msi_mask: 0,
             conf_reads: 0,
             bar0_accesses: 0,
@@ -626,7 +698,14 @@ impl Sm8750WlanPeach {
                 self.parf_regs.insert(offset & !3, value as u32);
             }
             WlanMmioRegion::Phy => {
-                self.phy_regs.insert(offset & !3, value as u32);
+                let aligned = offset & !3;
+                self.phy_regs.insert(aligned, value as u32);
+                if aligned == 0x440 {
+                    self.traces.push(format!(
+                        "PCIE0-PHY power ctrl off=0x440 val={:#x} (wlan_active={})",
+                        value as u32, self.wlan_mode_started
+                    ));
+                }
             }
             WlanMmioRegion::PcieCrm => {
                 let aligned = offset & !3;
@@ -875,16 +954,18 @@ impl Sm8750WlanPeach {
             let val32 = value as u32;
             if (val32 & 0x02) != 0 {
                 // MHICTRL_RESET -> clear RESET bit, transition RESET -> READY
-                self.bar0_regs.insert(MHI_CTRL_REG, val32 & !0x02);
                 self.mhi_state = MHI_STATE_READY;
-                self.bar0_regs
-                    .insert(MHI_STATUS_REG, (MHI_STATE_READY << 8) | 0x0001);
                 if !self.wlan_mode_started {
                     self.event_rings.clear();
                     self.chan_rings.clear();
                     self.cmd_ring = MhiRing::default();
                     self.qrtr_tx_queue.clear();
                     self.qrtr_announced = false;
+                    self.init_bar0_mhi_regs();
+                } else {
+                    self.bar0_regs.insert(MHI_CTRL_REG, val32 & !0x02);
+                    self.bar0_regs
+                        .insert(MHI_STATUS_REG, (MHI_STATE_READY << 8) | 0x0001);
                 }
                 self.traces.push(format!(
                     "MHI RESET -> READY (val={val32:#x} wlan_active={})",
@@ -1011,15 +1092,30 @@ impl Sm8750WlanPeach {
             Self::update_dp_srng_cfg(r, reg, val, 8);
             return;
         }
-        // 4) WBM2SW[0..8] doorbells (`0x00a3_70c8 + idx * 0x8`, +0 = HP, +4 = TP)
+        // 4) WBM2SW[0..8] doorbells (`0x00a3_70c8 + idx * 0x8`, +0 = HP (HW), +4 = TP (SW))
         if (DP_WBM2SW_DB_BASE..DP_WBM2SW_DB_BASE + 8 * DP_SRNG_DB_STRIDE).contains(&soc_addr) {
             let idx = (soc_addr - DP_WBM2SW_DB_BASE) / DP_SRNG_DB_STRIDE;
             let off = (soc_addr - DP_WBM2SW_DB_BASE) % DP_SRNG_DB_STRIDE;
-            let r = self.dp_wbm2sw_rings.entry(idx).or_default();
-            if off == 0 {
-                r.hp_dw = val;
-            } else if off == 4 {
-                r.tp_dw = val;
+            if off == 4 {
+                let rearm_msi = {
+                    let r = self.dp_wbm2sw_rings.entry(idx).or_default();
+                    r.tp_dw = val;
+                    self.wbm_tp_writes += 1;
+                    if r.hp_dw != r.tp_dw && r.msi_data != 0 {
+                        if r.shadow_gpa() != 0 {
+                            let _ = write_mem(r.shadow_gpa(), &r.hp_dw.to_le_bytes());
+                        }
+                        Some(r.msi_data)
+                    } else {
+                        None
+                    }
+                };
+                if !self.pending_wbm_comp.is_empty() {
+                    self.flush_wbm_completions(write_mem);
+                }
+                if let Some(msi) = rearm_msi {
+                    self.raise_msi_from_data(msi);
+                }
             }
             return;
         }
@@ -1031,15 +1127,27 @@ impl Sm8750WlanPeach {
             Self::update_dp_srng_cfg(r, reg, val, 8);
             return;
         }
-        // 6) REO2SW[0..8] doorbells (`0x00a3_b048 + idx * 0x8`, +0 = HP, +4 = TP)
+        // 6) REO2SW[0..8] doorbells (`0x00a3_b048 + idx * 0x8`, +0 = HP (HW), +4 = TP (SW))
         if (DP_REO2SW_DB_BASE..DP_REO2SW_DB_BASE + 8 * DP_SRNG_DB_STRIDE).contains(&soc_addr) {
             let idx = (soc_addr - DP_REO2SW_DB_BASE) / DP_SRNG_DB_STRIDE;
             let off = (soc_addr - DP_REO2SW_DB_BASE) % DP_SRNG_DB_STRIDE;
-            let r = self.dp_reo2sw_rings.entry(idx).or_default();
-            if off == 0 {
-                r.hp_dw = val;
-            } else if off == 4 {
-                r.tp_dw = val;
+            if off == 4 {
+                let rearm_msi = {
+                    let r = self.dp_reo2sw_rings.entry(idx).or_default();
+                    r.tp_dw = val;
+                    self.reo_tp_writes += 1;
+                    if r.hp_dw != r.tp_dw && r.msi_data != 0 {
+                        if r.shadow_gpa() != 0 {
+                            let _ = write_mem(r.shadow_gpa(), &r.hp_dw.to_le_bytes());
+                        }
+                        Some(r.msi_data)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(msi) = rearm_msi {
+                    self.raise_msi_from_data(msi);
+                }
             }
         }
     }
@@ -1094,23 +1202,62 @@ impl Sm8750WlanPeach {
             if read_mem(desc_gpa, &mut desc) {
                 let w0 = u32::from_le_bytes(desc[0..4].try_into().unwrap());
                 let w1 = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+                let w2 = u32::from_le_bytes(desc[8..12].try_into().unwrap());
                 let w4 = u32::from_le_bytes(desc[16..20].try_into().unwrap());
                 let buf_gpa = u64::from(w0) | (u64::from(w1 & 0xff) << 32);
                 let comp_ring = (w1 >> 8) & 0x0f;
+                // Verified in `dp_tx_hw_enqueue_be`: `w2` bit 1 = `buf_or_ext_desc_type`
+                // (`0` = direct linear Ethernet buffer, `1` = `tx_msdu_extension` SG/TSO descriptor).
+                let is_ext_desc = (w2 & 0x02) != 0;
                 let frame_len = (w4 & 0xffff) as usize;
-                if buf_gpa != 0 && (14..=2048).contains(&frame_len) {
-                    let mut frame = vec![0u8; frame_len];
-                    if read_mem(buf_gpa, &mut frame) {
-                        self.dp_tx_frames += 1;
-                        if self.dp_tx_frames <= 12 {
-                            let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-                            self.traces.push(format!(
-                                "DP TX #{}: tcl={tcl_idx} len={frame_len} eth={ethertype:#06x} comp={comp_ring}",
-                                self.dp_tx_frames
-                            ));
+                let mut frame: Option<Vec<u8>> = None;
+                if is_ext_desc && buf_gpa != 0 {
+                    // Verified in `dp_tx_send_msdu_multiple`: 6 buffer descriptors at
+                    // offsets `24 + i * 8` (`+0`: `ptr_lo`, `+4`: `ptr_hi[7:0] | (len << 16)`).
+                    let mut ext = [0u8; 72];
+                    if read_mem(buf_gpa, &mut ext) {
+                        let mut assembled = Vec::with_capacity(frame_len.clamp(64, 65535));
+                        for i in 0..6 {
+                            let off = 24 + i * 8;
+                            let flo = u32::from_le_bytes(ext[off..off + 4].try_into().unwrap());
+                            let fhi_len =
+                                u32::from_le_bytes(ext[off + 4..off + 8].try_into().unwrap());
+                            let flen = (fhi_len >> 16) as usize;
+                            let fgpa = u64::from(flo) | (u64::from(fhi_len & 0xff) << 32);
+                            if fgpa == 0 || flen == 0 || flen > 65535 {
+                                continue;
+                            }
+                            let cur = assembled.len();
+                            if cur + flen > 65535 {
+                                break;
+                            }
+                            assembled.resize(cur + flen, 0);
+                            if !read_mem(fgpa, &mut assembled[cur..cur + flen]) {
+                                assembled.truncate(cur);
+                                break;
+                            }
                         }
-                        self.nat.rx_guest_frame(&frame);
+                        if assembled.len() >= 14 {
+                            frame = Some(assembled);
+                        }
                     }
+                } else if buf_gpa != 0 && (14..=2048).contains(&frame_len) {
+                    let mut buf = vec![0u8; frame_len];
+                    if read_mem(buf_gpa, &mut buf) {
+                        frame = Some(buf);
+                    }
+                }
+                if let Some(pkt) = frame {
+                    self.dp_tx_frames += 1;
+                    if self.dp_tx_frames <= 8 || (self.dp_tx_frames % 5000) == 0 {
+                        let ethertype = u16::from_be_bytes([pkt[12], pkt[13]]);
+                        self.traces.push(format!(
+                            "DP TX #{}: tcl={tcl_idx} ext={is_ext_desc} len={} eth={ethertype:#06x} comp={comp_ring}",
+                            self.dp_tx_frames,
+                            pkt.len()
+                        ));
+                    }
+                    self.net.rx_guest_frame(&pkt);
                 }
                 completions.push((w0, w1, comp_ring));
             }
@@ -1120,44 +1267,79 @@ impl Sm8750WlanPeach {
             }
         }
 
-        // Emit WBM2SW release completions so guest frees every TX skb immediately.
-        // In QCA BE (`hal_rx_buf_return_buf_manager`), RBM values 4..=10 map to SW0..SW6 (WBM2SW[rbm - 4]).
+        // Emit WBM2SW release completions so guest frees every TX skb immediately, with
+        // backpressure queueing so WBM2SW can never overflow past TP under heavy bursts.
+        for item in completions {
+            self.pending_wbm_comp.push_back(item);
+        }
+        self.flush_wbm_completions(write_mem);
+
+        // Immediately drain any synchronous replies (ARP / DHCP / DNS / TCP) back via REO2SW
+        self.poll_dp_rx(read_mem, write_mem);
+    }
+
+    fn flush_wbm_completions(&mut self, write_mem: &dyn Fn(u64, &[u8]) -> bool) {
+        // Binary-verified from `g_tcl_wbm_map_array` (`.data+0x10a08` in `qca_cld3_peach_v2.ko`):
+        //   [0]={tcl:0, wbm:0, rbm:5}, [1]={tcl:1, wbm:4, rbm:9}, [2]={tcl:2, wbm:2, rbm:7},
+        //   [3]={tcl:3, wbm:5, rbm:10}, [4]={tcl:4, wbm:6, rbm:11}.
+        // In QCA BE (`hal_rx_buf_return_buf_manager`), RBM 4 = `FW_BM` and RBM 5..=11 =
+        // `SW0_BM..=SW6_BM` (`WBM2SW[rbm - 5]`). Using `rbm - 4` shifted TCL0/TCL2 into
+        // unpolled WBM2SW[1]/WBM2SW[3] and leaked 70% of `Flow_pool_id 0` TX descriptors!
         let mut comp_msis: Vec<u32> = Vec::new();
-        for (w0, w1, comp_ring) in completions {
-            let mapped = comp_ring.saturating_sub(4);
-            let wbm_idx = if comp_ring >= 4 && self.dp_wbm2sw_rings.contains_key(&mapped) {
+        let mut remaining = self.pending_wbm_comp.len();
+        while remaining > 0 {
+            remaining -= 1;
+            let Some((w0, w1, comp_ring)) = self.pending_wbm_comp.pop_front() else {
+                break;
+            };
+            let mapped = comp_ring.saturating_sub(5);
+            let wbm_idx = if comp_ring >= 5 && self.dp_wbm2sw_rings.contains_key(&mapped) {
                 mapped
             } else if self.dp_wbm2sw_rings.contains_key(&comp_ring) {
                 comp_ring
             } else {
                 0
             };
+            let mut deferred = false;
             if let Some(wbm) = self.dp_wbm2sw_rings.get_mut(&wbm_idx) {
                 if wbm.base_gpa() != 0 && wbm.size_dw >= 8 {
                     let ent = wbm.entry_size_dw.max(8);
-                    let gpa = wbm.base_gpa() + u64::from(wbm.hp_dw) * 4;
-                    let mut rel = [0u8; 32];
-                    rel[0..4].copy_from_slice(&w0.to_le_bytes());
-                    rel[4..8].copy_from_slice(&w1.to_le_bytes());
-                    // word 2: release_source_module = TQM (3), tqm_release_reason = 0 (TX_COMPLETE)
-                    rel[8..12].copy_from_slice(&3u32.to_le_bytes());
-                    let _ = write_mem(gpa, &rel);
-                    wbm.hp_dw = (wbm.hp_dw + ent) % wbm.size_dw;
-                    if wbm.shadow_gpa() != 0 {
-                        let _ = write_mem(wbm.shadow_gpa(), &wbm.hp_dw.to_le_bytes());
-                    }
-                    if wbm.msi_data != 0 && !comp_msis.contains(&wbm.msi_data) {
-                        comp_msis.push(wbm.msi_data);
+                    let next_hp = (wbm.hp_dw + ent) % wbm.size_dw;
+                    if next_hp == wbm.tp_dw {
+                        // Ring is full: keep in backlog and re-notify guest to drain TP.
+                        deferred = true;
+                        if wbm.msi_data != 0 && !comp_msis.contains(&wbm.msi_data) {
+                            comp_msis.push(wbm.msi_data);
+                        }
+                    } else {
+                        let gpa = wbm.base_gpa() + u64::from(wbm.hp_dw) * 4;
+                        let mut rel = [0u8; 32];
+                        rel[0..4].copy_from_slice(&w0.to_le_bytes());
+                        rel[4..8].copy_from_slice(&w1.to_le_bytes());
+                        // Binary-verified in `dp_tx_comp_handler_be` (0x3f34bc..0x3f360c):
+                        // word 2 bits [2:0] = release_source_module = 0 (`HAL_WBM_REL_SRC_MODULE_TQM`),
+                        // bits [16:13] = tqm_release_reason = 0 (`HAL_WBM_TQM_REL_REASON_FRAME_ACKED`),
+                        // bit 30 = 0 (use SPT cookie in word 1). Writing 3 (`FW`) routes into
+                        // `dp_tx_process_htt_completion_be` and leaks every `tx_desc` + `sk_buff`!
+                        rel[8..12].copy_from_slice(&0u32.to_le_bytes());
+                        let _ = write_mem(gpa, &rel);
+                        wbm.hp_dw = next_hp;
+                        if wbm.shadow_gpa() != 0 {
+                            let _ = write_mem(wbm.shadow_gpa(), &wbm.hp_dw.to_le_bytes());
+                        }
+                        if wbm.msi_data != 0 && !comp_msis.contains(&wbm.msi_data) {
+                            comp_msis.push(wbm.msi_data);
+                        }
                     }
                 }
+            }
+            if deferred {
+                self.pending_wbm_comp.push_back((w0, w1, comp_ring));
             }
         }
         for msi in comp_msis {
             self.raise_msi_from_data(msi);
         }
-
-        // Immediately drain any synchronous NAT replies (ARP / DHCP / DNS / TCP) back via REO2SW
-        self.poll_dp_rx(read_mem, write_mem);
     }
 
     /// Poll `UserspaceNatGateway` for incoming Ethernet frames (DHCP / DNS / TCP / UDP / ICMP)
@@ -1170,7 +1352,40 @@ impl Sm8750WlanPeach {
         if !self.dp_rxdma_buf.enabled || self.dp_rxdma_buf.base_gpa() == 0 {
             return;
         }
-        let frames = self.nat.poll_tx_frames();
+        self.dp_poll_ticks = self.dp_poll_ticks.wrapping_add(1);
+        if !self.pending_wbm_comp.is_empty() {
+            self.flush_wbm_completions(write_mem);
+        }
+        // Periodic edge-MSI mitigation watchdog (~20 ms): if any WBM2SW TX completion ring
+        // or REO2SW RX ring still has unconsumed descriptors (`hp != tp`) because an edge MSI
+        // collided with a guest NAPI masked-IRQ window, re-write shadow HP and re-raise its MSI.
+        if (self.dp_poll_ticks % 5) == 0 {
+            let mut stuck_msis: Vec<u32> = Vec::new();
+            for wbm in self.dp_wbm2sw_rings.values() {
+                if wbm.base_gpa() != 0 && wbm.hp_dw != wbm.tp_dw && wbm.msi_data != 0 {
+                    if wbm.shadow_gpa() != 0 {
+                        let _ = write_mem(wbm.shadow_gpa(), &wbm.hp_dw.to_le_bytes());
+                    }
+                    if !stuck_msis.contains(&wbm.msi_data) {
+                        stuck_msis.push(wbm.msi_data);
+                    }
+                }
+            }
+            if let Some(reo) = self.dp_reo2sw_rings.get(&0) {
+                if reo.base_gpa() != 0 && reo.hp_dw != reo.tp_dw && reo.msi_data != 0 {
+                    if reo.shadow_gpa() != 0 {
+                        let _ = write_mem(reo.shadow_gpa(), &reo.hp_dw.to_le_bytes());
+                    }
+                    if !stuck_msis.contains(&reo.msi_data) {
+                        stuck_msis.push(reo.msi_data);
+                    }
+                }
+            }
+            for msi in stuck_msis {
+                self.raise_msi_from_data(msi);
+            }
+        }
+        let frames = self.net.poll_tx_frames();
         // Never inject RX frames into REO2SW while disconnected or after WMI_PEER_DELETE,
         // otherwise `dp_rx_process_be` sees a torn-down peer_id.
         let Some((_, active_peer_id, _)) = self.active_data_peer else {
@@ -1205,18 +1420,22 @@ impl Sm8750WlanPeach {
                 self.pending_dp_rx.pop_front();
                 continue;
             }
-            // Check REO2SW[0] ring has room before popping from RXDMA_BUF so we never drop frames!
-            let reo_has_room = self
-                .dp_reo2sw_rings
-                .get(&0)
-                .map(|reo| {
-                    if reo.base_gpa() == 0 || reo.size_dw < 8 {
-                        return false;
-                    }
-                    let reo_ent = reo.entry_size_dw.max(8);
-                    ((reo.hp_dw + reo_ent) % reo.size_dw) != reo.tp_dw
-                })
-                .unwrap_or(false);
+            // Check REO2SW[0] ring has room ONLY when the guest is actively advancing TP via MMIO/shadow_v2,
+            // preventing any false deadlock if REO2SW TP uses an untracked doorbell path.
+            let reo_has_room = if self.reo_tp_writes > 0 {
+                self.dp_reo2sw_rings
+                    .get(&0)
+                    .map(|reo| {
+                        if reo.base_gpa() == 0 || reo.size_dw < 8 {
+                            return false;
+                        }
+                        let reo_ent = reo.entry_size_dw.max(8);
+                        ((reo.hp_dw + reo_ent) % reo.size_dw) != reo.tp_dw
+                    })
+                    .unwrap_or(false)
+            } else {
+                true
+            };
             if !reo_has_room {
                 break;
             }
@@ -1300,12 +1519,20 @@ impl Sm8750WlanPeach {
                 reo_msi = Some(reo.msi_data);
             }
             self.dp_rx_frames += 1;
-            if self.dp_rx_frames <= 12 {
+            if self.dp_rx_frames <= 8 || (self.dp_rx_frames % 5000) == 0 {
                 let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+                let reo_hp = reo.hp_dw;
+                let reo_tp = reo.tp_dw;
+                let reo_sz = reo.size_dw;
+                let stats = self.net.stats_tag();
                 self.traces.push(format!(
-                    "DP RX #{}: len={} eth={ethertype:#06x} buf={buf_gpa:#x}",
+                    "DP RX #{}: len={} eth={ethertype:#06x} buf={buf_gpa:#x} reo={reo_hp}/{reo_tp}/{reo_sz} tp_wr={} rxdma={}/{} pend={} {stats}",
                     self.dp_rx_frames,
-                    frame.len()
+                    frame.len(),
+                    self.reo_tp_writes,
+                    self.dp_rxdma_buf.hp_dw,
+                    self.dp_rxdma_buf.tp_dw,
+                    self.pending_dp_rx.len(),
                 ));
             }
         }
@@ -3117,22 +3344,27 @@ impl Sm8750WlanPeach {
                     0
                 };
                 if mode == 4 {
-                    // Cleanly reset HTC/WMI/CE state on PSOC idle shutdown / Wi-Fi OFF
-                    // so subsequent Wi-Fi ON re-initializes cleanly.
+                    // Cleanly reset HTC/WMI/CE/DP state on PSOC idle shutdown / Wi-Fi OFF
+                    // while keeping MHI QRTR channels intact so the `mode=OFF` QMI response
+                    // is delivered immediately (preventing a 10s QMI timeout before MHI RESET).
                     self.htc_ready_sent = false;
                     self.wmi_ready_sent = false;
                     self.htc_next_ep = 1;
                     self.wmi_ep_id = 0;
                     self.htt_ep_id = 0;
                     self.ce_rings.clear();
+                    self.dp_tcl_rings.clear();
+                    self.dp_wbm2sw_rings.clear();
+                    self.dp_reo2sw_rings.clear();
+                    self.dp_rxdma_buf = DpSrngState::default();
+                    self.pending_dp_rx.clear();
+                    self.pending_wbm_comp.clear();
+                    self.active_data_peer = None;
+                    self.connected_bssid = None;
+                    self.reo_tp_writes = 0;
+                    self.wbm_tp_writes = 0;
                     self.wlan_mode_started = false;
-                    self.qrtr_announced = false;
-                    self.qrtr_tx_queue.clear();
-                    self.event_rings.clear();
-                    self.chan_rings.clear();
-                    self.cmd_ring = MhiRing::default();
-                    self.init_bar0_mhi_regs();
-                    self.traces.push("QMI wlfw WLAN_MODE_REQ mode=OFF (reset HTC/WMI/CE/MHI)".to_string());
+                    self.traces.push("QMI wlfw WLAN_MODE_REQ mode=OFF (reset HTC/WMI/CE/DP)".to_string());
                 } else {
                     self.wlan_mode_started = true;
                     // Pre-warm host WCN7850 real-AP scan off the vCPU thread so results are
@@ -3190,9 +3422,7 @@ impl Sm8750WlanPeach {
                             if b + 4 <= l {
                                 let addr = u32::from_le_bytes(d[b..b + 4].try_into().unwrap());
                                 self.shadow_v2.push(addr);
-                                if addr >= CE_REG_BASE && addr < CE_REG_END {
-                                    s.push_str(&format!(" [{i}]={addr:#x}"));
-                                }
+                                s.push_str(&format!(" [{i}]={addr:#x}"));
                             }
                         }
                         self.traces.push(s);
@@ -3490,5 +3720,114 @@ mod tests {
         dev.raise_msi(2);
         assert_eq!(dev.take_pending_msi_mask(), 1 << 2);
         assert_eq!(dev.take_pending_msi_mask(), 0);
+    }
+
+    #[test]
+    fn wbm2sw_rbm5_mapping_and_tx_msdu_extension_sg_assembly() {
+        let mut dev = Sm8750WlanPeach::new([0x20, 0x54, 0x76, 0xaa, 0xbb, 0xcd]);
+        // Enable MSI with base_data=0x70
+        dev.write(WlanMmioRegion::Conf, 0x52, AccessWidth::U16, 0x008b);
+        dev.write(WlanMmioRegion::Conf, 0x5c, AccessWidth::U16, 0x0070);
+
+        let ram = std::cell::RefCell::new(vec![0u8; 0x20000]);
+        let read_mem = |gpa: u64, dst: &mut [u8]| -> bool {
+            let r = ram.borrow();
+            let off = gpa as usize;
+            if off + dst.len() > r.len() {
+                return false;
+            }
+            dst.copy_from_slice(&r[off..off + dst.len()]);
+            true
+        };
+        let write_mem = |gpa: u64, src: &[u8]| -> bool {
+            let mut r = ram.borrow_mut();
+            let off = gpa as usize;
+            if off + src.len() > r.len() {
+                return false;
+            }
+            r[off..off + src.len()].copy_from_slice(src);
+            true
+        };
+
+        // Configure TCL_DATA[0] at GPA 0x1000 (size=32 dw = 4 entries)
+        dev.write_soc_reg(DP_TCL_CFG_BASE, 0x1000, &read_mem, &write_mem);
+        dev.write_soc_reg(DP_TCL_CFG_BASE + 0x04, 32 << 8, &read_mem, &write_mem);
+        dev.write_soc_reg(DP_TCL_CFG_BASE + 0x10, 0x40, &read_mem, &write_mem);
+
+        // Configure WBM2SW[0] (RBM 5 = SW0_BM) at GPA 0x2000 (size=16 dw = 2 entries, msi=0x71)
+        // and WBM2SW[2] (RBM 7 = SW2_BM) at GPA 0x3000 (size=16 dw = 2 entries, msi=0x72)
+        for &(idx, base, msi) in &[(0u32, 0x2000u32, 0x71u32), (2u32, 0x3000u32, 0x72u32)] {
+            let cfg = DP_WBM2SW_CFG_BASE + idx * DP_SRNG_CFG_STRIDE;
+            dev.write_soc_reg(cfg, base, &read_mem, &write_mem);
+            dev.write_soc_reg(cfg + 0x04, 16 << 8, &read_mem, &write_mem);
+            dev.write_soc_reg(cfg + 0x10, 0x40, &read_mem, &write_mem);
+            dev.write_soc_reg(cfg + 0x50, msi, &read_mem, &write_mem);
+        }
+
+        // Build a 2-fragment `tx_msdu_extension` descriptor at GPA 0x4000 (14B Eth header + 28B ARP)
+        let mut ext = [0u8; 72];
+        let frag0_gpa: u32 = 0x5000;
+        let frag1_gpa: u32 = 0x5100;
+        ext[24..28].copy_from_slice(&frag0_gpa.to_le_bytes());
+        ext[28..32].copy_from_slice(&(14u32 << 16).to_le_bytes());
+        ext[32..36].copy_from_slice(&frag1_gpa.to_le_bytes());
+        ext[36..40].copy_from_slice(&(28u32 << 16).to_le_bytes());
+        assert!(write_mem(0x4000, &ext));
+
+        let mut eth_hdr = [0u8; 14];
+        eth_hdr[0..6].copy_from_slice(&[0xff; 6]);
+        eth_hdr[6..12].copy_from_slice(&[0x20, 0x54, 0x76, 0xaa, 0xbb, 0xcd]);
+        eth_hdr[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        assert!(write_mem(u64::from(frag0_gpa), &eth_hdr));
+        assert!(write_mem(u64::from(frag1_gpa), &[0u8; 28]));
+
+        // Enqueue two descriptors into TCL_DATA[0] both targeting RBM=5 (SW0_BM -> WBM2SW[0]):
+        // WBM2SW[0] has only 2 slots (1 usable before hp+ent==tp), so the 2nd must queue in
+        // `pending_wbm_comp` until guest advances WBM2SW[0] TP.
+        let mut d0 = [0u8; 32];
+        d0[0..4].copy_from_slice(&0x4000u32.to_le_bytes());
+        d0[4..8].copy_from_slice(&((5u32 << 8) | (0x123u32 << 12)).to_le_bytes()); // comp=5 (SW0_BM)
+        d0[8..12].copy_from_slice(&0x02u32.to_le_bytes()); // is_ext_desc = true
+        d0[16..20].copy_from_slice(&42u32.to_le_bytes());
+        assert!(write_mem(0x1000, &d0));
+
+        let mut d1 = d0;
+        d1[4..8].copy_from_slice(&((5u32 << 8) | (0x456u32 << 12)).to_le_bytes());
+        assert!(write_mem(0x1020, &d1));
+
+        // Ring TCL_DATA[0] HP = 16 dw (2 descriptors)
+        dev.write_soc_reg(DP_TCL_DB_BASE, 16, &read_mem, &write_mem);
+        assert_eq!(dev.dp_tx_frames, 2);
+        // Must have routed comp=5 to WBM2SW[0] (MSI 0x71 -> vec 1), NOT WBM2SW[1]
+        assert_eq!(dev.take_pending_msi_mask(), 1 << 1);
+        assert_eq!(dev.dp_wbm2sw_rings[&0].hp_dw, 8);
+        assert_eq!(dev.pending_wbm_comp.len(), 1);
+        // Verify release descriptor word 2 == 0 (`HAL_WBM_REL_SRC_MODULE_TQM` + `FRAME_ACKED`)
+        let mut rel0 = [0u8; 32];
+        assert!(read_mem(0x2000, &mut rel0));
+        assert_eq!(u32::from_le_bytes(rel0[8..12].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(rel0[4..8].try_into().unwrap()),
+            (5u32 << 8) | (0x123u32 << 12)
+        );
+
+        // Guest drains WBM2SW[0] TP = 8 -> backlog flushes 2nd completion and re-raises MSI vec 1
+        dev.write_soc_reg(DP_WBM2SW_DB_BASE + 4, 8, &read_mem, &write_mem);
+        assert!(dev.pending_wbm_comp.is_empty());
+        assert_eq!(dev.dp_wbm2sw_rings[&0].hp_dw, 0);
+        assert_eq!(dev.take_pending_msi_mask(), 1 << 1);
+    }
+
+    #[test]
+    fn mhi_reset_transitions_to_ready_cleanly() {
+        let mut dev = Sm8750WlanPeach::new([0x20, 0x54, 0x76, 0xaa, 0xbb, 0xcd]);
+        let read_mem = |_gpa: u64, _dst: &mut [u8]| -> bool { true };
+        let write_mem = |_gpa: u64, _src: &[u8]| -> bool { true };
+        dev.write_bar0(MHI_CTRL_REG, AccessWidth::U32, 0x02, &read_mem, &write_mem);
+        assert_eq!(dev.mhi_state, MHI_STATE_READY);
+        assert_eq!(
+            dev.read_bar0(MHI_STATUS_REG, AccessWidth::U32) as u32,
+            (MHI_STATE_READY << 8) | 0x0001
+        );
     }
 }

@@ -236,7 +236,13 @@ impl UserspaceNatGateway {
         if ihl < 20 || ip.len() < ihl {
             return;
         }
-        let total_len = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
+        let raw_total = u16::from_be_bytes([ip[2], ip[3]]) as usize;
+        // Linux TSO/GSO TX frames may leave IPv4 total_len=0; fall back to assembled frame len.
+        let total_len = if raw_total == 0 {
+            ip.len()
+        } else {
+            raw_total.min(ip.len())
+        };
         if total_len < ihl {
             return;
         }
@@ -1231,5 +1237,22 @@ mod tests {
         }
         assert_eq!(&got_http[..15], b"HTTP/1.1 200 OK");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn nat_handles_tso_zero_ip_total_len_frame() {
+        let guest_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
+        let mut nat = UserspaceNatGateway::new(guest_mac);
+        let mut echo = vec![8u8, 0, 0, 0, 0x22, 0x33, 0, 1, b't', b's', b'o'];
+        let cs = internet_checksum(&echo);
+        echo[2..4].copy_from_slice(&cs.to_be_bytes());
+        let mut frame = wrap_eth_ipv4(guest_mac, GUEST_IP, GATEWAY_IP, IP_PROTO_ICMP, &echo);
+        // Simulate Linux TSO/GSO leaving IPv4 total_len == 0
+        frame[16] = 0;
+        frame[17] = 0;
+        nat.rx_guest_frame(&frame);
+        let replies = nat.poll_tx_frames();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0][34], 0); // ICMP echo reply
     }
 }

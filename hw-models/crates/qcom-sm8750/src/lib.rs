@@ -20,6 +20,7 @@ pub mod llcc;
 pub mod mdss_sde;
 pub mod mink_qtee;
 pub mod net_nat;
+pub mod net_tap;
 pub mod qsee_smc;
 pub mod rpmh;
 pub mod smem;
@@ -50,9 +51,9 @@ pub use host_wifi::{
     DhcpLease, HostWifiAuth, HostWifiBridge, HostWifiBss, HostWifiSecurity, HostWifiStatus,
 };
 pub use ipcc_glink::{
-    build_gpr_rd_done_v2, build_gpr_wr_done_v2, GlinkQrtrSensorHub, GprAudioEvent,
-    SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, SM8750_IPCC_BASE,
-    SM8750_IPCC_SIZE,
+    build_gpr_packet, build_gpr_rd_done_v2, build_gpr_wr_done_v2, GlinkQrtrSensorHub,
+    GprAudioEvent, SensorSubCommand, Sm8750Ipcc, IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK,
+    SM8750_IPCC_BASE, SM8750_IPCC_SIZE,
 };
 pub use keymint_ta::{KeyMintConfig, Sm8750KeyMintTa};
 pub use llcc::{Sm8750Llcc, SM8750_LLCC_BASES, SM8750_LLCC_WINDOW_SIZE};
@@ -80,6 +81,7 @@ pub use thermal::Sm8750ThermalStub;
 pub use uart::Sm8750GeniUart;
 pub use ufs_ice::{Sm8750IceEngine, Sm8750UfsIceStub, UfsLun};
 pub use net_nat::{UserspaceNatGateway, GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
+pub use net_tap::{HostTapBackend, TAP_GATEWAY_IP, TAP_GATEWAY_MAC, TAP_GUEST_IP};
 pub use ufs_phy::{Sm8750UfsPhyStub, SM8750_UFS_PHY_MMIO_BASE};
 pub use wlan_peach::{
     Sm8750WlanPeach, WlanMmioRegion, SM8750_PCIE0_BAR0_BASE, SM8750_PCIE0_BAR0_SIZE,

@@ -307,11 +307,16 @@ pub enum GprAudioEvent {
         q_factor: u16,
         alignment: u16,
         is_compressed: bool,
-        gain_q13: u16,
+        gain_q28: u32,
         muted: bool,
     },
     SetCfgOutOfBand {
+        src_domain: u8,
+        dst_domain: u8,
+        src_port: u32,
         dst_port: u32,
+        token: u32,
+        opcode: u32,
         guest_pa: u64,
         payload_size: u32,
     },
@@ -738,9 +743,14 @@ pub struct GlinkQrtrSensorHub {
     next_mem_map_handle: u32,
     mem_map_regions: HashMap<u32, (u64, u32)>,
     port_media_fmt: HashMap<u32, GprMediaFmt>,
+    port_to_session: HashMap<u32, u32>,
     last_playback_fmt: Option<GprMediaFmt>,
-    master_gain_q13: u16,
-    master_muted: bool,
+    device_master_gain_q28: u32,
+    device_mc_gain_q28: u32,
+    device_muted: bool,
+    session_master_gain_q28: HashMap<u32, u32>,
+    session_mc_gain_q28: HashMap<u32, u32>,
+    session_muted: HashMap<u32, bool>,
     pending_audio_events: Vec<GprAudioEvent>,
     moisture_detection_en: u32,
     host_batt: HostBatteryCache,
@@ -788,9 +798,14 @@ impl GlinkQrtrSensorHub {
             next_mem_map_handle: 0x1000_0001,
             mem_map_regions: HashMap::new(),
             port_media_fmt: HashMap::new(),
+            port_to_session: HashMap::new(),
             last_playback_fmt: None,
-            master_gain_q13: 0x2000,
-            master_muted: false,
+            device_master_gain_q28: 0x1000_0000,
+            device_mc_gain_q28: 0x1000_0000,
+            device_muted: false,
+            session_master_gain_q28: HashMap::new(),
+            session_mc_gain_q28: HashMap::new(),
+            session_muted: HashMap::new(),
             pending_audio_events: Vec::new(),
             moisture_detection_en: 0,
             host_batt: HostBatteryCache::default(),
@@ -1273,7 +1288,9 @@ impl GlinkQrtrSensorHub {
         let body = &pkt[24..];
         self.total_gpr_reqs += 1;
 
+        const APM_CMD_GRAPH_CLOSE: u32 = 0x0100_1004;
         const APM_CMD_SET_CFG: u32 = 0x0100_1006;
+        const APM_CMD_GET_CFG: u32 = 0x0100_1007;
         const APM_CMD_SHARED_MEM_MAP_REGIONS: u32 = 0x0100_100c;
         const APM_CMD_SHARED_MEM_UNMAP_REGIONS: u32 = 0x0100_100d;
         const PRM_CMD_REQUEST_HW_RSC: u32 = 0x0100_100f;
@@ -1291,7 +1308,21 @@ impl GlinkQrtrSensorHub {
         const DATA_CMD_RD_SH_MEM_EP_DATA_BUFFER_V2: u32 = 0x0400_100b;
         const AR_EUNSUPPORTED: u32 = 5;
 
-        let mut rsp_status: u32 = 0;
+        let mut rsp_status: u32 = if opcode == APM_CMD_GET_CFG && dst_port == 0x463b {
+            // Returning AR_EOK via GPR_IBASIC_RSP_RESULT (without an APM_CMD_RSP_GET_CFG
+            // payload) on the SoundTrigger module (`0x463b`) causes `libsoundtriggerhal.qti.so`
+            // (`SoundTriggerSession::getModuleVersion`) to free an uninitialized pointer under
+            // Scudo and SIGABRT `audiohalservice.qti` during boot.
+            AR_EUNSUPPORTED
+        } else {
+            0
+        };
+
+        if opcode == APM_CMD_GRAPH_CLOSE {
+            self.session_master_gain_q28.remove(&src_port);
+            self.session_mc_gain_q28.remove(&src_port);
+            self.session_muted.remove(&src_port);
+        }
 
         if opcode == APM_CMD_SET_CFG && body.len() >= 16 {
             let lsw = u32::from_le_bytes(body[0..4].try_into().unwrap());
@@ -1300,7 +1331,7 @@ impl GlinkQrtrSensorHub {
             let payload_sz = u32::from_le_bytes(body[12..16].try_into().unwrap());
             if mem_handle == 0 && lsw == 0 && msw == 0 {
                 // In-band `apm_cmd_header_t` followed by `apm_module_param_data_t` list
-                if self.apply_audio_set_cfg(dst_port, &body[16..]) {
+                if self.apply_audio_set_cfg(src_port, dst_port, &body[16..]) {
                     rsp_status = AR_EUNSUPPORTED;
                 }
             } else if mem_handle != 0 && payload_sz > 0 && payload_sz <= 65536 {
@@ -1313,19 +1344,27 @@ impl GlinkQrtrSensorHub {
                     raw_addr
                 };
                 self.pending_audio_events.push(GprAudioEvent::SetCfgOutOfBand {
+                    src_domain,
+                    dst_domain,
+                    src_port,
                     dst_port,
+                    token,
+                    opcode,
                     guest_pa,
                     payload_size: payload_sz,
                 });
+                return;
             } else if dst_port != 1 {
                 // Direct-to-module in-band `apm_module_param_data_t`
-                if self.apply_audio_set_cfg(dst_port, body) {
+                if self.apply_audio_set_cfg(src_port, dst_port, body) {
                     rsp_status = AR_EUNSUPPORTED;
                 }
             }
         }
 
         if opcode == DATA_CMD_WR_SH_MEM_EP_MEDIA_FORMAT && body.len() >= 12 {
+            let df = u32::from_le_bytes(body[0..4].try_into().unwrap());
+            let fid = u32::from_le_bytes(body[4..8].try_into().unwrap());
             if let Some(fmt) = Self::parse_media_format_payload(body) {
                 if fmt.is_compressed {
                     rsp_status = AR_EUNSUPPORTED;
@@ -1334,7 +1373,7 @@ impl GlinkQrtrSensorHub {
                 self.last_playback_fmt = Some(fmt);
                 if self.qmi_traces.len() < 120 {
                     self.qmi_traces.push(format!(
-                        "GPR MEDIA_FMT dst={dst_port:#x} rate={} ch={} bw={} bps={} q={} align={} comp={}",
+                        "GPR MEDIA_FMT dst={dst_port:#x} df={df:#x} fid={fid:#x} rate={} ch={} bw={} bps={} q={} align={} comp={}",
                         fmt.sample_rate, fmt.channels, fmt.bit_width, fmt.bits_per_sample,
                         fmt.q_factor, fmt.alignment, fmt.is_compressed
                     ));
@@ -1370,6 +1409,7 @@ impl GlinkQrtrSensorHub {
                 .copied()
                 .or(self.last_playback_fmt)
                 .unwrap_or_default();
+            let (eff_gain_q28, eff_muted) = self.effective_audio_gain(src_port, dst_port);
             self.pending_audio_events.push(GprAudioEvent::WriteBuffer {
                 src_domain,
                 dst_domain,
@@ -1391,8 +1431,8 @@ impl GlinkQrtrSensorHub {
                 q_factor: fmt.q_factor,
                 alignment: fmt.alignment,
                 is_compressed: fmt.is_compressed,
-                gain_q13: self.master_gain_q13,
-                muted: self.master_muted,
+                gain_q28: eff_gain_q28,
+                muted: eff_muted,
             });
             return;
         }
@@ -1536,12 +1576,23 @@ impl GlinkQrtrSensorHub {
         }
         let data_format = u32::from_le_bytes(body[0..4].try_into().unwrap());
         let fmt_id = u32::from_le_bytes(body[4..8].try_into().unwrap());
-        // `DATA_FORMAT_FIXED_POINT` = 1 (`0x0000_0001`), `MEDIA_FMT_ID_PCM` = `0x0900_1000`
-        if (data_format != 1 && data_format != 0x0001_0001) || fmt_id != 0x0900_1000 {
+        // Qualcomm AudioReach `media_fmt_api.h`:
+        // - `DATA_FORMAT_FIXED_POINT` = 1
+        // - `DATA_FORMAT_IEC61937_PACKETIZED` = 2, `DSD_OVER_PCM` = 4,
+        //   `GENERIC_COMPRESSED` = 5, `RAW_COMPRESSED` = 6, `COMPR_OVER_PCM` = 7,
+        //   `IEC60958_NON_LINEAR` = 8
+        // - `MEDIA_FMT_ID_PCM` = `0x0900_1000`, compressed codecs = `0x0900_1001..=0x0900_10ff`
+        if matches!(data_format, 2 | 4 | 5 | 6 | 7 | 8)
+            || (0x0900_1001..=0x0900_10ff).contains(&fmt_id)
+        {
             return Some(GprMediaFmt {
                 is_compressed: true,
                 ..GprMediaFmt::default()
             });
+        }
+        // Ignore `INVALID_VALUE` / `DONT_CARE` placeholders (`0` or `0xffff_ffff`)
+        if data_format == 0 || data_format == 0xffff_ffff {
+            return None;
         }
         if body.len() < 28 {
             return None;
@@ -1573,13 +1624,99 @@ impl GlinkQrtrSensorHub {
         })
     }
 
+    /// Compute effective `(gain_q28, muted)` for a playback stream by multiplying its
+    /// per-session `MASTER_GAIN` and `MC_GAIN_V2` stages (e.g., `0x4069` for `deep_buffer`,
+    /// `0x40c3` for `low_latency`) with the device RX `VOL_CTRL` stages (`0x404f`/`0x4057`),
+    /// matching real Qualcomm AudioReach `VOL_CTRL` DSP behavior where `MASTER_GAIN=0x2000`
+    /// (unity) does not overwrite per-channel `MC_GAIN_V2` attenuation.
+    pub fn effective_audio_gain(&self, src_port: u32, dst_port: u32) -> (u32, bool) {
+        let sess = if self.session_master_gain_q28.contains_key(&src_port)
+            || self.session_mc_gain_q28.contains_key(&src_port)
+            || self.session_muted.contains_key(&src_port)
+        {
+            src_port
+        } else {
+            self.port_to_session.get(&dst_port).copied().unwrap_or(src_port)
+        };
+        let s_master = self
+            .session_master_gain_q28
+            .get(&sess)
+            .copied()
+            .unwrap_or(0x1000_0000);
+        let s_mc = self
+            .session_mc_gain_q28
+            .get(&sess)
+            .copied()
+            .unwrap_or(0x1000_0000);
+        let stream_gain = ((u64::from(s_master) * u64::from(s_mc)) >> 28) as u32;
+        let dev_gain =
+            ((u64::from(self.device_master_gain_q28) * u64::from(self.device_mc_gain_q28)) >> 28)
+                as u32;
+        let eff_gain = ((u64::from(stream_gain) * u64::from(dev_gain)) >> 28) as u32;
+        let stream_muted = self.session_muted.get(&sess).copied().unwrap_or(false);
+        (eff_gain.min(0x1000_0000), stream_muted || self.device_muted)
+    }
+
+    fn record_vol_gain(
+        &mut self,
+        miid: u32,
+        src_port: u32,
+        gain_q28: u32,
+        is_mc: bool,
+        tag: &str,
+    ) {
+        let gain_q28 = gain_q28.min(0x1000_0000);
+        let is_device = miid == 0x404f || miid == 0x4057;
+        let changed = match (is_device, is_mc) {
+            (true, false) => {
+                let c = self.device_master_gain_q28 != gain_q28;
+                self.device_master_gain_q28 = gain_q28;
+                c
+            }
+            (true, true) => {
+                let c = self.device_mc_gain_q28 != gain_q28;
+                self.device_mc_gain_q28 = gain_q28;
+                c
+            }
+            (false, false) => self.session_master_gain_q28.insert(src_port, gain_q28) != Some(gain_q28),
+            (false, true) => self.session_mc_gain_q28.insert(src_port, gain_q28) != Some(gain_q28),
+        };
+        if changed && self.qmi_traces.len() < 120 {
+            self.qmi_traces.push(format!(
+                "GPR SET_CFG {tag} miid={miid:#x} sess={src_port:#x} dev={is_device} gain_q28={gain_q28:#x}"
+            ));
+        }
+    }
+
+    fn record_vol_mute(&mut self, miid: u32, src_port: u32, muted: bool, tag: &str) {
+        let is_device = miid == 0x404f || miid == 0x4057;
+        let changed = if is_device {
+            if self.device_muted != muted {
+                self.device_muted = muted;
+                true
+            } else {
+                false
+            }
+        } else {
+            let prev = self.session_muted.insert(src_port, muted);
+            prev != Some(muted)
+        };
+        if changed && self.qmi_traces.len() < 120 {
+            self.qmi_traces.push(format!(
+                "GPR SET_CFG {tag} miid={miid:#x} sess={src_port:#x} dev={is_device} muted={muted}"
+            ));
+        }
+    }
+
     /// Parse a sequence of Qualcomm AudioReach `apm_module_param_data_t` entries
     /// (from in-band or out-of-band `APM_CMD_SET_CFG`). Returns `true` if a compressed
     /// media format was encountered.
-    pub fn apply_audio_set_cfg(&mut self, dst_port: u32, buf: &[u8]) -> bool {
+    pub fn apply_audio_set_cfg(&mut self, src_port: u32, dst_port: u32, buf: &[u8]) -> bool {
         const PARAM_ID_MEDIA_FORMAT: u32 = 0x0800_100c;
         const PARAM_ID_VOL_CTRL_MASTER_GAIN: u32 = 0x0800_1035;
         const PARAM_ID_VOL_CTRL_MUTE_CONFIG: u32 = 0x0800_1036;
+        const PARAM_ID_VOL_CTRL_MULTICHANNEL_GAIN_V2: u32 = 0x0800_1038;
+        const PARAM_ID_VOL_CTRL_MULTICHANNEL_MUTE_V2: u32 = 0x0800_1039;
 
         let mut saw_compressed = false;
         let mut off = 0usize;
@@ -1594,16 +1731,27 @@ impl GlinkQrtrSensorHub {
             let p = &buf[payload_start..payload_start + param_size];
             match param_id {
                 PARAM_ID_MEDIA_FORMAT => {
+                    let df = if p.len() >= 4 {
+                        u32::from_le_bytes(p[0..4].try_into().unwrap())
+                    } else {
+                        0
+                    };
+                    let fid = if p.len() >= 8 {
+                        u32::from_le_bytes(p[4..8].try_into().unwrap())
+                    } else {
+                        0
+                    };
                     if let Some(fmt) = Self::parse_media_format_payload(p) {
                         if fmt.is_compressed {
                             saw_compressed = true;
                         }
                         let key_port = if miid != 0 { miid } else { dst_port };
                         self.port_media_fmt.insert(key_port, fmt);
+                        self.port_to_session.insert(key_port, src_port);
                         self.last_playback_fmt = Some(fmt);
                         if self.qmi_traces.len() < 120 {
                             self.qmi_traces.push(format!(
-                                "GPR SET_CFG MEDIA_FMT miid={key_port:#x} rate={} ch={} bw={} bps={} q={} align={} comp={}",
+                                "GPR SET_CFG MEDIA_FMT miid={key_port:#x} sess={src_port:#x} df={df:#x} fid={fid:#x} rate={} ch={} bw={} bps={} q={} align={} comp={}",
                                 fmt.sample_rate, fmt.channels, fmt.bit_width, fmt.bits_per_sample,
                                 fmt.q_factor, fmt.alignment, fmt.is_compressed
                             ));
@@ -1611,12 +1759,51 @@ impl GlinkQrtrSensorHub {
                     }
                 }
                 PARAM_ID_VOL_CTRL_MASTER_GAIN if p.len() >= 2 => {
-                    let gain = u16::from_le_bytes([p[0], p[1]]);
-                    self.master_gain_q13 = gain.min(0x2000);
+                    // Q13 master gain (`0x2000` = 0 dB) converted to Q28 (`0x1000_0000` = 0 dB).
+                    let gain_q13 = u16::from_le_bytes([p[0], p[1]]).min(0x2000);
+                    let gain_q28 = u32::from(gain_q13) << 15;
+                    self.record_vol_gain(miid, src_port, gain_q28, false, "MASTER_GAIN");
+                }
+                PARAM_ID_VOL_CTRL_MULTICHANNEL_GAIN_V2 if p.len() >= 16 => {
+                    // `param_id_vol_ctrl_multichannel_gain_v2_t`:
+                    //   u32 num_config;
+                    //   repeated { u32 ch_mask_lsw; u32 ch_mask_msw; u32 gain_q28; }
+                    // where `0x1000_0000` = unity (0 dB).
+                    let num_cfg = u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
+                    let mut max_gain: u32 = 0;
+                    let mut count = 0usize;
+                    let mut pos = 4usize;
+                    while count < num_cfg && pos + 12 <= p.len() {
+                        let g = u32::from_le_bytes(p[pos + 8..pos + 12].try_into().unwrap());
+                        max_gain = max_gain.max(g);
+                        pos += 12;
+                        count += 1;
+                    }
+                    if count > 0 {
+                        self.record_vol_gain(miid, src_port, max_gain, true, "MC_GAIN_V2");
+                    }
+                }
+                PARAM_ID_VOL_CTRL_MULTICHANNEL_MUTE_V2 if p.len() >= 16 => {
+                    // `param_id_vol_ctrl_multichannel_mute_v2_t`:
+                    //   u32 num_config;
+                    //   repeated { u32 ch_mask_lsw; u32 ch_mask_msw; u32 mute_flag; }
+                    let num_cfg = u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
+                    let mut all_muted = true;
+                    let mut count = 0usize;
+                    let mut pos = 4usize;
+                    while count < num_cfg && pos + 12 <= p.len() {
+                        let m = u32::from_le_bytes(p[pos + 8..pos + 12].try_into().unwrap()) != 0;
+                        all_muted &= m;
+                        pos += 12;
+                        count += 1;
+                    }
+                    if count > 0 {
+                        self.record_vol_mute(miid, src_port, all_muted, "MC_MUTE_V2");
+                    }
                 }
                 PARAM_ID_VOL_CTRL_MUTE_CONFIG if p.len() >= 4 => {
-                    let mute_flag = u32::from_le_bytes(p[0..4].try_into().unwrap());
-                    self.master_muted = mute_flag != 0;
+                    let mute_flag = u32::from_le_bytes(p[0..4].try_into().unwrap()) != 0;
+                    self.record_vol_mute(miid, src_port, mute_flag, "MUTE_CFG");
                 }
                 _ => {}
             }
@@ -3119,5 +3306,66 @@ mod tests {
         hub.handle_glink_frame(GLINK_CMD_RX_DONE_W_REUSE, 2, 200, &[], &mut out);
         assert_eq!(hub.guest_intents.len(), 1);
         assert_eq!(hub.guest_intents[0], (200, 2048));
+    }
+
+    #[test]
+    fn audioreach_vol_ctrl_mc_gain_v2_mute_and_soundtrigger_get_cfg() {
+        let mut hub = GlinkQrtrSensorHub::new();
+
+        // Build APM_CMD_SET_CFG containing PARAM_ID_VOL_CTRL_MASTER_GAIN (0x0800_1035, 0.5x = 0x1000)
+        // and PARAM_ID_VOL_CTRL_MULTICHANNEL_GAIN_V2 (0x0800_1038, 0.5x = 0x0800_0000 Q28)
+        // on session src_port=0x2015, dst_port=0x4069 (deep_buffer).
+        let mut cfg_master = Vec::new();
+        cfg_master.extend_from_slice(&0x4069u32.to_le_bytes()); // miid
+        cfg_master.extend_from_slice(&0x0800_1035u32.to_le_bytes()); // MASTER_GAIN
+        cfg_master.extend_from_slice(&4u32.to_le_bytes()); // param_size
+        cfg_master.extend_from_slice(&0u32.to_le_bytes()); // err_code
+        cfg_master.extend_from_slice(&0x1000u32.to_le_bytes()); // Q13 0.5x
+        let pkt_master = build_gpr_packet(2, 3, 0x2015, 0x4069, 1, 0x0100_1006, &cfg_master);
+        hub.handle_gpr_packet(&pkt_master);
+
+        let mut cfg_mc = Vec::new();
+        cfg_mc.extend_from_slice(&0x4069u32.to_le_bytes());
+        cfg_mc.extend_from_slice(&0x0800_1038u32.to_le_bytes()); // MC_GAIN_V2
+        cfg_mc.extend_from_slice(&16u32.to_le_bytes());
+        cfg_mc.extend_from_slice(&0u32.to_le_bytes());
+        cfg_mc.extend_from_slice(&1u32.to_le_bytes()); // num_config = 1
+        cfg_mc.extend_from_slice(&3u32.to_le_bytes()); // ch_mask_lsw
+        cfg_mc.extend_from_slice(&0u32.to_le_bytes()); // ch_mask_msw
+        cfg_mc.extend_from_slice(&0x0800_0000u32.to_le_bytes()); // Q28 0.5x
+        let pkt_mc = build_gpr_packet(2, 3, 0x2015, 0x4069, 2, 0x0100_1006, &cfg_mc);
+        hub.handle_gpr_packet(&pkt_mc);
+
+        // Multiplicative effective gain: 0.5 * 0.5 = 0.25 (0x0400_0000 Q28), unmuted
+        let (eff_gain, muted) = hub.effective_audio_gain(0x2015, 0x4069);
+        assert_eq!(eff_gain, 0x0400_0000);
+        assert!(!muted);
+
+        // PARAM_ID_VOL_CTRL_MULTICHANNEL_MUTE_V2 (0x0800_1039) mutes cleanly
+        let mut cfg_mute = Vec::new();
+        cfg_mute.extend_from_slice(&0x4069u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&0x0800_1039u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&16u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&0u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&1u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&3u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&0u32.to_le_bytes());
+        cfg_mute.extend_from_slice(&1u32.to_le_bytes()); // muted = 1
+        let pkt_mute = build_gpr_packet(2, 3, 0x2015, 0x4069, 3, 0x0100_1006, &cfg_mute);
+        hub.handle_gpr_packet(&pkt_mute);
+        assert!(hub.effective_audio_gain(0x2015, 0x4069).1);
+
+        // APM_CMD_GRAPH_CLOSE (0x0100_1004) clears per-session volume/mute state
+        let pkt_close = build_gpr_packet(2, 3, 0x2015, 1, 4, 0x0100_1004, &[]);
+        hub.handle_gpr_packet(&pkt_close);
+        assert_eq!(hub.effective_audio_gain(0x2015, 0x4069), (0x1000_0000, false));
+
+        // APM_CMD_GET_CFG (0x0100_1007) on SoundTrigger module (0x463b) returns AR_EUNSUPPORTED (5)
+        hub.pending_gpr_tx.clear();
+        let pkt_st_get = build_gpr_packet(2, 3, 0x2011, 0x463b, 5, 0x0100_1007, &[]);
+        hub.handle_gpr_packet(&pkt_st_get);
+        let rsp = hub.pending_gpr_tx.pop_front().expect("GPR response expected");
+        let status = u32::from_le_bytes(rsp[28..32].try_into().unwrap());
+        assert_eq!(status, 5);
     }
 }

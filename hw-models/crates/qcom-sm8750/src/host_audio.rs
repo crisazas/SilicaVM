@@ -12,7 +12,7 @@
 //! - Main Microphone TX (`CODEC_DMA-LPAIF_RXTX-TX-3`, route `"main-mic"`, session 101)
 //! - CS40L26A LRA Haptics (`MI2S-LPAIF-RX-SECONDARY`, route `"haptics-dev"`, session 102)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -584,14 +584,14 @@ impl AgmApi {
                 data_format: AGM_DATA_FORMAT_FIXED_POINT,
             };
             let mut buf_cfg = AgmBufferConfig {
-                count: 6,
+                count: 8,
                 size: period,
                 max_metadata_size: 0,
             };
             let mut sess_cfg = AgmSessionConfig {
                 dir: AGM_DIR_RX,
                 sess_mode: AGM_SESSION_DEFAULT,
-                start_threshold: (period * 2) as u32,
+                start_threshold: (period * 3) as u32,
                 stop_threshold: 0,
                 codec: [0u8; 32],
                 data_mode: AGM_DATA_BLOCKING,
@@ -865,6 +865,7 @@ impl Drop for AgmApi {
 
 /// Guest playback PCM submission delivered to S25 stereo speakers with an async completion hook.
 pub struct PlaybackSubmission {
+    pub stream_id: u32,
     pub rate: u32,
     pub channels: u16,
     pub bits: u16,
@@ -910,8 +911,126 @@ impl LazyAgm {
     }
 }
 
+/// Canonical hardware speaker format on SM8750 (`TDM-LPAIF-RX-PRIMARY` 4 ms period):
+/// `768 B` (192 stereo frames @ 48 kHz) matches Android `low_latency` 1:1 with zero silence
+/// padding and evenly divides Sony `deep_buffer` (`15360 B` = 20 x 768 B = 80 ms).
+const HOST_SPK_RATE: u32 = 48_000;
+const HOST_SPK_CHANNELS: u16 = 2;
+const HOST_SPK_PERIOD_BYTES: usize = 768; // 192 frames = 4 ms @ 48 kHz stereo S16_LE
+const MAX_STREAM_QUEUED_BYTES: usize = HOST_SPK_PERIOD_BYTES * 160; // 640 ms cap per guest stream
+
+/// Resample interleaved `S16_LE` audio from `(src_rate, src_ch)` into canonical
+/// `48000 Hz, 2 ch, S16_LE` so concurrent guest streams (`48 kHz` UI low-latency +
+/// `96 kHz` / `44.1 kHz` music deep-buffer) mix cleanly without ever closing/reopening AGM.
+fn resample_s16le_to_48k_stereo(pcm: &[u8], src_rate: u32, src_ch: u16) -> Vec<u8> {
+    let ch = (src_ch as usize).clamp(1, 2);
+    let in_frame_bytes = ch * 2;
+    let in_frames = pcm.len() / in_frame_bytes;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+    let read_lr = |idx: usize| -> (i32, i32) {
+        let base = idx * in_frame_bytes;
+        let l = i32::from(i16::from_le_bytes([pcm[base], pcm[base + 1]]));
+        let r = if ch == 2 {
+            i32::from(i16::from_le_bytes([pcm[base + 2], pcm[base + 3]]))
+        } else {
+            l
+        };
+        (l, r)
+    };
+
+    if src_rate == HOST_SPK_RATE && ch == 2 {
+        return pcm[..in_frames * 4].to_vec();
+    }
+    if src_rate == HOST_SPK_RATE && ch == 1 {
+        let mut out = Vec::with_capacity(in_frames * 4);
+        for i in 0..in_frames {
+            let (l, r) = read_lr(i);
+            out.extend_from_slice(&(l as i16).to_le_bytes());
+            out.extend_from_slice(&(r as i16).to_le_bytes());
+        }
+        return out;
+    }
+    if src_rate == 96_000 {
+        // Exact 2:1 box-filter decimation (96 kHz -> 48 kHz) for Sony hi-res deep_buffer
+        let out_frames = (in_frames / 2).max(1);
+        let mut out = Vec::with_capacity(out_frames * 4);
+        for i in 0..out_frames {
+            let idx0 = (i * 2).min(in_frames - 1);
+            let idx1 = (idx0 + 1).min(in_frames - 1);
+            let (l0, r0) = read_lr(idx0);
+            let (l1, r1) = read_lr(idx1);
+            let l = ((l0 + l1) >> 1) as i16;
+            let r = ((r0 + r1) >> 1) as i16;
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        return out;
+    }
+
+    let rate = src_rate.clamp(8_000, 192_000) as u64;
+    let out_frames = (((in_frames as u64) * u64::from(HOST_SPK_RATE) + rate / 2) / rate).max(1) as usize;
+    let mut out = Vec::with_capacity(out_frames * 4);
+    for o in 0..out_frames {
+        let num = (o as u64) * rate;
+        let idx0 = ((num / u64::from(HOST_SPK_RATE)) as usize).min(in_frames - 1);
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = ((num % u64::from(HOST_SPK_RATE)) * 1024 / u64::from(HOST_SPK_RATE)) as i32;
+        let (l0, r0) = read_lr(idx0);
+        let (l1, r1) = read_lr(idx1);
+        let l = (l0 + (((l1 - l0) * frac) >> 10)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let r = (r0 + (((r1 - r0) * frac) >> 10)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    out
+}
+
+struct StreamChunk {
+    pcm: Vec<u8>,
+    off: usize,
+    on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+struct StreamBuf {
+    chunks: VecDeque<StreamChunk>,
+    queued_bytes: usize,
+}
+
+impl StreamBuf {
+    fn new() -> Self {
+        Self {
+            chunks: VecDeque::with_capacity(16),
+            queued_bytes: 0,
+        }
+    }
+}
+
 struct PlaybackQueue {
-    buf: VecDeque<PlaybackSubmission>,
+    streams: BTreeMap<u32, StreamBuf>,
+    /// Callbacks scheduled for immediate asynchronous completion on `silicavm-agm-rx`.
+    /// Never invoke `on_done` synchronously inside `submit_playback` because the caller
+    /// (`IpccGlinkAdapter::write`) holds the device mutex that `on_done` re-acquires.
+    early_done: Vec<Box<dyn FnOnce() + Send + 'static>>,
+}
+
+impl PlaybackQueue {
+    fn max_stream_bytes(&self) -> usize {
+        self.streams
+            .values()
+            .map(|s| s.queued_bytes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn any_ready(&self) -> bool {
+        self.streams.values().any(|s| s.queued_bytes > 0)
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.early_done.is_empty() || self.any_ready()
+    }
 }
 
 /// Shared handle to the HAL-free host SM8750 stereo speaker, microphone, and LRA haptics engine.
@@ -935,7 +1054,8 @@ impl HostAudioBridge {
 
         let rx_queue = Arc::new((
             Mutex::new(PlaybackQueue {
-                buf: VecDeque::with_capacity(16),
+                streams: BTreeMap::new(),
+                early_done: Vec::new(),
             }),
             Condvar::new(),
         ));
@@ -981,15 +1101,40 @@ impl HostAudioBridge {
     }
 
     pub fn submit_playback(&self, sub: PlaybackSubmission) {
+        let pcm_48k = resample_s16le_to_48k_stereo(&sub.pcm, sub.rate, sub.channels);
         let (lock, cv) = &*self.rx_queue;
         let mut g = lock.lock().unwrap();
-        // Prevent unbounded backlog if guest floods before draining
-        while g.buf.len() >= 16 {
-            if let Some(old) = g.buf.pop_front() {
-                (old.on_done)();
-            }
+        if pcm_48k.is_empty() {
+            g.early_done.push(sub.on_done);
+            cv.notify_one();
+            return;
         }
-        g.buf.push_back(sub);
+        let mut evicted_done: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
+        {
+            let stream = g.streams.entry(sub.stream_id).or_insert_with(StreamBuf::new);
+            while stream.queued_bytes + pcm_48k.len() > MAX_STREAM_QUEUED_BYTES {
+                let Some(mut old) = stream.chunks.pop_front() else {
+                    break;
+                };
+                stream.queued_bytes = stream
+                    .queued_bytes
+                    .saturating_sub(old.pcm.len().saturating_sub(old.off));
+                if let Some(cb) = old.on_done.take() {
+                    evicted_done.push(cb);
+                }
+            }
+            // Keep `on_done` attached to the chunk until `speaker_worker` finishes draining it
+            // into `agm_session_write`, pacing guest AudioFlinger at exact 1.0x ADSP wall-clock
+            // speed (Android double-buffers `2 x 80 ms` for `deep_buffer` and `2 x 4 ms` for
+            // `low_latency`, so buffer #2 is already queued while buffer #1 drains).
+            stream.queued_bytes += pcm_48k.len();
+            stream.chunks.push_back(StreamChunk {
+                pcm: pcm_48k,
+                off: 0,
+                on_done: Some(sub.on_done),
+            });
+        }
+        g.early_done.extend(evicted_done);
         cv.notify_one();
     }
 
@@ -1009,74 +1154,82 @@ fn speaker_worker(
 ) {
     boost_audio_thread();
     const IDLE_CLOSE: Duration = Duration::from_millis(1500);
-    let mut active: Option<(Arc<AgmApi>, u64, u32, u32, u16, u16, usize)> = None;
-    let mut pcm_accum: Vec<u8> = Vec::with_capacity(8192);
+    const PREFILL_BYTES: usize = HOST_SPK_PERIOD_BYTES * 2; // 8 ms prefill before starting ADSP DMA
+    const PREFILL_MAX_WAIT: Duration = Duration::from_millis(16);
+
+    let mut active: Option<(Arc<AgmApi>, u64, u32)> = None;
     let mut last_audio = Instant::now();
     let mut periods_written: u64 = 0;
+    let mut underruns: u64 = 0;
     let mut session_max_peak: i32 = 0;
     let mut nonzero_periods: u64 = 0;
+    let mut mix_acc = vec![0i32; HOST_SPK_PERIOD_BYTES / 2];
+    let mut out_pcm = vec![0u8; HOST_SPK_PERIOD_BYTES];
 
     loop {
-        let next = {
-            let (lock, cv) = &*queue;
-            let mut g = lock.lock().unwrap();
-            if g.buf.is_empty() {
-                let wait = if active.is_some() {
-                    Duration::from_millis(100)
-                } else {
-                    Duration::from_secs(60)
-                };
-                let (ng, _) = cv.wait_timeout(g, wait).unwrap();
-                g = ng;
-            }
-            g.buf.pop_front()
-        };
-
-        let Some(sub) = next else {
-            if let Some((agm, hndl, spk_aif, _, _, _, _)) = active.as_ref() {
-                if last_audio.elapsed() >= IDLE_CLOSE {
-                    agm.close_speaker_session(*hndl, *spk_aif);
-                    log(&format!(
-                        "speaker OFF (idle after {periods_written} periods, nonzero={nonzero_periods}, max_peak={session_max_peak})"
-                    ));
-                    active = None;
-                    pcm_accum.clear();
-                    periods_written = 0;
-                    session_max_peak = 0;
-                    nonzero_periods = 0;
-                }
-            }
-            continue;
-        };
-
-        let rate = sub.rate.clamp(8000, 192000);
-        let ch = sub.channels.clamp(1, 2);
-        let bits = match sub.bits {
-            24 | 32 => sub.bits,
-            _ => 16,
-        };
-        let frame_bytes = (ch as usize) * ((bits as usize) / 8);
-        let ten_ms_bytes = ((rate as usize) / 100) * frame_bytes;
-        let agm_period = ten_ms_bytes.max(1920);
-
-        // Re-open if format changed
-        if let Some((_, _, _, cur_r, cur_c, cur_b, _)) = active {
-            if cur_r != rate || cur_c != ch || cur_b != bits {
-                let (agm, hndl, spk_aif, _, _, _, _) = active.take().unwrap();
-                agm.close_speaker_session(hndl, spk_aif);
-                pcm_accum.clear();
-            }
-        }
+        let mut completed: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
+        let mut got_real_audio = false;
 
         if active.is_none() {
+            // Wait until any guest stream queues audio (or an early_done callback arrives),
+            // fire any early_done callbacks OUTSIDE the queue lock so the guest can immediately
+            // refill buffer #2, and allow up to 60 ms to gather 30 ms prefill.
+            let (lock, cv) = &*queue;
+            let mut early: Vec<Box<dyn FnOnce() + Send + 'static>> = Vec::new();
+            let has_audio = {
+                let mut g = lock.lock().unwrap();
+                while !g.has_pending() {
+                    let (ng, _) = cv.wait_timeout(g, Duration::from_secs(60)).unwrap();
+                    g = ng;
+                }
+                early.append(&mut g.early_done);
+                g.any_ready()
+            };
+            for cb in early.drain(..) {
+                cb();
+            }
+            if !has_audio {
+                continue;
+            }
+            let deadline = Instant::now() + PREFILL_MAX_WAIT;
+            loop {
+                let (ready_enough, mut more_early) = {
+                    let mut g = lock.lock().unwrap();
+                    let ev = std::mem::take(&mut g.early_done);
+                    if g.max_stream_bytes() >= PREFILL_BYTES {
+                        (true, ev)
+                    } else if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                        let (mut ng, _) = cv.wait_timeout(g, rem.min(Duration::from_millis(10))).unwrap();
+                        let mut ev2 = ev;
+                        ev2.append(&mut ng.early_done);
+                        (ng.max_stream_bytes() >= PREFILL_BYTES, ev2)
+                    } else {
+                        (true, ev)
+                    }
+                };
+                for cb in more_early.drain(..) {
+                    cb();
+                }
+                if ready_enough {
+                    break;
+                }
+            }
+
             if let Some(agm) = lazy.get() {
-                match agm.open_speaker_session(rate, ch, bits, agm_period) {
+                match agm.open_speaker_session(
+                    HOST_SPK_RATE,
+                    HOST_SPK_CHANNELS,
+                    16,
+                    HOST_SPK_PERIOD_BYTES,
+                ) {
                     Ok((hndl, spk_aif, tag_info)) => {
                         log(&format!(
-                            "speaker ON: {rate} Hz {ch} ch {bits}-bit agm_period={agm_period} B {tag_info}"
+                            "speaker ON: {HOST_SPK_RATE} Hz {HOST_SPK_CHANNELS} ch 16-bit agm_period={HOST_SPK_PERIOD_BYTES} B x8 (4ms mixer) {tag_info}"
                         ));
-                        active = Some((agm, hndl, spk_aif, rate, ch, bits, agm_period));
+                        active = Some((agm, hndl, spk_aif));
+                        last_audio = Instant::now();
                         periods_written = 0;
+                        underruns = 0;
                         session_max_peak = 0;
                         nonzero_periods = 0;
                     }
@@ -1087,46 +1240,119 @@ fn speaker_worker(
             }
         }
 
-        last_audio = Instant::now();
-        if let Some((ref agm, hndl, spk_aif, _, _, _, period)) = active {
-            pcm_accum.extend_from_slice(&sub.pcm);
-            let mut failed = false;
-            while pcm_accum.len() >= period {
-                let mut chunk: Vec<u8> = pcm_accum.drain(..period).collect();
-                let chunk_peak: i32 = chunk
-                    .chunks_exact(2)
-                    .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs())
-                    .max()
-                    .unwrap_or(0);
-                if chunk_peak > 0 {
-                    nonzero_periods += 1;
-                    if chunk_peak > session_max_peak {
-                        session_max_peak = chunk_peak;
+        // Pull one 4 ms period (`768 B` = 192 stereo frames) from EVERY active stream and mix in i32.
+        // If no stream has data yet, wait up to 4 ms before feeding a clean silence period (soft underrun)
+        // so ADSP DMA never starves or pops between bursty guest writes.
+        mix_acc.fill(0);
+        {
+            let (lock, cv) = &*queue;
+            let mut g = lock.lock().unwrap();
+            if !g.has_pending() {
+                let (ng, _) = cv.wait_timeout(g, Duration::from_millis(4)).unwrap();
+                g = ng;
+            }
+            completed.append(&mut g.early_done);
+            for stream in g.streams.values_mut() {
+                if stream.queued_bytes == 0 {
+                    continue;
+                }
+                got_real_audio = true;
+                let mut filled_bytes = 0usize;
+                while filled_bytes < HOST_SPK_PERIOD_BYTES {
+                    let Some(front) = stream.chunks.front_mut() else {
+                        break;
+                    };
+                    let avail = front.pcm.len().saturating_sub(front.off);
+                    let need = HOST_SPK_PERIOD_BYTES - filled_bytes;
+                    let take = avail.min(need) & !1;
+                    let src = &front.pcm[front.off..front.off + take];
+                    let dst_off = filled_bytes / 2;
+                    for (i, c) in src.chunks_exact(2).enumerate() {
+                        mix_acc[dst_off + i] += i32::from(i16::from_le_bytes([c[0], c[1]]));
+                    }
+                    front.off += take;
+                    stream.queued_bytes = stream.queued_bytes.saturating_sub(take);
+                    filled_bytes += take;
+                    if front.off + 1 >= front.pcm.len() {
+                        if let Some(mut done_chunk) = stream.chunks.pop_front() {
+                            if let Some(cb) = done_chunk.on_done.take() {
+                                completed.push(cb);
+                            }
+                        }
                     }
                 }
-                let mut cnt = period;
-                let rc = unsafe {
-                    (agm.agm_session_write)(hndl, chunk.as_mut_ptr() as *mut c_void, &mut cnt)
-                };
-                if rc != 0 {
-                    log(&format!("agm_session_write error {rc}; resetting speaker"));
-                    failed = true;
-                    break;
+                // Hardware DMA near-end IRQ: release ONLY the front chunk's `on_done` when it
+                // nears completion (`<= 16 ms` for 80 ms deep_buffer, `<= half` for 4–10 ms),
+                // giving guest AudioFlinger time to refill buffer #2 before buffer #1 hits 0
+                // while keeping pacing locked to 1.000x real ADSP wall-clock speed.
+                if let Some(front) = stream.chunks.front_mut() {
+                    let rem = front.pcm.len().saturating_sub(front.off);
+                    let lead = (front.pcm.len() / 2).min(HOST_SPK_PERIOD_BYTES * 4);
+                    if rem <= lead {
+                        if let Some(cb) = front.on_done.take() {
+                            completed.push(cb);
+                        }
+                    }
                 }
-                periods_written += 1;
             }
-            if failed {
+            g.streams.retain(|_, s| s.queued_bytes > 0 || !s.chunks.is_empty());
+        }
+
+        // Release completed guest AudioReach WR_BUF buffers BEFORE blocking on the next AGM write
+        // so the guest DSP pipeline always stays double-buffered without stalling!
+        for cb in completed {
+            cb();
+        }
+
+        if got_real_audio {
+            last_audio = Instant::now();
+        } else {
+            underruns += 1;
+            if let Some((ref agm, hndl, spk_aif)) = active {
+                if last_audio.elapsed() >= IDLE_CLOSE {
+                    agm.close_speaker_session(hndl, spk_aif);
+                    log(&format!(
+                        "speaker OFF (idle after {periods_written} periods, nonzero={nonzero_periods}, max_peak={session_max_peak}, underruns={underruns})"
+                    ));
+                    active = None;
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+
+        let mut chunk_peak: i32 = 0;
+        for (i, &s) in mix_acc.iter().enumerate() {
+            let clamped = s.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let a = i32::from(clamped).abs();
+            if a > chunk_peak {
+                chunk_peak = a;
+            }
+            out_pcm[i * 2..i * 2 + 2].copy_from_slice(&clamped.to_le_bytes());
+        }
+        if chunk_peak > 0 {
+            nonzero_periods += 1;
+            if chunk_peak > session_max_peak {
+                session_max_peak = chunk_peak;
+            }
+        }
+
+        if let Some((ref agm, hndl, spk_aif)) = active {
+            let mut cnt = HOST_SPK_PERIOD_BYTES;
+            let rc = unsafe {
+                (agm.agm_session_write)(hndl, out_pcm.as_mut_ptr() as *mut c_void, &mut cnt)
+            };
+            if rc != 0 {
+                log(&format!("agm_session_write error {rc}; resetting speaker"));
                 agm.close_speaker_session(hndl, spk_aif);
                 active = None;
-                pcm_accum.clear();
+            } else {
+                periods_written += 1;
             }
         } else {
-            // Virtual real-time pacing fallback if host AGM unavailable
-            let dur_us = ((sub.pcm.len() as u64) * 1_000_000)
-                / (u64::from(rate) * (frame_bytes.max(1) as u64));
-            std::thread::sleep(Duration::from_micros(dur_us.clamp(2_000, 40_000)));
+            std::thread::sleep(Duration::from_millis(4));
         }
-        (sub.on_done)();
     }
 }
 
@@ -1335,5 +1561,38 @@ fn haptics_worker(
                 active = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_s16le_96k_decimation_and_mono_upmix() {
+        // 4 stereo frames @ 96 kHz -> 2 stereo frames @ 48 kHz via exact 2:1 box-filter average
+        let mut pcm_96k = Vec::new();
+        for &(l, r) in &[(1000i16, -2000i16), (3000, -4000), (400, 800), (600, 1200)] {
+            pcm_96k.extend_from_slice(&l.to_le_bytes());
+            pcm_96k.extend_from_slice(&r.to_le_bytes());
+        }
+        let out_48k = resample_s16le_to_48k_stereo(&pcm_96k, 96_000, 2);
+        assert_eq!(out_48k.len(), 8);
+        assert_eq!(i16::from_le_bytes([out_48k[0], out_48k[1]]), 2000);
+        assert_eq!(i16::from_le_bytes([out_48k[2], out_48k[3]]), -3000);
+        assert_eq!(i16::from_le_bytes([out_48k[4], out_48k[5]]), 500);
+        assert_eq!(i16::from_le_bytes([out_48k[6], out_48k[7]]), 1000);
+
+        // 2 mono frames @ 48 kHz -> 2 stereo frames with identical L/R channels
+        let mut pcm_mono = Vec::new();
+        for &s in &[1234i16, -5678i16] {
+            pcm_mono.extend_from_slice(&s.to_le_bytes());
+        }
+        let out_stereo = resample_s16le_to_48k_stereo(&pcm_mono, 48_000, 1);
+        assert_eq!(out_stereo.len(), 8);
+        assert_eq!(i16::from_le_bytes([out_stereo[0], out_stereo[1]]), 1234);
+        assert_eq!(i16::from_le_bytes([out_stereo[2], out_stereo[3]]), 1234);
+        assert_eq!(i16::from_le_bytes([out_stereo[4], out_stereo[5]]), -5678);
+        assert_eq!(i16::from_le_bytes([out_stereo[6], out_stereo[7]]), -5678);
     }
 }

@@ -374,10 +374,10 @@ start_thermal_watchdog_guard() {
       b_l1=43000; b_l2=46000; b_l3=48000; b_shut=50000
       ;;
     *)
-      # auto / balanced (S25 SM8750 sweet-spot tuned for Zero-Copy VBO + cool thermals):
-      # snappy Oryon clocks below 43.5C with smooth SIOP stepping if battery warms up.
-      l0_p0=2918400; l0_p6=3840000; l0_gpu=1050
-      l1_p0=2688000; l1_p6=3340800; l1_gpu=832
+      # auto / balanced (tuned for Zero-Copy VBO): full native Oryon speed below 43.5C,
+      # smoothly stepping down via the 4-level SIOP guard only when battery warms up.
+      l0_p0=3532800; l0_p6=4473600; l0_gpu=1100
+      l1_p0=2918400; l1_p6=3513600; l1_gpu=832
       l2_p0=2400000; l2_p6=2841600; l2_gpu=607
       l3_p0=1795200; l3_p6=2256000; l3_gpu=443
       b_l1=43500; b_l2=46000; b_l3=48000; b_shut=50000
@@ -472,6 +472,7 @@ start_thermal_watchdog_guard() {
         else
           [ "$tlevel" -ge 2 ] && apply_tlevel 1 "$bt"
         fi
+        [ "$tlevel" -eq 0 ] && echo 0 > /sys/class/kgsl/kgsl-3d0/thermal_pwrlevel 2>/dev/null || true
       fi
       sleep 2
     done
@@ -608,15 +609,16 @@ harvest_max_ram_full() {
   [ -n "${stopped_svcs}" ] && printf '%s\n' "${stopped_svcs}" >> "${STOPPED_SVCS_FILE}"
   [ -n "${stopped_hals}" ] && printf '%s\n' "${stopped_hals}" >> "${STOPPED_HALS_FILE}"
 
-  # Switch policy0 (6x Oryon-M) to schedutil (500 us) so idle cores drop straight to 556 MHz
-  # while keeping Prime policy6 (2x Oryon-L) on walt under the 4-level SIOP thermal guard.
-  if grep -qw schedutil /sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors 2>/dev/null; then
-    echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null || true
-    echo 500 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us 2>/dev/null || true
-  fi
-  if grep -qw walt /sys/devices/system/cpu/cpufreq/policy6/scaling_available_governors 2>/dev/null; then
-    echo walt > /sys/devices/system/cpu/cpufreq/policy6/scaling_governor 2>/dev/null || true
-  fi
+  # Switch BOTH policy0 (6x Oryon-M) and policy6 (2x Oryon-L Prime) to schedutil (500 us).
+  # Keeping policy6 on walt while One UI powerhal is stopped leaves the Prime cores pinned
+  # at 1.01 GHz; schedutil ramps them instantaneously to full speed under UI/render bursts
+  # and drops back to 1.01 GHz at idle under the 4-level SIOP thermal guard.
+  for pol in /sys/devices/system/cpu/cpufreq/policy0 /sys/devices/system/cpu/cpufreq/policy6; do
+    if grep -qw schedutil "${pol}/scaling_available_governors" 2>/dev/null; then
+      echo schedutil > "${pol}/scaling_governor" 2>/dev/null || true
+      echo 500 > "${pol}/schedutil/rate_limit_us" 2>/dev/null || true
+    fi
+  done
   start_thermal_watchdog_guard "${tprof}"
 
   # Snapshot original zram0 / RAM Plus state once, then reset zram0 to free UNMOVABLE slabs
@@ -663,12 +665,17 @@ ZSTATE
     pool_max="$(cat "${HP_PARAM}/pool_size_max" 2>/dev/null || echo 4972)"
     [ "${target_pages}" -gt "${pool_max}" ] 2>/dev/null && target_pages="${pool_max}"
 
-    # Cancel and wait for any background boot_acquire from load.sh so pool_want takes effect
+    # Cancel and wait for any background boot_acquire from load.sh AND for any recently-exited
+    # Gunyah VM to finish returning hugepages (`active_vms=0`, `served=0`) so pool_want harvests max RAM.
     echo 0 > "${HP_PARAM}/acquire" 2>/dev/null || true
     w=0
     while [ "${w}" -lt 20 ]; do
-      case "$(cat "${HP_PARAM}/refill_stat" 2>/dev/null || true)" in *acquire_active=0*) break ;; esac
-      w=$((w + 1)); sleep 0.5
+      if grep -q '^active_vms=0$' "${HP_PARAM}/refill_stat" 2>/dev/null && \
+         grep -q '^served=0$' "${HP_PARAM}/refill_stat" 2>/dev/null && \
+         grep -q '^acquire_active=0$' "${HP_PARAM}/refill_stat" 2>/dev/null; then
+        break
+      fi
+      w=$((w + 1)); sleep 0.25
     done
     for p in $(ps -A -o PID,ARGS 2>/dev/null | awk '/gh-hugepage-reserve\/load\.sh/{print $1}'); do
       [ "${p}" != "$$" ] && kill -9 "${p}" 2>/dev/null || true
@@ -921,6 +928,45 @@ restore_oneui_full() {
   echo "[OK] Returned to One UI cleanly."
 }
 
+setup_host_tap_nat() {
+  local tap_dev="${SILICAVM_NET_TAP:-silicavm0}"
+  if [ "${tap_dev}" = "0" ] || [ "${tap_dev}" = "off" ]; then
+    return 0
+  fi
+  if [ ! -c /dev/tun ] && [ ! -c /dev/net/tun ]; then
+    echo "[WARN] /dev/tun missing; WLAN will fall back to userspace NAT"
+    return 0
+  fi
+  teardown_host_tap_nat "${tap_dev}"
+  ip tuntap add dev "${tap_dev}" mode tap 2>/dev/null || true
+  ip link set dev "${tap_dev}" address 02:51:1c:ca:00:01 2>/dev/null || true
+  ip link set dev "${tap_dev}" mtu 1500 2>/dev/null || true
+  ip addr replace 10.200.0.1/24 dev "${tap_dev}" 2>/dev/null || true
+  ip link set dev "${tap_dev}" up 2>/dev/null || true
+  echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true
+  echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
+  echo 0 > /proc/sys/net/ipv4/conf/"${tap_dev}"/rp_filter 2>/dev/null || true
+  ip rule add pref 90 to 10.200.0.0/24 lookup main 2>/dev/null || true
+  ip rule add pref 95 iif "${tap_dev}" lookup main 2>/dev/null || true
+  ip rule add pref 96 iif "${tap_dev}" lookup wlan0 2>/dev/null || true
+  iptables -t nat -I POSTROUTING 1 -s 10.200.0.0/24 ! -o "${tap_dev}" -j MASQUERADE 2>/dev/null || true
+  iptables -I FORWARD 1 -i "${tap_dev}" -j ACCEPT 2>/dev/null || true
+  iptables -I FORWARD 1 -o "${tap_dev}" -j ACCEPT 2>/dev/null || true
+  echo "[OK] Host TAP '${tap_dev}' (10.200.0.1/24) + kernel NAT/MASQUERADE armed."
+}
+
+teardown_host_tap_nat() {
+  local tap_dev="${1:-${SILICAVM_NET_TAP:-silicavm0}}"
+  iptables -D FORWARD -i "${tap_dev}" -j ACCEPT 2>/dev/null || true
+  iptables -D FORWARD -o "${tap_dev}" -j ACCEPT 2>/dev/null || true
+  iptables -t nat -D POSTROUTING -s 10.200.0.0/24 ! -o "${tap_dev}" -j MASQUERADE 2>/dev/null || true
+  ip rule del pref 96 2>/dev/null || true
+  ip rule del pref 95 2>/dev/null || true
+  ip rule del pref 90 2>/dev/null || true
+  ip link set dev "${tap_dev}" down 2>/dev/null || true
+  ip tuntap del dev "${tap_dev}" mode tap 2>/dev/null || true
+}
+
 stop_vm_processes_only() {
   if [ -S "${CROSVM_SOCK}" ]; then
     timeout 4 "${CROSVM_BIN}" stop "${CROSVM_SOCK}" >/dev/null 2>&1 || true
@@ -936,6 +982,10 @@ stop_vm_processes_only() {
       kill -TERM "${pid}" 2>/dev/null || true
       sleep 1
       [ -d "/proc/${pid}" ] && kill -KILL "${pid}" 2>/dev/null || true
+      w=0
+      while [ "${w}" -lt 20 ] && [ -d "/proc/${pid}" ]; do
+        w=$((w + 1)); sleep 0.1
+      done
     fi
     rm -f "${PID_FILE}" "${CROSVM_SOCK}" "${ACTIVE_INST_FILE}"
     echo "[OK] crosvm stopped."
@@ -951,7 +1001,9 @@ stop_vm_processes_only() {
       rm -f "${pf}"
     fi
   done
+  pkill -9 -f "tail -n \+1 -f ${LOGS_DIR}/" 2>/dev/null || true
   rm -f "${LOGS_DIR}"/*-console.in "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
+  teardown_host_tap_nat
 }
 
 cmd_stop() {
@@ -1223,7 +1275,10 @@ cmd_start() {
     # Snapshot the host's currently connected Wi-Fi SSID BEFORE stopping One UI so we can
     # keep host wlan0 associated with real Internet uplink while One UI WifiService is stopped.
     local host_active_ssid=""
-    if [ -x /vendor/bin/wpa_cli ]; then
+    if command -v cmd >/dev/null 2>&1; then
+      host_active_ssid="$(cmd wifi status 2>/dev/null | sed -n 's/.*SSID: "\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    fi
+    if [ -z "${host_active_ssid}" ] && [ -x /vendor/bin/wpa_cli ]; then
       host_active_ssid="$(/vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 status 2>/dev/null | sed -n 's/^ssid=//p' | head -n 1 || true)"
     fi
     if [ -z "${host_active_ssid}" ] && command -v iw >/dev/null 2>&1; then
@@ -1239,12 +1294,31 @@ cmd_start() {
       if ! pgrep -x wpa_supplicant >/dev/null 2>&1; then
         rm -f /data/vendor/wifi/wpa/sockets/wlan0 2>/dev/null || true
         rm -f "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
-        if [ -n "${host_active_ssid}" ] && [ -r /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml ]; then
+        if [ -r /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml ]; then
           awk -v target="${host_active_ssid}" '
             function unesc(s) {
               gsub(/&quot;/, "\"", s); gsub(/&amp;/, "\\&", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); return s
             }
-            /<WifiConfiguration>/ { in_cfg=1; ssid=""; psk=""; cfgkey="" }
+            function emit_net(s, p, ck) {
+              print "ctrl_interface=DIR=/data/vendor/wifi/wpa/sockets GROUP=wifi"
+              print "update_config=0"
+              print "network={"
+              printf "    ssid=\"%s\"\n", s
+              if (p != "") {
+                if (ck ~ /SAE/) {
+                  print "    key_mgmt=SAE"
+                  print "    ieee80211w=2"
+                } else {
+                  print "    key_mgmt=WPA-PSK"
+                  print "    ieee80211w=0"
+                }
+                printf "    psk=\"%s\"\n", p
+              } else {
+                print "    key_mgmt=NONE"
+              }
+              print "}"
+            }
+            /<WifiConfiguration>/ { in_cfg=1; ssid=""; psk=""; cfgkey=""; last_ts=0 }
             in_cfg && /name="SSID"/ {
               s=$0; sub(/.*<string name="SSID">/, "", s); sub(/<\/string>.*/, "", s)
               s=unesc(s); gsub(/^"|"$/, "", s); ssid=s
@@ -1257,28 +1331,27 @@ cmd_start() {
               p=$0; sub(/.*<string name="PreSharedKey">/, "", p); sub(/<\/string>.*/, "", p)
               p=unesc(p); gsub(/^"|"$/, "", p); psk=p
             }
+            in_cfg && /name="LastConnectedTime"/ {
+              t=$0; sub(/.*value="/, "", t); sub(/".*/, "", t)
+              last_ts = t + 0
+            }
             /<\/WifiConfiguration>/ {
-              if (in_cfg && ssid == target) {
-                print "ctrl_interface=DIR=/data/vendor/wifi/wpa/sockets GROUP=wifi"
-                print "update_config=0"
-                print "network={"
-                printf "    ssid=\"%s\"\n", ssid
-                if (psk != "") {
-                  if (cfgkey ~ /SAE/) {
-                    print "    key_mgmt=SAE"
-                    print "    ieee80211w=2"
-                  } else {
-                    print "    key_mgmt=WPA-PSK"
-                    print "    ieee80211w=0"
-                  }
-                  printf "    psk=\"%s\"\n", psk
-                } else {
-                  print "    key_mgmt=NONE"
+              if (in_cfg && ssid != "") {
+                if (target != "" && ssid == target) {
+                  emit_net(ssid, psk, cfgkey)
+                  found=1
+                  exit 0
                 }
-                print "}"
-                exit 0
+                if (last_ts >= best_ts && (psk != "" || best_ssid == "")) {
+                  best_ts=last_ts; best_ssid=ssid; best_psk=psk; best_ck=cfgkey
+                }
               }
               in_cfg=0
+            }
+            END {
+              if (!found && best_ssid != "") {
+                emit_net(best_ssid, best_psk, best_ck)
+              }
             }
           ' /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml > "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
         fi
@@ -1291,8 +1364,11 @@ cmd_start() {
       fi
       (
         sleep 1
+        /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 enable_network 0 >/dev/null 2>&1 || true
         /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 select_network 0 >/dev/null 2>&1 || true
         /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 scan >/dev/null 2>&1 || true
+        sleep 2
+        /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 reconnect >/dev/null 2>&1 || true
       ) &
     fi
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-1}"
@@ -1325,6 +1401,8 @@ cmd_start() {
   rm -f "${log_file}" "${logcat_file}" "${in_fifo}" "${uart_log}" "${emitted_dtb}" "${CROSVM_SOCK}" "${vmm_log_file}"
 
   export SILICAVM_PLATFORM="${platform}"
+  export SILICAVM_NET_TAP="${SILICAVM_NET_TAP:-silicavm0}"
+  setup_host_tap_nat
   export SILICAVM_UART_LOG="${uart_log}"
   export SILICAVM_OEM="${oem}"
   export SILICAVM_SEED="${seed}"
