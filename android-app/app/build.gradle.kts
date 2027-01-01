@@ -4,8 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.3.0-beta.2"
-val appVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 4
+val appVersionName = (project.findProperty("appVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.3.0-beta.3"
+val appVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 5
 val appGithubRepo = (project.findProperty("appGithubRepo") as String?)?.takeIf { it.isNotBlank() } ?: "crisazas/SilicaVM"
 val appCompileSdk = (project.findProperty("appCompileSdk") as String?)?.toIntOrNull() ?: 37
 
