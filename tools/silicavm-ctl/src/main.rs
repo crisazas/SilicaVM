@@ -72,6 +72,40 @@ fn has_flag(args: &[String], key: &str) -> bool {
     args.iter().any(|a| a == key)
 }
 
+/// Strictly validate an image, profile, or container ID so it can never traverse
+/// directories (`..`, `/`, `\`, leading `.`, or absolute paths) when joined under root.
+fn validate_safe_id<'a>(kind: &str, id: &'a str) -> io::Result<&'a str> {
+    if id.is_empty()
+        || id.len() > 64
+        || id == "."
+        || id == ".."
+        || id.starts_with('.')
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid {kind} id '{id}': must be 1..=64 ASCII [A-Za-z0-9._-] without leading '.' or path separators"
+            ),
+        ));
+    }
+    Ok(id)
+}
+
+fn safe_child_dir(parent: &Path, kind: &str, id: &str) -> io::Result<PathBuf> {
+    let valid = validate_safe_id(kind, id)?;
+    let child = parent.join(valid);
+    if child.parent() != Some(parent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing out-of-bounds {kind} path for '{id}'"),
+        ));
+    }
+    Ok(child)
+}
+
 fn load_all_images(root: &Path) -> Vec<BaseImageMeta> {
     let dir = root.join("images");
     let Ok(rd) = fs::read_dir(&dir) else {
@@ -166,7 +200,8 @@ fn cmd_images_list(root: &Path, json: bool) -> io::Result<()> {
 fn cmd_images_adopt_legacy(root: &Path, args: &[String]) -> io::Result<()> {
     let profile_id = flag_val(args, "--profile")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--profile <id> required"))?;
-    let legacy_dir = root.join("profiles").join(&profile_id);
+    validate_safe_id("profile", &profile_id)?;
+    let legacy_dir = safe_child_dir(&root.join("profiles"), "profile", &profile_id)?;
     if !legacy_dir.join("kernel").is_file() || !legacy_dir.join("ufs_lun0.img").is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -174,7 +209,7 @@ fn cmd_images_adopt_legacy(root: &Path, args: &[String]) -> io::Result<()> {
         ));
     }
 
-    let img_dir = root.join("images").join(&profile_id);
+    let img_dir = safe_child_dir(&root.join("images"), "image", &profile_id)?;
     fs::create_dir_all(&img_dir)?;
 
     // Move or hard-link big base files so adopting costs 0 extra bytes and 0 ms copy time
@@ -266,6 +301,7 @@ fn cmd_images_import(root: &Path, args: &[String]) -> io::Result<()> {
         .to_string();
     let name = flag_val(args, "--name").unwrap_or_else(|| default_name.clone());
     let image_id = flag_val(args, "--id").unwrap_or_else(|| slugify_id(&name));
+    validate_safe_id("image", &image_id)?;
     let oem = flag_val(args, "--oem").unwrap_or_else(|| "auto".into());
     let platform = flag_val(args, "--platform").unwrap_or_else(|| "qcom-sm8750".into());
     let model = flag_val(args, "--model").unwrap_or_default();
@@ -303,6 +339,7 @@ fn cmd_images_import(root: &Path, args: &[String]) -> io::Result<()> {
 fn cmd_images_delete(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <image_id> required"))?;
+    validate_safe_id("image", &id)?;
     let force = has_flag(args, "--force");
     let dependents: Vec<String> = load_all_instances(root)
         .into_iter()
@@ -319,7 +356,7 @@ fn cmd_images_delete(root: &Path, args: &[String]) -> io::Result<()> {
             ),
         ));
     }
-    let img_dir = root.join("images").join(&id);
+    let img_dir = safe_child_dir(&root.join("images"), "image", &id)?;
     if !img_dir.exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("image '{id}' not found")));
     }
@@ -395,7 +432,7 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
     )?;
     let keybox_path = flag_val(args, "--keybox").unwrap_or_default();
 
-    let img_dir = root.join("images").join(&image_id);
+    let img_dir = safe_child_dir(&root.join("images"), "image", &image_id)?;
     let img_raw = fs::read_to_string(img_dir.join("image.json")).map_err(|_| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -406,9 +443,10 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
 
     let existing = load_all_instances(root);
     let base_slug = flag_val(args, "--id").unwrap_or_else(|| slugify_id(&name));
+    validate_safe_id("instance", &base_slug)?;
     let mut inst_id = base_slug.clone();
     let mut suffix = 2u32;
-    while root.join("instances").join(&inst_id).exists() {
+    while safe_child_dir(&root.join("instances"), "instance", &inst_id)?.exists() {
         inst_id = format!("{base_slug}-{suffix}");
         suffix += 1;
     }
@@ -425,7 +463,7 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
     ensure_no_identity_collision(&existing, "", &ident)?;
     let serial = ident.serial_number.clone();
 
-    let inst_dir = root.join("instances").join(&inst_id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &inst_id)?;
     fs::create_dir_all(&inst_dir)?;
     let overlay_path = inst_dir.join("lun0_overlay.scow");
 
@@ -482,6 +520,7 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
 fn cmd_instances_resize(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    validate_safe_id("instance", &id)?;
     let new_gb: u32 = flag_val(args, "--storage-gb")
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--storage-gb <N> required"))?;
@@ -493,7 +532,7 @@ fn cmd_instances_resize(root: &Path, args: &[String]) -> io::Result<()> {
         ));
     }
 
-    let inst_dir = root.join("instances").join(&id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &id)?;
     let meta_path = inst_dir.join("instance.json");
     let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
         .map_err(io::Error::other)?;
@@ -514,16 +553,17 @@ fn cmd_instances_resize(root: &Path, args: &[String]) -> io::Result<()> {
 fn cmd_instances_reset(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    validate_safe_id("instance", &id)?;
     if running_instance_id(root).as_deref() == Some(id.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!("cannot factory-reset container '{id}' while it is running"),
         ));
     }
-    let inst_dir = root.join("instances").join(&id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &id)?;
     let meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(inst_dir.join("instance.json"))?)
         .map_err(io::Error::other)?;
-    let img_dir = root.join("images").join(&meta.image_id);
+    let img_dir = safe_child_dir(&root.join("images"), "image", &meta.image_id)?;
     let img_meta: BaseImageMeta =
         serde_json::from_str(&fs::read_to_string(img_dir.join("image.json"))?)
             .map_err(io::Error::other)?;
@@ -544,13 +584,14 @@ fn cmd_instances_reset(root: &Path, args: &[String]) -> io::Result<()> {
 fn cmd_instances_delete(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    validate_safe_id("instance", &id)?;
     if running_instance_id(root).as_deref() == Some(id.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!("cannot delete container '{id}' while it is running"),
         ));
     }
-    let inst_dir = root.join("instances").join(&id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &id)?;
     if !inst_dir.exists() {
         return Err(io::Error::new(io::ErrorKind::NotFound, format!("container '{id}' not found")));
     }
@@ -635,13 +676,14 @@ fn validate_strongbox_mode(mode: &str) -> io::Result<String> {
 fn cmd_instances_set_attestation(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    validate_safe_id("instance", &id)?;
     if running_instance_id(root).as_deref() == Some(id.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!("cannot change attestation config of container '{id}' while it is running"),
         ));
     }
-    let inst_dir = root.join("instances").join(&id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &id)?;
     let meta_path = inst_dir.join("instance.json");
     let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
         .map_err(io::Error::other)?;
@@ -704,13 +746,14 @@ fn cmd_instances_set_attestation(root: &Path, args: &[String]) -> io::Result<()>
 fn cmd_instances_set_identity(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    validate_safe_id("instance", &id)?;
     if running_instance_id(root).as_deref() == Some(id.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!("cannot change identity of container '{id}' while it is running"),
         ));
     }
-    let inst_dir = root.join("instances").join(&id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &id)?;
     let meta_path = inst_dir.join("instance.json");
     let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
         .map_err(io::Error::other)?;
@@ -750,13 +793,14 @@ fn cmd_instances_set_identity(root: &Path, args: &[String]) -> io::Result<()> {
 fn cmd_instances_regenerate_identity(root: &Path, args: &[String]) -> io::Result<()> {
     let id = flag_val(args, "--id")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    validate_safe_id("instance", &id)?;
     if running_instance_id(root).as_deref() == Some(id.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!("cannot regenerate identity of container '{id}' while it is running"),
         ));
     }
-    let inst_dir = root.join("instances").join(&id);
+    let inst_dir = safe_child_dir(&root.join("instances"), "instance", &id)?;
     let meta_path = inst_dir.join("instance.json");
     let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
         .map_err(io::Error::other)?;
@@ -1104,5 +1148,46 @@ fn main() {
     if let Err(e) = res {
         eprintln!("[ERROR] {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_id_blocks_path_traversal_and_absolute_paths() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/data/local/tmp",
+            "foo\0bar",
+            "bad id with spaces",
+        ] {
+            assert!(validate_safe_id("instance", bad).is_err(), "expected reject for {bad:?}");
+        }
+        for good in ["xperia-clean", "xq-fs54_eu.1", "S25_Stock-01"] {
+            assert_eq!(validate_safe_id("instance", good).unwrap(), good);
+        }
+        let parent = Path::new("/tmp/silicavm-test/instances");
+        assert!(safe_child_dir(parent, "instance", "/etc").is_err());
+        assert!(safe_child_dir(parent, "instance", "../images").is_err());
+        assert_eq!(
+            safe_child_dir(parent, "instance", "xperia-eu").unwrap(),
+            parent.join("xperia-eu")
+        );
+    }
+
+    #[test]
+    fn strongbox_mode_validation_accepts_known_modes_only() {
+        assert_eq!(validate_strongbox_mode("host-bridge").unwrap(), "host-bridge");
+        assert_eq!(validate_strongbox_mode("EMU-KEYBOX").unwrap(), "emu-keybox");
+        assert_eq!(validate_strongbox_mode("synthetic").unwrap(), "synthetic");
+        assert!(validate_strongbox_mode("invalid").is_err());
     }
 }

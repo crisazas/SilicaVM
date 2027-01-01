@@ -20,7 +20,7 @@ usage() {
 Usage: $0 --host <host-id> --guest <guest-id> [options]
 
 Options:
-  --component NAME  Build subset: all | docker-image | hw-models | host-mods | vmm (default: all)
+  --component NAME  Build subset: all | docker-image | hw-models | host-mods | vmm | ctl (default: all)
   --clean           Force clean rebuild of cached build artifacts
   --dry-run         Validate manifests and print build plan without executing Docker
   -h, --help        Show this help
@@ -52,7 +52,7 @@ if [[ -z "${HOST_ID}" || -z "${GUEST_ID}" ]]; then
 fi
 
 case "${COMPONENT}" in
-  all|docker-image|hw-models|host-mods|vmm) ;;
+  all|docker-image|hw-models|host-mods|vmm|ctl) ;;
   *) echo "[ERROR] Invalid --component '${COMPONENT}'" >&2; usage; exit 1 ;;
 esac
 

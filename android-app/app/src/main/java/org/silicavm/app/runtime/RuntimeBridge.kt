@@ -2,6 +2,8 @@
 package org.silicavm.app.runtime
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.silicavm.app.BuildConfig
@@ -31,8 +33,15 @@ class RuntimeBridge(
     private suspend fun execSu(command: String): CommandResult = withContext(Dispatchers.IO) {
         try {
             val proc = ProcessBuilder("su", "-c", command).start()
-            val stdout = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val stderr = BufferedReader(InputStreamReader(proc.errorStream)).use { it.readText() }
+            val (stdout, stderr) = coroutineScope {
+                val outDeferred = async {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
+                }
+                val errDeferred = async {
+                    BufferedReader(InputStreamReader(proc.errorStream)).use { it.readText() }
+                }
+                outDeferred.await() to errDeferred.await()
+            }
             val code = proc.waitFor()
             CommandResult(code, stdout.trim(), stderr.trim())
         } catch (e: Exception) {

@@ -314,6 +314,7 @@ fn unpack_boot_img_v34(path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
     }
     let kernel_sz = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
     let ramdisk_sz = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+    let hdr_sz = u32::from_le_bytes(data[20..24].try_into().unwrap()) as usize;
     let hdr_ver = u32::from_le_bytes(data[40..44].try_into().unwrap());
     if hdr_ver < 3 {
         return Err(io::Error::new(
@@ -322,7 +323,7 @@ fn unpack_boot_img_v34(path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
         ));
     }
     let page = 4096usize;
-    let mut off = page;
+    let mut off = hdr_sz.max(page).div_ceil(page) * page;
     let kernel = if kernel_sz > 0 {
         let k = data[off..off + kernel_sz].to_vec();
         off += kernel_sz.div_ceil(page) * page;
@@ -390,6 +391,9 @@ fn build_combined_initrd_bootconfig(
         if !bc.ends_with(b"\n") {
             bc.push(b'\n');
         }
+        // Linux Documentation/admin-guide/bootconfig.rst requires at least 1 NUL
+        // terminator and 4-byte alignment (so pad is 1..=4 NUL bytes).
+        bc.push(0);
         while bc.len() % 4 != 0 {
             bc.push(0);
         }
@@ -402,32 +406,106 @@ fn build_combined_initrd_bootconfig(
     out
 }
 
-/// Compute authentic AVB 2.0 `androidboot.vbmeta.*` command-line parameters from `vbmeta*.img`.
-fn compute_avb_cmdline(parts: &BTreeMap<String, PathBuf>) -> io::Result<String> {
-    let mut total_size: u64 = 0;
-    let mut hasher = Sha256::new();
-    let mut found_any = false;
-
-    for key in ["vbmeta", "vbmeta_system", "vbmeta_vendor"] {
-        let Some(p) = parts.get(key) else {
-            continue;
-        };
-        let data = fs::read(p)?;
-        if data.len() < 256 || &data[0..4] != b"AVB0" {
-            continue;
-        }
-        let auth_sz = u64::from_be_bytes(data[12..20].try_into().unwrap());
-        let aux_sz = u64::from_be_bytes(data[20..28].try_into().unwrap());
-        let vb_sz = (256 + auth_sz + aux_sz).div_ceil(4096) * 4096;
-        let len = (vb_sz as usize).min(data.len());
-        hasher.update(&data[..len]);
-        total_size += len as u64;
-        found_any = true;
+/// Extract exact AVB 2.0 vbmeta struct blob from either a standalone `AVB0` partition
+/// (`vbmeta`, `vbmeta_system`, `vbmeta_vendor`) or a partition with a trailing `AVBf`
+/// footer (`boot`, `init_boot`, `vendor_boot`, `dtbo`, etc.).
+fn extract_vbmeta_blob(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    if len < 256 {
+        return Ok(None);
     }
+    let mut hdr = [0u8; 32];
+    f.read_exact(&mut hdr)?;
+    if &hdr[0..4] == b"AVB0" {
+        let auth_sz = u64::from_be_bytes(hdr[12..20].try_into().unwrap());
+        let aux_sz = u64::from_be_bytes(hdr[20..28].try_into().unwrap());
+        let vbm_sz = 256u64.saturating_add(auth_sz).saturating_add(aux_sz);
+        if vbm_sz > len || vbm_sz > 16 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mut blob = vec![0u8; vbm_sz as usize];
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut blob)?;
+        return Ok(Some(blob));
+    }
+    if len >= 64 {
+        let mut footer = [0u8; 64];
+        f.seek(SeekFrom::End(-64))?;
+        f.read_exact(&mut footer)?;
+        if &footer[0..4] == b"AVBf" {
+            let vbm_off = u64::from_be_bytes(footer[20..28].try_into().unwrap());
+            let vbm_sz = u64::from_be_bytes(footer[28..36].try_into().unwrap());
+            if vbm_sz >= 256
+                && vbm_sz <= 16 * 1024 * 1024
+                && vbm_off.saturating_add(vbm_sz) <= len
+            {
+                let mut blob = vec![0u8; vbm_sz as usize];
+                f.seek(SeekFrom::Start(vbm_off))?;
+                f.read_exact(&mut blob)?;
+                if &blob[0..4] == b"AVB0" {
+                    return Ok(Some(blob));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
 
-    if !found_any {
+/// Compute authentic AVB 2.0 `androidboot.vbmeta.*` command-line parameters matching
+/// `avbtool calculate_vbmeta_digest`: hashes `vbmeta` plus every chained partition
+/// listed by ChainPartitionDescriptor (`tag == 4`) in exact descriptor order.
+fn compute_avb_cmdline(parts: &BTreeMap<String, PathBuf>) -> io::Result<String> {
+    let Some(vbm_path) = parts.get("vbmeta") else {
+        return Ok(String::new());
+    };
+    let Some(vbm) = extract_vbmeta_blob(vbm_path)? else {
+        return Ok(String::new());
+    };
+    if vbm.len() < 112 {
         return Ok(String::new());
     }
+    let auth_sz = u64::from_be_bytes(vbm[12..20].try_into().unwrap()) as usize;
+    // AVB 2.0 header offsets (big-endian): descriptors_offset @ 96, descriptors_size @ 104
+    let desc_off = u64::from_be_bytes(vbm[96..104].try_into().unwrap()) as usize;
+    let desc_sz = u64::from_be_bytes(vbm[104..112].try_into().unwrap()) as usize;
+
+    let mut chains: Vec<String> = Vec::new();
+    let mut pos = 256usize.saturating_add(auth_sz).saturating_add(desc_off);
+    let end = pos.saturating_add(desc_sz).min(vbm.len());
+    while pos + 16 <= end {
+        let tag = u64::from_be_bytes(vbm[pos..pos + 8].try_into().unwrap());
+        let nbytes = u64::from_be_bytes(vbm[pos + 8..pos + 16].try_into().unwrap()) as usize;
+        let body_start = pos + 16;
+        let body_end = body_start.saturating_add(nbytes);
+        if body_end > end {
+            break;
+        }
+        let body = &vbm[body_start..body_end];
+        if tag == 4 && body.len() >= 76 {
+            let plen = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+            if 76 + plen <= body.len() {
+                let pname = String::from_utf8_lossy(&body[76..76 + plen]).to_string();
+                chains.push(pname);
+            }
+        }
+        pos = body_end;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&vbm);
+    let mut total_size: u64 = vbm.len() as u64;
+
+    for pname in chains {
+        let key = pname.strip_suffix("_a").unwrap_or(&pname);
+        if let Some(p) = parts.get(key) {
+            if let Some(blob) = extract_vbmeta_blob(p)? {
+                hasher.update(&blob);
+                total_size += blob.len() as u64;
+            }
+        }
+    }
+
     let digest = hasher
         .finalize()
         .iter()
@@ -814,4 +892,110 @@ pub fn import_firmware_archive(images_root: &Path, opts: ImportOptions) -> io::R
         let _ = fs::remove_dir_all(&img_dir);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_partition_name_handles_sony_xq_fs54_and_samsung_odin() {
+        assert_eq!(
+            canonical_partition_name("super_X-FLASH-ALL-B083.sin").as_deref(),
+            Some("super")
+        );
+        assert_eq!(
+            canonical_partition_name("vbmeta_system_X-FLASH-ALL-B083.sin").as_deref(),
+            Some("vbmeta_system")
+        );
+        assert_eq!(
+            canonical_partition_name("boot_X-FLASH-ALL-B083.sin").as_deref(),
+            Some("boot")
+        );
+        assert_eq!(
+            canonical_partition_name("NON-HLOS.bin.lz4").as_deref(),
+            Some("modem")
+        );
+        assert_eq!(
+            canonical_partition_name("Elabel_S20001175_20250414092419_XQ-FS54_ROW_row_X-FLASH-LTALABEL-B083.sin"),
+            None
+        );
+    }
+
+    #[test]
+    fn bootconfig_trailer_always_includes_nul_and_valid_checksum() {
+        // Test both 4-byte-aligned and non-aligned inputs so >= 1 NUL is always appended
+        for raw in [b"a=1\n".as_slice(), b"ab=1\n".as_slice(), b"abc=1".as_slice()] {
+            let img = build_combined_initrd_bootconfig(b"VEND", b"INIT", raw);
+            assert!(img.ends_with(b"#BOOTCONFIG\n"));
+            let footer_start = img.len() - 20; // size(4) + csum(4) + magic(12)
+            let bc_len = u32::from_le_bytes(img[footer_start..footer_start + 4].try_into().unwrap()) as usize;
+            let bc_csum = u32::from_le_bytes(img[footer_start + 4..footer_start + 8].try_into().unwrap());
+            assert_eq!(bc_len % 4, 0);
+            let bc_slice = &img[footer_start - bc_len..footer_start];
+            assert_eq!(*bc_slice.last().unwrap(), 0, "bootconfig must end with NUL");
+            let actual_csum: u32 = bc_slice.iter().fold(0u32, |a, &b| a.wrapping_add(b as u32));
+            assert_eq!(actual_csum, bc_csum);
+        }
+    }
+
+    #[test]
+    fn compute_avb_cmdline_hashes_vbmeta_and_chained_avbf_footer() {
+        let tmp = std::env::temp_dir().join(format!("silicavm-avb-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Build a minimal AVB0 vbmeta with 1 ChainPartitionDescriptor (tag=4) pointing to "boot"
+        let pname = b"boot";
+        let mut desc_body = vec![0u8; 76 + pname.len()];
+        desc_body[4..8].copy_from_slice(&(pname.len() as u32).to_be_bytes());
+        desc_body[76..].copy_from_slice(pname);
+        while desc_body.len() % 8 != 0 {
+            desc_body.push(0);
+        }
+        let mut aux = Vec::new();
+        aux.extend_from_slice(&4u64.to_be_bytes()); // tag = 4 (ChainPartitionDescriptor)
+        aux.extend_from_slice(&(desc_body.len() as u64).to_be_bytes());
+        aux.extend_from_slice(&desc_body);
+
+        let mut vbm = vec![0u8; 256];
+        vbm[0..4].copy_from_slice(b"AVB0");
+        vbm[12..20].copy_from_slice(&0u64.to_be_bytes()); // auth_sz = 0
+        vbm[20..28].copy_from_slice(&(aux.len() as u64).to_be_bytes());
+        vbm[96..104].copy_from_slice(&0u64.to_be_bytes()); // desc_off = 0
+        vbm[104..112].copy_from_slice(&(aux.len() as u64).to_be_bytes());
+        vbm.extend_from_slice(&aux);
+
+        // Build a synthetic boot.img with an AVB0 struct at offset 512 and an AVBf footer at EOF
+        let mut boot_vbm = vec![0u8; 256];
+        boot_vbm[0..4].copy_from_slice(b"AVB0");
+        let mut boot_img = vec![0x11u8; 512];
+        let vbm_off = boot_img.len() as u64;
+        boot_img.extend_from_slice(&boot_vbm);
+        let mut footer = vec![0u8; 64];
+        footer[0..4].copy_from_slice(b"AVBf");
+        footer[20..28].copy_from_slice(&vbm_off.to_be_bytes());
+        footer[28..36].copy_from_slice(&(boot_vbm.len() as u64).to_be_bytes());
+        boot_img.extend_from_slice(&footer);
+
+        let vbm_path = tmp.join("vbmeta.img");
+        let boot_path = tmp.join("boot.img");
+        fs::write(&vbm_path, &vbm).unwrap();
+        fs::write(&boot_path, &boot_img).unwrap();
+
+        let mut parts = BTreeMap::new();
+        parts.insert("vbmeta".to_string(), vbm_path);
+        parts.insert("boot".to_string(), boot_path);
+
+        let cmdline = compute_avb_cmdline(&parts).unwrap();
+        let expected_size = vbm.len() + boot_vbm.len();
+        let mut h = Sha256::new();
+        h.update(&vbm);
+        h.update(&boot_vbm);
+        let expected_digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        assert!(cmdline.contains(&format!("androidboot.vbmeta.size={expected_size}")));
+        assert!(cmdline.contains(&format!("androidboot.vbmeta.digest={expected_digest}")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

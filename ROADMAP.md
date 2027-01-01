@@ -51,18 +51,18 @@ This roadmap tracks the incremental milestones to bring up an **untouched stock 
 ---
 
 ## Phase 3 — Peripherals, TrustZone & Pluggable StrongBox
-- [ ] Bridge Wi-Fi, Bluetooth HCI, battery/fuel-gauge, and Qualcomm SSC sensors through emulated native hardware interfaces (no `virtio-net`/`virtio-input` visible to guest).
+- [x] Bridge native Wi-Fi (`qca_cld3_peach_v2.ko` over TAP/NAT), HAL-free `libagm`/AudioReach audio, CS40L26A haptics, power/volume keys, and live `AF_QIPCRTR` SSC sensors through emulated native hardware interfaces (no `virtio-net`/`virtio-input` visible to guest; Bluetooth scan/pairing bridge parked for a later phase).
 - [x] Implement `hw-models/crates/qcom-sm8750/` `QSEE/MINK/KeyMint` TrustZone transport (`qsee_smc.rs`, `mink_qtee.rs`, `keymint_ta.rs`) with live Gunyah SMC-to-MMIO trampoline keeping UFS ROM 100% untouched.
-- [x] Implement **StrongBox Mode A** (`strongbox-emu` with runtime local keybox + per-instance synthetic hardware identity).
-- [ ] Prototype **StrongBox Mode B** (`strongbox-host-bridge`) leveraging the locked-bootloader S25 host's genuine hardware StrongBox when host and guest builds match.
-- [x] Implement automated stealth & integrity audit suite (`scripts/audit-stealth.sh` + `runtime.sh stealth-audit`): verified `0` forbidden DTB markers, AVB 2.0 Success, Verified Boot Green, SELinux Enforcing, native UFSHCI 4.0, Adreno 830 (`EXEC ERR=0`), UBWC v5.0 scanout, and zero-`virtio` Atmel maXTouch on live Galaxy S25 hardware.
+- [x] Implement **StrongBox Mode A** (`emu-keybox` with private per-container `chmod 600` `keybox.xml` + per-instance synthetic hardware identity — live-verified 3/3 Play Integrity `BASIC` + `DEVICE` + `STRONG` on unmodified stock Xperia 1 VII Android 17).
+- [x] Implement **StrongBox Mode B** (`host-bridge` over `SVSB` v2 pass-through to the physical host `IKeyMintDevice` TEE/StrongBox with zero private keys leaving hardware; verified `MEETS_BASIC_INTEGRITY` cross-OEM and ready for same-OEM `DEVICE`/`STRONG`).
+- [x] Implement automated stealth & integrity audit suite (`scripts/audit-stealth.sh` + `runtime.sh stealth-audit`): verified `0` forbidden DTB markers, AVB 2.0 Success, Verified Boot Green, SELinux Enforcing, native UFSHCI 4.0, Adreno 830, UBWC v5.0 scanout, and zero-`virtio` Atmel maXTouch on live Galaxy S25 hardware.
 
 **Exit Criteria**: Stock S25 guest passes all stealth audits and integrity checks with zero root/Magisk/modules inside the guest.
 
 ---
 
 ## Phase 4 — On-Device Material 3 Expressive App & Multi-Host Expansion
-- [ ] Build **`android-app/`** (Kotlin + Jetpack Compose + **Material 3 Expressive**): VM profile gallery, pre-flight KernelSU/Gunyah/hugepage/thermal diagnostics, 1-tap launch/restart/safe-return controls, and stealth audit viewer.
+- [x] Build **`android-app/`** (Kotlin + Jetpack Compose + **Material 3 Expressive**): on-device firmware importer, multi-container SilicaCoW manager, per-container hardware identity & Play Integrity attestation configurator, pre-flight KernelSU/Gunyah/hugepage/thermal diagnostics, 1-tap launch/safe-return controls, and stealth audit viewer.
 - [ ] Add verified `host.toml` support for **Galaxy S25 Ultra (`samsung-s25-ultra-pa3q`)** over the shared `sm8750` host stack.
 - [ ] Add **KVM backend** (`vmm/backends/kvm/`) and `hosts/socs/s5e8835/` for **Galaxy Tab S10 Lite** (`Exynos 1380` with unlocked custom RKP-free kernel) + `mali-jm-proxy` for Mali-G68 MP5.
 

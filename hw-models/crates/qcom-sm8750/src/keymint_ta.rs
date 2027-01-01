@@ -559,6 +559,8 @@ pub struct KeyMintConfig {
     pub host_strongbox_sock: Option<String>,
 }
 
+const DEFAULT_BOOT_PATCHLEVEL: u32 = 20261105;
+
 impl Default for KeyMintConfig {
     fn default() -> Self {
         let default_hash = sha256(b"silicavm-verified-boot-green-vbmeta-v1");
@@ -566,8 +568,8 @@ impl Default for KeyMintConfig {
             container_seed: sha256(b"silicavm-default-container-seed-v1"),
             os_version: 170000,
             os_patchlevel: 202611,
-            vendor_patchlevel: 20261105,
-            boot_patchlevel: 20261105,
+            vendor_patchlevel: DEFAULT_BOOT_PATCHLEVEL,
+            boot_patchlevel: DEFAULT_BOOT_PATCHLEVEL,
             device_locked: true,
             verified_boot_state: 0,
             verified_boot_key: default_hash,
@@ -761,7 +763,10 @@ impl Sm8750KeyMintTa {
             &cfg.container_seed,
             b"session-prng",
         );
+        let mut os_ent = [0u8; 8];
+        let _ = read_os_urandom(&mut os_ent);
         let prng_state = u64::from_le_bytes(prng_bytes[0..8].try_into().unwrap())
+            ^ u64::from_le_bytes(os_ent)
             ^ 0x511c_a830_2026_1101;
 
         let mut ta = Self {
@@ -844,6 +849,11 @@ impl Sm8750KeyMintTa {
     }
 
     fn fill_random(&mut self, dst: &mut [u8]) {
+        // Always prefer OS CSPRNG (/dev/urandom) so AES-256-GCM wrapping nonces and
+        // asymmetric keys never repeat across VM reboots.
+        if read_os_urandom(dst) {
+            return;
+        }
         for chunk in dst.chunks_mut(8) {
             let v = self.next_u64().to_le_bytes();
             chunk.copy_from_slice(&v[..chunk.len()]);
@@ -1625,7 +1635,7 @@ impl Sm8750KeyMintTa {
                             // Some Qualcomm HALs pass 8-digit YYYYMMDD in CMD_KM_CONFIGURE.
                             if raw > 999_999 {
                                 self.os_patchlevel = raw / 100;
-                                if self.boot_patchlevel == 20261105 {
+                                if self.boot_patchlevel == DEFAULT_BOOT_PATCHLEVEL {
                                     self.boot_patchlevel = raw;
                                 }
                             } else if raw > 0 {
@@ -2277,18 +2287,21 @@ impl Sm8750KeyMintTa {
 
             CMD_KEYMINT_CONVERT_STORAGE_KEY => {
                 let req_map = cbor_decode_map(body);
-                let mut seed = [0x33u8; 32];
+                let mut seed: Option<[u8; 32]> = None;
                 for (k, v) in &req_map {
                     if *k == CBOR_KEY_KEY_BLOB {
                         if let CborVal::Bytes(b) = v {
                             if let Some((KeyMaterial::Symmetric(raw), _, _)) =
                                 self.extract_key_from_blob(b)
                             {
-                                seed = raw;
+                                seed = Some(raw);
                             }
                         }
                     }
                 }
+                let Some(seed) = seed else {
+                    return Self::frame_cbor_rsp(-33, &[]); // KM_ERROR_INVALID_KEY_BLOB
+                };
                 let mut eph = Vec::with_capacity(64);
                 eph.extend_from_slice(&hmac_sha256(&seed, b"silicavm-ice-ephemeral-0"));
                 eph.extend_from_slice(&hmac_sha256(&seed, b"silicavm-ice-ephemeral-1"));
@@ -2323,6 +2336,17 @@ impl Sm8750KeyMintTa {
             _ => Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![]))),
         }
     }
+}
+
+fn read_os_urandom(dst: &mut [u8]) -> bool {
+    use std::io::Read;
+    if dst.is_empty() {
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open("/dev/urandom") else {
+        return false;
+    };
+    f.read_exact(dst).is_ok()
 }
 
 fn load_ca_chain_from_pem(
@@ -2891,5 +2915,26 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn keymint_uses_os_entropy_for_nonces_and_rejects_invalid_storage_key_blob() {
+        let cfg = KeyMintConfig::default();
+        let mut ta1 = Sm8750KeyMintTa::from_config(cfg.clone());
+        let mut ta2 = Sm8750KeyMintTa::from_config(cfg);
+
+        // Two separate boots with the same container_seed must NOT reuse wrapping nonces
+        let blob1 = ta1.build_key_blob(&[], &[0x42u8; 32], 0);
+        let blob2 = ta2.build_key_blob(&[], &[0x42u8; 32], 0);
+        assert_ne!(blob1, blob2, "wrapping nonces must use fresh OS CSPRNG entropy");
+
+        // CMD_KEYMINT_CONVERT_STORAGE_KEY must fail closed on missing/corrupt blob
+        let mut bad_req = CMD_KEYMINT_CONVERT_STORAGE_KEY.to_le_bytes().to_vec();
+        bad_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![(
+            CBOR_KEY_KEY_BLOB,
+            CborVal::Bytes(b"not-a-valid-keyblob".to_vec()),
+        )])));
+        let rsp = ta1.handle_command(&bad_req);
+        assert_eq!(i32::from_le_bytes(rsp[0..4].try_into().unwrap()), -33);
     }
 }

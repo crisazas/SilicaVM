@@ -117,6 +117,25 @@ private fun formatBytes(bytes: Long): String {
     }
 }
 
+private fun queryDisplayName(context: Context, uri: Uri): String? {
+    return try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) cursor.getString(idx) else null
+            } else null
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
 private fun resolveDocumentUriToPath(context: Context, uri: Uri): String? {
     if (uri.scheme == "file") return uri.path
     return try {
@@ -136,14 +155,41 @@ private fun resolveDocumentUriToPath(context: Context, uri: Uri): String? {
                     } else null
                 }
                 "com.android.providers.downloads.documents" -> {
-                    if (docId.startsWith("raw:")) docId.removePrefix("raw:")
-                    else if (docId.startsWith("msf:")) null
-                    else null
+                    if (docId.startsWith("raw:")) {
+                        docId.removePrefix("raw:")
+                    } else {
+                        // Android 10+ / One UI uses msf:<mediaStoreId> or numeric download IDs.
+                        // Resolve via DISPLAY_NAME under /storage/emulated/0/Download(s) or MediaStore.
+                        val displayName = queryDisplayName(context, uri)?.let { File(it).name }
+                        if (!displayName.isNullOrBlank()) {
+                            listOf(
+                                "/storage/emulated/0/Download/$displayName",
+                                "/storage/emulated/0/Downloads/$displayName",
+                                "/storage/emulated/0/$displayName",
+                            ).firstOrNull { File(it).exists() }
+                                ?: "/storage/emulated/0/Download/$displayName"
+                        } else null
+                    }
                 }
-                else -> null
+                else -> {
+                    val displayName = queryDisplayName(context, uri)?.let { File(it).name }
+                    if (!displayName.isNullOrBlank()) {
+                        listOf(
+                            "/storage/emulated/0/Download/$displayName",
+                            "/storage/emulated/0/Downloads/$displayName",
+                            "/storage/emulated/0/$displayName",
+                        ).firstOrNull { File(it).exists() }
+                    } else null
+                }
             }
         } else {
-            null
+            val displayName = queryDisplayName(context, uri)?.let { File(it).name }
+            if (!displayName.isNullOrBlank()) {
+                listOf(
+                    "/storage/emulated/0/Download/$displayName",
+                    "/storage/emulated/0/Downloads/$displayName",
+                ).firstOrNull { File(it).exists() }
+            } else null
         }
     } catch (_: Exception) {
         null

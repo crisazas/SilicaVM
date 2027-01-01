@@ -28,7 +28,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Auto-detect JDK 21 (compatible with AGP 8.9.1)
+# Auto-detect JDK 21 (required by AGP 9.x / Kotlin 2.x)
 if [[ -z "${JAVA_HOME:-}" && -d /usr/lib/jvm/java-21-openjdk-amd64 ]]; then
   export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
 fi

@@ -1508,6 +1508,10 @@ pub fn cmd_strongbox_probe(backend: BridgeBackend, json: bool) -> io::Result<()>
 }
 
 fn handle_client(mut conn: UnixStream, disp: &BridgeDispatcher<'_>) {
+    let io_timeout = Some(std::time::Duration::from_secs(10));
+    let _ = conn.set_read_timeout(io_timeout);
+    let _ = conn.set_write_timeout(io_timeout);
+
     let mut prefix = [0u8; 8];
     if conn.read_exact(&mut prefix).is_err() {
         return;
@@ -1662,7 +1666,15 @@ pub fn cmd_strongbox_bridge(socket_path: &Path, backend: BridgeBackend) -> io::R
     if let Some(parent) = socket_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let listener = UnixListener::bind(socket_path)?;
+    // Create socket with umask(0o077) so it is never momentarily world-accessible
+    #[cfg(unix)]
+    let prev_umask = unsafe { libc::umask(0o077) };
+    let bind_res = UnixListener::bind(socket_path);
+    #[cfg(unix)]
+    unsafe {
+        libc::umask(prev_umask);
+    }
+    let listener = bind_res?;
     // Restrict socket to owner (root) so untrusted apps cannot mint attested keys
     #[cfg(unix)]
     {

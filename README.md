@@ -55,9 +55,11 @@ SilicaVM/
 ├── ARCHITECTURE.md          # Full architectural specification & interfaces
 ├── ROADMAP.md               # Phased milestones (Phase 0 -> Phase 5)
 ├── VERSIONS.env             # Pinned upstream commits & Docker/DDK digests
+├── android-app/             # On-device Material 3 Expressive Android companion app (Kotlin/Compose)
 ├── docker/                  # Reproducible containerized toolchains
 ├── vmm/                     # crosvm backend integration, stealth FDT, upstream patches
 ├── hw-models/               # Reusable Rust hardware models (SoC, GPU proxy, TrustZone/StrongBox)
+├── tools/                   # Native on-device CLI (`silicavm-ctl`: SilicaCoW, firmware importer, StrongBox bridge)
 ├── hosts/                   # Physical host SoC stacks + per-device host.toml manifests
 ├── guests/                  # Emulated SoC topologies + per-device profile.toml & firmware.lock
 ├── scripts/                 # Unified build, stage, run, manifest validation & stealth audit CLIs

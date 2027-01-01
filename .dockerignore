@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# docker/vmm.Dockerfile downloads pinned toolchains and copies nothing from the
+# build context; exclude the entire working tree so multi-GB local OEM firmware
+# archives, out/, and .git/ are never sent to the Docker daemon.
+*
+!docker/vmm.Dockerfile

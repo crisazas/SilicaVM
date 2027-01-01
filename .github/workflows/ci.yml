@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-only
+name: SilicaVM CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate manifests & shell/Python syntax
+        run: |
+          ./scripts/validate-manifests.py
+          ./scripts/build.sh --host samsung-s25-pa1q --guest sony-xperia-1-vii-stock --dry-run
+          ./scripts/build.sh --host samsung-s25-pa1q --guest samsung-s25-stock --dry-run
+          for f in scripts/*.sh hosts/socs/*/runtime.sh hosts/socs/*/*.sh vmm/*.sh; do
+            [ -f "$f" ] && bash -n "$f"
+          done
+          python3 -m py_compile scripts/*.py
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test hw-models workspace
+        run: cargo test --manifest-path hw-models/Cargo.toml --workspace
+
+      - name: Test silicavm-ctl
+        run: cargo test --manifest-path tools/silicavm-ctl/Cargo.toml

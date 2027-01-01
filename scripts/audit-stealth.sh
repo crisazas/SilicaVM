@@ -101,7 +101,7 @@ if [[ -n "${LOCAL_DTB}" ]]; then
     echo "[ERROR] Local DTB not found: ${LOCAL_DTB}" >&2
     exit 1
   fi
-  LOCAL_DTB_HITS="$(strings "${LOCAL_DTB}" | grep -i -E 'virtio|qemu|crosvm|droidvm' | wc -l | tr -d ' ')"
+  LOCAL_DTB_HITS="$({ strings "${LOCAL_DTB}" | grep -i -E -c 'virtio|qemu|crosvm|droidvm' || true; } | tr -d ' ')"
   if [[ "${JSON_OUT}" -eq 0 ]]; then
     echo "==> [2/3] Local DTB scan (${LOCAL_DTB}): forbidden_hits=${LOCAL_DTB_HITS}"
   fi

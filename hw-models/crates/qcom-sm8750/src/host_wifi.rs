@@ -333,12 +333,12 @@ impl HostWifiInner {
         let sock = UnixDatagram::bind(WPA_CLIENT_SOCK)
             .map_err(|e| format!("bind {WPA_CLIENT_SOCK} failed: {e}"))?;
         // Host wpa_supplicant runs as uid=1010 (wifi), whereas crosvm runs as root (uid=0).
-        // Make our client datagram socket world-writable and wifi-owned so wpa_supplicant
-        // can sendto() replies back without EACCES.
+        // Transfer ownership to wifi:wifi and restrict mode to 0o660 so wpa_supplicant can
+        // sendto() replies back without leaving the datagram socket world-writable.
         if let Ok(c_path) = CString::new(WPA_CLIENT_SOCK) {
             unsafe {
-                libc::chmod(c_path.as_ptr(), 0o666);
                 libc::chown(c_path.as_ptr(), 1010, 1010);
+                libc::chmod(c_path.as_ptr(), 0o660);
             }
         }
         sock.set_read_timeout(Some(Duration::from_secs(3)))

@@ -112,7 +112,11 @@ class GitHubUpdater {
                 ?: return@withContext Result.failure(IllegalStateException("No APK asset attached"))
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val outFile = File(updatesDir, info.apkAssetName ?: "silicavm-update.apk")
+            val safeName = sanitizeApkName(info.apkAssetName)
+            val outFile = File(updatesDir, safeName)
+            if (!outFile.canonicalPath.startsWith(updatesDir.canonicalPath + File.separator)) {
+                return@withContext Result.failure(SecurityException("Invalid APK asset filename"))
+            }
             if (outFile.exists()) outFile.delete()
 
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -149,20 +153,33 @@ class GitHubUpdater {
             }
             onProgress(100)
 
-            // Verify SHA-256 if a checksum asset was attached to the GitHub Release
-            if (!info.sha256AssetUrl.isNullOrBlank()) {
-                onVerifying()
-                val shaResp = httpGetString(info.sha256AssetUrl)
-                if (shaResp.first == 200) {
-                    val expected = extractExpectedSha256(shaResp.second, info.apkAssetName)
-                    if (expected != null) {
-                        val actual = sha256File(outFile)
-                        if (!actual.equals(expected, ignoreCase = true)) {
-                            outFile.delete()
-                            return@withContext Result.failure(SecurityException("SHA-256 mismatch"))
-                        }
-                    }
-                }
+            // Fail-closed SHA-256 verification: require a valid checksum asset from the release
+            val shaUrl = info.sha256AssetUrl
+            if (shaUrl.isNullOrBlank()) {
+                outFile.delete()
+                return@withContext Result.failure(
+                    SecurityException("Release is missing required SHA-256 checksum asset")
+                )
+            }
+            onVerifying()
+            val shaResp = httpGetString(shaUrl)
+            if (shaResp.first !in 200..299) {
+                outFile.delete()
+                return@withContext Result.failure(
+                    SecurityException("Failed to fetch SHA-256 checksum (HTTP ${shaResp.first})")
+                )
+            }
+            val expected = extractExpectedSha256(shaResp.second, safeName)
+            if (expected == null) {
+                outFile.delete()
+                return@withContext Result.failure(
+                    SecurityException("Could not parse valid SHA-256 digest from release checksum asset")
+                )
+            }
+            val actual = sha256File(outFile)
+            if (!actual.equals(expected, ignoreCase = true)) {
+                outFile.delete()
+                return@withContext Result.failure(SecurityException("SHA-256 mismatch"))
             }
 
             Result.success(outFile)
@@ -199,6 +216,16 @@ class GitHubUpdater {
             code to body
         } finally {
             conn.disconnect()
+        }
+    }
+
+    private fun sanitizeApkName(raw: String?): String {
+        val base = raw?.trim()?.let { File(it).name } ?: ""
+        val cleaned = base.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == ".." || !cleaned.endsWith(".apk", ignoreCase = true)) {
+            "silicavm-update.apk"
+        } else {
+            cleaned
         }
     }
 

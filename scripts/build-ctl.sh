@@ -14,8 +14,10 @@ mkdir -p "${ROOT_DIR}/out/vmm" "${ROOT_DIR}/out/cargo-home" "${ROOT_DIR}/out/ctl
 
 echo "==> Building silicavm-ctl for aarch64-linux-android inside ${DOCKER_BUILDER_IMAGE}..."
 docker run --rm \
+  -u "$(id -u):$(id -g)" \
   -v "${ROOT_DIR}:/workspace" \
-  -v "${ROOT_DIR}/out/cargo-home:/root/.cargo" \
+  -e RUSTUP_HOME=/opt/rustup \
+  -e CARGO_HOME=/workspace/out/cargo-home \
   -e CARGO_TARGET_DIR=/workspace/out/ctl-target \
   -e CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang \
   -e CC_aarch64_linux_android=/opt/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang \
