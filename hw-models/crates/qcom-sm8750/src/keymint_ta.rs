@@ -24,14 +24,16 @@
 use std::collections::BTreeMap;
 
 use security::keybox::{KeyboxAlgorithm, ParsedKeybox};
-use security::strongbox::{AttestationRequest, HostBridgeStrongBox, RootOfTrust};
+use security::strongbox::{
+    AttestationRequest, HostBridgeStrongBox, HostKeyGenRequest, HostSignRequest, RootOfTrust,
+};
 
 use crate::keymint_crypto::{
     build_fallback_ec_ca, build_fallback_rsa_ca, build_key_attestation_description_der,
-    build_x509_v3_cert, der_cn_dn, extract_x509_subject_der, hkdf_sha256_32, hmac_sha256,
-    p256_ecdsa_sign_digest, p256_ecdsa_verify_digest, p256_public_from_private,
-    p256_scalar_from_seed, parse_der_private_key, parse_pem_private_key, pem_to_der,
-    sha384, sha512, AttestationExtensionParams, PublicKey, RsaKeyPair, SigningKey,
+    build_x509_v3_cert, der_cn_dn, extract_x509_spki_der, extract_x509_subject_der, hkdf_sha256_32,
+    hmac_sha256, p256_ecdsa_sign_digest, p256_ecdsa_verify_digest, p256_public_from_private,
+    p256_scalar_from_seed, parse_der_private_key, parse_pem_private_key, pem_to_der, sha384,
+    sha512, AttestationExtensionParams, PublicKey, RsaKeyPair, SigningKey,
 };
 pub(crate) use crate::keymint_crypto::sha256;
 
@@ -99,6 +101,9 @@ const CBOR_KEY_ISSUER_SUBJECT: u64 = 0x36;
 const KEY_BLOB_MAGIC_KMKD: u64 = 0x4b4d_4b44; // "KMKD"
 const KEY_BLOB_FLAGS_RAW: u64 = 1;
 const KEY_BLOB_FLAGS_GCM_WRAPPED: u64 = 2;
+/// Inner GCM-plaintext marker for host-bridged hardware keys so the outer KMKD
+/// CBOR envelope stays 100% identical to stock `KEY_BLOB_FLAGS_GCM_WRAPPED` (`flags=2`).
+const HOST_BRIDGED_INNER_MAGIC: &[u8; 8] = b"SVHB_V2\0";
 
 // Android Keymaster / KeyMint tag constants
 const KM_TAG_PURPOSE: u32 = 0x2000_0001;
@@ -682,6 +687,10 @@ enum KeyMaterial {
     Symmetric([u8; 32]),
     EcP256([u8; 32]),
     Rsa(Box<RsaKeyPair>),
+    HostBridged {
+        host_blob: Vec<u8>,
+        spki_der: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -716,6 +725,8 @@ pub struct Sm8750KeyMintTa {
     ops: BTreeMap<u64, ActiveOperation>,
     ec_ca: Option<LoadedCaChain>,
     rsa_ca: Option<LoadedCaChain>,
+    keybox_loaded_ec: bool,
+    keybox_loaded_rsa: bool,
     fallback_seed: [u8; 32],
     host_strongbox_sock: Option<String>,
 }
@@ -770,6 +781,8 @@ impl Sm8750KeyMintTa {
             ops: BTreeMap::new(),
             ec_ca: None,
             rsa_ca: None,
+            keybox_loaded_ec: false,
+            keybox_loaded_rsa: false,
             fallback_seed: cfg.container_seed,
             host_strongbox_sock: cfg.host_strongbox_sock,
         };
@@ -789,6 +802,7 @@ impl Sm8750KeyMintTa {
                 &entry.certificate_chain_pem,
             ) {
                 self.ec_ca = Some(chain);
+                self.keybox_loaded_ec = true;
             }
         }
         if let Some(entry) = parsed.entry_for(KeyboxAlgorithm::Rsa) {
@@ -797,6 +811,7 @@ impl Sm8750KeyMintTa {
                 &entry.certificate_chain_pem,
             ) {
                 self.rsa_ca = Some(chain);
+                self.keybox_loaded_rsa = true;
             }
         }
         if self.ec_ca.is_none() && self.rsa_ca.is_none() {
@@ -806,11 +821,11 @@ impl Sm8750KeyMintTa {
     }
 
     pub fn has_keybox_ec(&self) -> bool {
-        self.ec_ca.is_some()
+        self.keybox_loaded_ec
     }
 
     pub fn has_keybox_rsa(&self) -> bool {
-        self.rsa_ca.is_some()
+        self.keybox_loaded_rsa
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -878,6 +893,21 @@ impl Sm8750KeyMintTa {
         raw_key: &[u8],
         origin: u64,
     ) -> Vec<u8> {
+        self.build_key_blob_with_flags(
+            requested_params,
+            raw_key,
+            origin,
+            KEY_BLOB_FLAGS_GCM_WRAPPED,
+        )
+    }
+
+    fn build_key_blob_with_flags(
+        &mut self,
+        requested_params: &[(u64, CborVal)],
+        raw_key: &[u8],
+        origin: u64,
+        flags: u64,
+    ) -> Vec<u8> {
         let mut tee_params: Vec<(u64, CborVal)> = Vec::new();
         for (k, v) in requested_params {
             // `KeymasterSerialize::parseKeyParam` accepts tag types 1..=7 and 0xA,
@@ -942,10 +972,148 @@ impl Sm8750KeyMintTa {
         cbor_to_bytes(&CborVal::Array(vec![
             CborVal::Uint(KEY_BLOB_MAGIC_KMKD),
             CborVal::Uint(3),
-            CborVal::Uint(KEY_BLOB_FLAGS_GCM_WRAPPED),
+            CborVal::Uint(flags),
             CborVal::Bytes(chars_cbor),
             CborVal::Bytes(payload),
         ]))
+    }
+
+    fn make_host_bridge(&self) -> Option<HostBridgeStrongBox> {
+        let sock_path = self.host_strongbox_sock.as_ref()?;
+        let rot = RootOfTrust::locked_green(
+            self.os_version,
+            self.os_patchlevel,
+            self.verified_boot_hash,
+        );
+        Some(HostBridgeStrongBox::new(rot, sock_path.clone()))
+    }
+
+    /// Attempt to delegate an attested asymmetric key generation to the physical host
+    /// KeyMint/StrongBox over SVSB v2 so the private key stays in host hardware and
+    /// signatures cryptographically match the returned Google-rooted certificate chain.
+    fn try_host_bridge_generate_key(
+        &mut self,
+        req_map: &[(u64, CborVal)],
+        algorithm: u32,
+        key_size: u32,
+    ) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+        let has_local_kb = match algorithm {
+            KM_ALGORITHM_RSA => self.keybox_loaded_rsa,
+            _ => self.keybox_loaded_ec,
+        };
+        if has_local_kb {
+            return None;
+        }
+        let bridge = self.make_host_bridge()?;
+
+        let mut purposes = Vec::new();
+        let mut digests = Vec::new();
+        let mut paddings = Vec::new();
+        let mut ec_curve = if algorithm == KM_ALGORITHM_EC {
+            Some(KM_EC_CURVE_P_256)
+        } else {
+            None
+        };
+        let mut no_auth_required = false;
+        let mut creation_datetime = None;
+        let mut challenge: Option<Vec<u8>> = None;
+        let mut app_id: Option<Vec<u8>> = None;
+        let mut has_app_attest_key = false;
+
+        for (k, v) in req_map {
+            match (*k, v) {
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_PURPOSE) => purposes.push(*u as u32),
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_DIGEST) => digests.push(*u as u32),
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_PADDING) => paddings.push(*u as u32),
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_EC_CURVE) => {
+                    ec_curve = Some(*u as u32)
+                }
+                (t, _) if t == u64::from(KM_TAG_NO_AUTH_REQUIRED) => no_auth_required = true,
+                (t, CborVal::Uint(u)) if t == u64::from(KM_TAG_CREATION_DATETIME) => {
+                    creation_datetime = Some(*u)
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_CHALLENGE) => {
+                    challenge = Some(b.clone())
+                }
+                (t, CborVal::Bytes(b)) if t == u64::from(KM_TAG_ATTESTATION_APPLICATION_ID) => {
+                    app_id = Some(b.clone())
+                }
+                (CBOR_KEY_ATTEST_KEY_MAP, CborVal::Map(ak_map)) => {
+                    for (ak, av) in ak_map {
+                        if *ak == CBOR_KEY_KEY_BLOB {
+                            if let CborVal::Bytes(b) = av {
+                                if !b.is_empty() {
+                                    has_app_attest_key = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Only bridge attested keys without caller-provided ATTEST_KEY (and not ATTEST_KEY generation)
+        if has_app_attest_key || purposes.contains(&KM_PURPOSE_ATTEST_KEY) {
+            return None;
+        }
+        let challenge_bytes = challenge?;
+        if challenge_bytes.is_empty() {
+            return None;
+        }
+
+        let req = HostKeyGenRequest {
+            algorithm,
+            key_size,
+            ec_curve,
+            purposes,
+            digests,
+            paddings,
+            challenge: challenge_bytes,
+            app_id: app_id.unwrap_or_default(),
+            no_auth_required,
+            creation_datetime_ms: creation_datetime,
+        };
+
+        match bridge.generate_attested_key(&req) {
+            Ok(resp) if !resp.key_blob.is_empty() && !resp.cert_chain_der.is_empty() => {
+                let spki_der = resp
+                    .cert_chain_der
+                    .first()
+                    .and_then(|leaf| extract_x509_spki_der(leaf).ok())
+                    .unwrap_or_default();
+                let mut packed = Vec::with_capacity(
+                    HOST_BRIDGED_INNER_MAGIC.len() + 8 + resp.key_blob.len() + spki_der.len(),
+                );
+                packed.extend_from_slice(HOST_BRIDGED_INNER_MAGIC);
+                packed.extend_from_slice(&(resp.key_blob.len() as u32).to_le_bytes());
+                packed.extend_from_slice(&resp.key_blob);
+                packed.extend_from_slice(&(spki_der.len() as u32).to_le_bytes());
+                packed.extend_from_slice(&spki_der);
+                let wrapped_blob = self.build_key_blob(
+                    req_map,
+                    &packed,
+                    0, // KM_ORIGIN_GENERATED
+                );
+                eprintln!(
+                    "[keymint] host-bridge SVSB v2 attested key generated (alg={}, sec_level={}, certs={}, blob={}B, spki={}B)",
+                    algorithm,
+                    resp.security_level,
+                    resp.cert_chain_der.len(),
+                    resp.key_blob.len(),
+                    spki_der.len()
+                );
+                Some((wrapped_blob, resp.cert_chain_der))
+            }
+            Ok(_) => {
+                eprintln!("[keymint] host-bridge returned empty key blob or cert chain; falling back");
+                None
+            }
+            Err(e) => {
+                eprintln!("[keymint] host-bridge generate_attested_key failed ({e}); falling back");
+                None
+            }
+        }
     }
 
     fn extract_key_from_blob(&self, blob: &[u8]) -> Option<(KeyMaterial, u32, Vec<u8>)> {
@@ -996,6 +1164,27 @@ impl Sm8750KeyMintTa {
             }
         }
 
+        if raw_bytes.starts_with(HOST_BRIDGED_INNER_MAGIC) {
+            let body = &raw_bytes[HOST_BRIDGED_INNER_MAGIC.len()..];
+            if body.len() < 8 {
+                return None;
+            }
+            let hb_len = u32::from_le_bytes(body[0..4].try_into().ok()?) as usize;
+            let spki_off = 4usize.checked_add(hb_len)?;
+            if body.len() < spki_off.checked_add(4)? {
+                return None;
+            }
+            let host_blob = body[4..spki_off].to_vec();
+            let spki_len =
+                u32::from_le_bytes(body[spki_off..spki_off + 4].try_into().ok()?) as usize;
+            let spki_end = spki_off + 4 + spki_len;
+            if body.len() < spki_end {
+                return None;
+            }
+            let spki_der = body[spki_off + 4..spki_end].to_vec();
+            return Some((KeyMaterial::HostBridged { host_blob, spki_der }, alg, chars_bytes));
+        }
+
         let km = match alg {
             KM_ALGORITHM_EC => {
                 if raw_bytes.len() < 32 {
@@ -1038,7 +1227,7 @@ impl Sm8750KeyMintTa {
                 n: kp.n.clone(),
                 e: kp.e.clone(),
             },
-            KeyMaterial::Symmetric(_) => return Ok(Vec::new()),
+            KeyMaterial::Symmetric(_) | KeyMaterial::HostBridged { .. } => return Ok(Vec::new()),
         };
 
         let mut purposes = Vec::new();
@@ -1047,7 +1236,7 @@ impl Sm8750KeyMintTa {
         let mut key_size = match key_material {
             KeyMaterial::EcP256(_) => 256u32,
             KeyMaterial::Rsa(kp) => (kp.modulus_bytes() * 8) as u32,
-            KeyMaterial::Symmetric(_) => 256u32,
+            KeyMaterial::Symmetric(_) | KeyMaterial::HostBridged { .. } => 256u32,
         };
         let mut ec_curve = if algorithm == KM_ALGORITHM_EC {
             Some(KM_EC_CURVE_P_256)
@@ -1181,7 +1370,7 @@ impl Sm8750KeyMintTa {
             let self_signer = match key_material {
                 KeyMaterial::EcP256(d) => SigningKey::ec_p256_from_priv(*d)?,
                 KeyMaterial::Rsa(kp) => SigningKey::Rsa(kp.clone()),
-                KeyMaterial::Symmetric(_) => return Ok(Vec::new()),
+                KeyMaterial::Symmetric(_) | KeyMaterial::HostBridged { .. } => return Ok(Vec::new()),
             };
             let leaf = build_x509_v3_cert(
                 &subject_pub,
@@ -1238,7 +1427,7 @@ impl Sm8750KeyMintTa {
                 let ak_signer = match ak_km {
                     KeyMaterial::EcP256(d) => Some(SigningKey::ec_p256_from_priv(d)?),
                     KeyMaterial::Rsa(kp) => Some(SigningKey::Rsa(kp)),
-                    KeyMaterial::Symmetric(_) => None,
+                    KeyMaterial::Symmetric(_) | KeyMaterial::HostBridged { .. } => None,
                 };
                 if let Some(signer) = ak_signer {
                     let issuer = app_attest_issuer_dn
@@ -1261,11 +1450,11 @@ impl Sm8750KeyMintTa {
             }
         }
 
-        // Priority 2: Locked-bootloader HostBridgeStrongBox (when configured & no local keybox)
+        // Priority 2: Locked-bootloader HostBridgeStrongBox v1 fallback (when configured & no local keybox)
         if let Some(ref sock_path) = self.host_strongbox_sock {
             let has_local_kb = match algorithm {
-                KM_ALGORITHM_RSA => self.rsa_ca.is_some(),
-                _ => self.ec_ca.is_some(),
+                KM_ALGORITHM_RSA => self.keybox_loaded_rsa,
+                _ => self.keybox_loaded_ec,
             };
             if !has_local_kb {
                 let rot = RootOfTrust::locked_green(
@@ -1363,11 +1552,28 @@ impl Sm8750KeyMintTa {
             CMD_LEGACY_SET_VERSION
             | CMD_LEGACY_GET_DATE_SUPPORT
             | CMD_KEYMINT_SET_VERSION
-            | CMD_KM_DELETE_KEY
             | CMD_KM_EARLY_BOOT_ENDED_A
             | CMD_KM_EARLY_BOOT_ENDED_B
             | CMD_KM_DEVICE_LOCKED_A
             | CMD_KM_DEVICE_LOCKED_B => {
+                Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![])))
+            }
+
+            CMD_KM_DELETE_KEY => {
+                let req_map = cbor_decode_map(body);
+                for (k, v) in &req_map {
+                    if *k == CBOR_KEY_KEY_BLOB {
+                        if let CborVal::Bytes(b) = v {
+                            if let Some((KeyMaterial::HostBridged { host_blob, .. }, _, _)) =
+                                self.extract_key_from_blob(b)
+                            {
+                                if let Some(bridge) = self.make_host_bridge() {
+                                    let _ = bridge.delete_host_key(&host_blob);
+                                }
+                            }
+                        }
+                    }
+                }
                 Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![])))
             }
 
@@ -1456,6 +1662,24 @@ impl Sm8750KeyMintTa {
                         if let CborVal::Uint(sz) = v {
                             key_size = *sz as u32;
                         }
+                    }
+                }
+
+                // Option B (HostBridgeStrongBox v2): delegate attested asymmetric keygen
+                // directly to the physical host KeyMint/StrongBox so private keys never leave
+                // host hardware and subsequent SIGN calls match the attested leaf certificate.
+                if !is_import && matches!(algorithm, KM_ALGORITHM_EC | KM_ALGORITHM_RSA) {
+                    if let Some((key_blob, certs)) =
+                        self.try_host_bridge_generate_key(&req_map, algorithm, key_size)
+                    {
+                        let mut rsp_entries = Vec::with_capacity(2 + certs.len());
+                        rsp_entries.push((CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob)));
+                        rsp_entries.push((CBOR_KEY_CERT_COUNT, CborVal::Uint(certs.len() as u64)));
+                        for cert in certs {
+                            rsp_entries.push((CBOR_KEY_CERT_ENTRY, CborVal::Bytes(cert)));
+                        }
+                        let rsp_cbor = cbor_to_bytes(&CborVal::Map(rsp_entries));
+                        return Self::frame_cbor_rsp(0, &rsp_cbor);
                     }
                 }
 
@@ -1565,6 +1789,13 @@ impl Sm8750KeyMintTa {
                                     KeyMaterial::EcP256(d) => p256_public_from_private(&d)
                                         .map(|p| PublicKey::EcP256(p).to_spki_der()),
                                     KeyMaterial::Rsa(kp) => Some(kp.to_spki_der()),
+                                    KeyMaterial::HostBridged { spki_der, .. } => {
+                                        if spki_der.is_empty() {
+                                            None
+                                        } else {
+                                            Some(spki_der)
+                                        }
+                                    }
                                     KeyMaterial::Symmetric(_) => None,
                                 };
                                 if let Some(der) = spki {
@@ -1896,6 +2127,38 @@ impl Sm8750KeyMintTa {
                             return Self::frame_cbor_rsp(-30, &[]);
                         }
                     }
+                    (
+                        KeyMaterial::HostBridged { host_blob, .. },
+                        alg,
+                        KM_PURPOSE_SIGN,
+                    ) => {
+                        let Some(bridge) = self.make_host_bridge() else {
+                            return Self::frame_cbor_rsp(-1000, &[]);
+                        };
+                        match bridge.sign_with_host_key(&HostSignRequest {
+                            algorithm: alg,
+                            digest: op.digest,
+                            padding: op.padding,
+                            key_blob: host_blob.clone(),
+                            data: op.input.clone(),
+                        }) {
+                            Ok(s) => {
+                                eprintln!(
+                                    "[keymint] host-bridge SVSB v2 sign OK (alg={}, digest={}, in={}B, sig={}B)",
+                                    alg,
+                                    op.digest,
+                                    op.input.len(),
+                                    s.len()
+                                );
+                                s
+                            }
+                            Err(e) => {
+                                eprintln!("[keymint] host-bridge sign failed: {e}");
+                                return Self::frame_cbor_rsp(-1000, &[]);
+                            }
+                        }
+                    }
+                    (KeyMaterial::HostBridged { .. }, _, KM_PURPOSE_VERIFY) => Vec::new(),
                     _ => op.input,
                 };
 
@@ -2419,5 +2682,168 @@ mod tests {
         ]));
         let expected_tag = hmac_sha256(&ta.shared_hmac_key, &mac_struct);
         assert_eq!(tag.as_slice(), expected_tag.as_slice());
+    }
+
+    #[test]
+    fn keymint_host_bridge_v2_generate_sign_export_delete_roundtrip() {
+        use security::{
+            encode_svsb_v2_response, HostKeyGenResponse, HOST_STRONGBOX_MAGIC,
+            HOST_STRONGBOX_VERSION_V2, SVSB_OP_DELETE_KEY, SVSB_OP_GENERATE_ATTESTED_KEY,
+            SVSB_OP_SIGN,
+        };
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = format!("/tmp/silicavm-km-v2-test-{}.sock", std::process::id());
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Build a real synthetic X.509 leaf cert so extract_x509_spki_der succeeds too
+        let (ca_signer, ca_cert, ca_dn) = build_fallback_ec_ca(&[0x42u8; 32]).unwrap();
+        let leaf_priv = p256_scalar_from_seed(&[0x77u8; 32]);
+        let leaf_pub = PublicKey::EcP256(p256_public_from_private(&leaf_priv).unwrap());
+        let expected_spki = leaf_pub.to_spki_der();
+        let leaf_cert = build_x509_v3_cert(
+            &leaf_pub,
+            &ca_signer,
+            &ca_dn,
+            &der_cn_dn("Host StrongBox Key"),
+            &[0x01],
+            "260101000000Z",
+            "491231235959Z",
+            0x80,
+            false,
+            None,
+        )
+        .unwrap();
+        let leaf_cert_srv = leaf_cert.clone();
+        let ca_cert_srv = ca_cert.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 16];
+                conn.read_exact(&mut hdr).unwrap();
+                assert_eq!(&hdr[0..4], &HOST_STRONGBOX_MAGIC);
+                assert_eq!(
+                    u32::from_le_bytes(hdr[4..8].try_into().unwrap()),
+                    HOST_STRONGBOX_VERSION_V2
+                );
+                let op = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let plen = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+                let mut payload = vec![0u8; plen];
+                if plen > 0 {
+                    conn.read_exact(&mut payload).unwrap();
+                }
+                let rsp = match op {
+                    SVSB_OP_GENERATE_ATTESTED_KEY => {
+                        let req = HostKeyGenRequest::decode(&payload).unwrap();
+                        assert_eq!(req.algorithm, KM_ALGORITHM_EC);
+                        assert_eq!(req.challenge, b"pi-challenge-42");
+                        let resp = HostKeyGenResponse {
+                            security_level: 2,
+                            key_blob: b"S:mock-host-spu-key".to_vec(),
+                            cert_chain_der: vec![leaf_cert_srv.clone(), ca_cert_srv.clone()],
+                        };
+                        encode_svsb_v2_response(0, &resp.encode())
+                    }
+                    SVSB_OP_SIGN => {
+                        let req = HostSignRequest::decode(&payload).unwrap();
+                        assert_eq!(req.key_blob, b"S:mock-host-spu-key");
+                        let d32 = compute_ecdsa_digest32(req.digest, &req.data);
+                        let sig = p256_ecdsa_sign_digest(&leaf_priv, &d32).unwrap();
+                        let mut body = Vec::new();
+                        body.extend_from_slice(&(sig.len() as u32).to_le_bytes());
+                        body.extend_from_slice(&sig);
+                        encode_svsb_v2_response(0, &body)
+                    }
+                    SVSB_OP_DELETE_KEY => encode_svsb_v2_response(0, &[]),
+                    other => panic!("unexpected op {other}"),
+                };
+                conn.write_all(&rsp).unwrap();
+            }
+        });
+
+        let mut cfg = KeyMintConfig::default();
+        cfg.host_strongbox_sock = Some(sock_path.clone());
+        let mut ta = Sm8750KeyMintTa::from_config(cfg);
+
+        // 1. GENERATE_KEY with attestation challenge -> bridged over SVSB v2
+        let mut gen_req = CMD_KEYMINT_GENERATE_KEY.to_le_bytes().to_vec();
+        gen_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
+            (u64::from(KM_TAG_ALGORITHM), CborVal::Uint(u64::from(KM_ALGORITHM_EC))),
+            (u64::from(KM_TAG_KEY_SIZE), CborVal::Uint(256)),
+            (u64::from(KM_TAG_PURPOSE), CborVal::Uint(u64::from(KM_PURPOSE_SIGN))),
+            (u64::from(KM_TAG_DIGEST), CborVal::Uint(u64::from(KM_DIGEST_SHA_2_256))),
+            (u64::from(KM_TAG_NO_AUTH_REQUIRED), CborVal::Bool(true)),
+            (
+                u64::from(KM_TAG_ATTESTATION_CHALLENGE),
+                CborVal::Bytes(b"pi-challenge-42".to_vec()),
+            ),
+        ])));
+        let gen_rsp = ta.handle_command(&gen_req);
+        assert_eq!(i32::from_le_bytes(gen_rsp[0..4].try_into().unwrap()), 0);
+        let gen_map = cbor_decode_map(&gen_rsp[8..]);
+        let key_blob = extract_cbor_bytes(&gen_map, CBOR_KEY_KEY_BLOB);
+        let certs: Vec<Vec<u8>> = gen_map
+            .iter()
+            .filter_map(|(k, v)| match (*k, v) {
+                (CBOR_KEY_CERT_ENTRY, CborVal::Bytes(b)) => Some(b.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(certs, vec![leaf_cert, ca_cert]);
+
+        // 2. EXPORT_KEY returns the leaf cert's SPKI
+        let mut exp_req = CMD_KM_EXPORT_KEY.to_le_bytes().to_vec();
+        exp_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![(
+            CBOR_KEY_KEY_BLOB,
+            CborVal::Bytes(key_blob.clone()),
+        )])));
+        let exp_rsp = ta.handle_command(&exp_req);
+        assert_eq!(i32::from_le_bytes(exp_rsp[0..4].try_into().unwrap()), 0);
+        assert_eq!(
+            extract_cbor_bytes(&cbor_decode_map(&exp_rsp[8..]), CBOR_KEY_OUTPUT_DATA),
+            expected_spki
+        );
+
+        // 3. BEGIN + FINISH SIGN -> delegated over SVSB v2 & cryptographically matches leaf cert
+        let msg = b"play-integrity-signed-token";
+        let mut beg_req = CMD_KEYMINT_BEGIN.to_le_bytes().to_vec();
+        beg_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
+            (0, CborVal::Uint(u64::from(KM_PURPOSE_SIGN))),
+            (CBOR_KEY_KEY_BLOB, CborVal::Bytes(key_blob.clone())),
+            (
+                u64::from(KM_TAG_DIGEST),
+                CborVal::Uint(u64::from(KM_DIGEST_SHA_2_256)),
+            ),
+        ])));
+        let beg_rsp = ta.handle_command(&beg_req);
+        assert_eq!(i32::from_le_bytes(beg_rsp[0..4].try_into().unwrap()), 0);
+        let op = extract_cbor_u64(&cbor_decode_map(&beg_rsp[8..]), CBOR_KEY_OP_HANDLE);
+
+        let mut fin_req = CMD_KEYMINT_FINISH.to_le_bytes().to_vec();
+        fin_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![
+            (CBOR_KEY_OP_HANDLE, CborVal::Uint(op)),
+            (CBOR_KEY_INPUT_DATA, CborVal::Bytes(msg.to_vec())),
+        ])));
+        let fin_rsp = ta.handle_command(&fin_req);
+        assert_eq!(i32::from_le_bytes(fin_rsp[0..4].try_into().unwrap()), 0);
+        let sig = extract_cbor_bytes(&cbor_decode_map(&fin_rsp[8..]), CBOR_KEY_OUTPUT_DATA);
+        let d32 = sha256(msg);
+        let leaf_pub_u = p256_public_from_private(&leaf_priv).unwrap();
+        assert!(p256_ecdsa_verify_digest(&leaf_pub_u, &d32, &sig));
+
+        // 4. DELETE_KEY -> forwards SVSB_OP_DELETE_KEY
+        let mut del_req = CMD_KM_DELETE_KEY.to_le_bytes().to_vec();
+        del_req.extend_from_slice(&cbor_to_bytes(&CborVal::Map(vec![(
+            CBOR_KEY_KEY_BLOB,
+            CborVal::Bytes(key_blob),
+        )])));
+        let del_rsp = ta.handle_command(&del_req);
+        assert_eq!(i32::from_le_bytes(del_rsp[0..4].try_into().unwrap()), 0);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

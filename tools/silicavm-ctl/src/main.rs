@@ -5,6 +5,7 @@
 mod cow;
 mod firmware;
 mod model;
+mod strongbox_bridge;
 
 use cow::{
     create_instance_overlay, read_base_gpt, read_cow_logical_bytes, resize_instance_overlay,
@@ -38,9 +39,11 @@ fn usage() {
          Instance (container) commands:\n\
            instances list [--json]\n\
            instances create --image <image_id> --name <label> [--id <id>] [--storage-gb 64]\n\
-                            [--vcpus 8] [--thermal auto] [--strongbox emu-keybox] [--keybox <path>]\n\
+                            [--vcpus 8] [--thermal auto] [--strongbox host-bridge|emu-keybox|synthetic] [--keybox <path>]\n\
                             [--serial <sn>] [--wifi-mac <mac>] [--bt-mac <mac>] [--imei <15d>]\n\
                             [--imei2 <15d>] [--android-id <16hex>] [--drm-id <32hex>]\n\
+           instances set-attestation --id <instance_id> --strongbox <host-bridge|emu-keybox|synthetic>\n\
+                                     [--keybox <path>] [--clear-keybox]\n\
            instances set-identity --id <instance_id> [--serial <sn>] [--ufs-serial <hex>]\n\
                                   [--wifi-mac <mac>] [--bt-mac <mac>] [--imei <15d>]\n\
                                   [--imei2 <15d>] [--android-id <16hex>] [--drm-id <32hex>]\n\
@@ -49,9 +52,13 @@ fn usage() {
            instances reset --id <instance_id>\n\
            instances delete --id <instance_id>\n\
          \n\
-         Hardware Phase-2 diagnostics & session guard:\n\
+         Hardware Phase-2 diagnostics, KeyMint bridge & session guard:\n\
            probe-phase2 [--json]   Verify physical Adreno 830 /dev/kgsl-3d0 PM4 execution,\n\
                                    Qualcomm SDE KMS /dev/dri/card0, and evdev multitouch\n\
+           strongbox-probe [--backend auto|strongbox|tee] [--json]\n\
+                                   Verify host physical KeyMint/StrongBox attestation & signing\n\
+           strongbox-bridge --socket <path> [--backend auto|strongbox|tee]\n\
+                                   Serve host physical KeyMint/StrongBox over SVSB v2 Unix socket\n\
            button-sentinel --pid <vm_pid> [--hold-ms 1500] [--skip-flag <path>]\n\
                                    Wait for Vol+ + Vol- chord or VM exit to return to One UI\n"
     );
@@ -383,7 +390,9 @@ fn cmd_instances_create(root: &Path, args: &[String]) -> io::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8);
     let thermal_profile = flag_val(args, "--thermal").unwrap_or_else(|| "auto".into());
-    let strongbox_mode = flag_val(args, "--strongbox").unwrap_or_else(|| "emu-keybox".into());
+    let strongbox_mode = validate_strongbox_mode(
+        &flag_val(args, "--strongbox").unwrap_or_else(|| "host-bridge".into()),
+    )?;
     let keybox_path = flag_val(args, "--keybox").unwrap_or_default();
 
     let img_dir = root.join("images").join(&image_id);
@@ -607,6 +616,88 @@ fn ensure_no_identity_collision(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_strongbox_mode(mode: &str) -> io::Result<String> {
+    let norm = mode.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "host-bridge" | "emu-keybox" | "synthetic" => Ok(norm),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid --strongbox '{mode}' (expected host-bridge, emu-keybox, or synthetic)"
+            ),
+        )),
+    }
+}
+
+fn cmd_instances_set_attestation(root: &Path, args: &[String]) -> io::Result<()> {
+    let id = flag_val(args, "--id")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id <instance_id> required"))?;
+    if running_instance_id(root).as_deref() == Some(id.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot change attestation config of container '{id}' while it is running"),
+        ));
+    }
+    let inst_dir = root.join("instances").join(&id);
+    let meta_path = inst_dir.join("instance.json");
+    let mut meta: InstanceMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)
+        .map_err(io::Error::other)?;
+
+    if let Some(sb) = flag_val(args, "--strongbox") {
+        meta.strongbox_mode = validate_strongbox_mode(&sb)?;
+    }
+    if has_flag(args, "--clear-keybox") {
+        let local_kb = inst_dir.join("keybox.xml");
+        if local_kb.exists() {
+            let _ = fs::remove_file(&local_kb);
+        }
+        meta.keybox_path.clear();
+    } else if let Some(kb) = flag_val(args, "--keybox") {
+        let trimmed = kb.trim();
+        if trimmed.is_empty() {
+            meta.keybox_path.clear();
+        } else {
+            let src = Path::new(trimmed);
+            if !src.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("keybox file not found at '{}'", src.display()),
+                ));
+            }
+            // Validate XML syntax before installing into container directory (never print contents!)
+            let xml = fs::read_to_string(src)?;
+            security::ParsedKeybox::parse_xml(&xml).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid keybox.xml: {e}"),
+                )
+            })?;
+            let dst = inst_dir.join("keybox.xml");
+            if src != dst {
+                fs::copy(src, &dst)?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+            }
+            meta.keybox_path = dst.display().to_string();
+        }
+    }
+
+    fs::write(
+        &meta_path,
+        serde_json::to_string_pretty(&meta).map_err(io::Error::other)?,
+    )?;
+    println!(
+        "[OK] Updated attestation for container '{}' (strongbox_mode={}, keybox_configured={})",
+        id,
+        meta.strongbox_mode,
+        !meta.keybox_path.is_empty()
+    );
     Ok(())
 }
 
@@ -964,6 +1055,33 @@ fn main() {
 
     let res = match (group, action) {
         ("probe-phase2", _) => cmd_probe_phase2(has_flag(&raw_args[idx + 1..], "--json")),
+        ("strongbox-probe", _) => {
+            let sub_args = &raw_args[idx + 1..];
+            let backend = strongbox_bridge::BridgeBackend::parse(
+                &flag_val(sub_args, "--backend").unwrap_or_else(|| "auto".into()),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+            match backend {
+                Ok(b) => strongbox_bridge::cmd_strongbox_probe(b, has_flag(sub_args, "--json")),
+                Err(e) => Err(e),
+            }
+        }
+        ("strongbox-bridge", _) => {
+            let sub_args = &raw_args[idx + 1..];
+            let sock = flag_val(sub_args, "--socket")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "--socket <path> required")
+                });
+            let backend = strongbox_bridge::BridgeBackend::parse(
+                &flag_val(sub_args, "--backend").unwrap_or_else(|| "auto".into()),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+            match (sock, backend) {
+                (Ok(s), Ok(b)) => strongbox_bridge::cmd_strongbox_bridge(&s, b),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
         ("button-sentinel", _) => cmd_button_sentinel(&raw_args[idx + 1..]),
         ("images", "list") => cmd_images_list(&root, has_flag(rest, "--json")),
         ("images", "adopt-legacy") => cmd_images_adopt_legacy(&root, rest),
@@ -971,6 +1089,7 @@ fn main() {
         ("images", "delete") => cmd_images_delete(&root, rest),
         ("instances", "list") => cmd_instances_list(&root, has_flag(rest, "--json")),
         ("instances", "create") => cmd_instances_create(&root, rest),
+        ("instances", "set-attestation") => cmd_instances_set_attestation(&root, rest),
         ("instances", "set-identity") => cmd_instances_set_identity(&root, rest),
         ("instances", "regenerate-identity") => cmd_instances_regenerate_identity(&root, rest),
         ("instances", "resize") => cmd_instances_resize(&root, rest),

@@ -63,6 +63,20 @@ data class StealthAuditReport(
     val dsiDmaTimeouts: Int = 0,
 )
 
+data class StrongBoxProbeReport(
+    val ok: Boolean = false,
+    val strongboxAvailable: Boolean = false,
+    val strongboxName: String = "",
+    val strongboxAttestOk: Boolean = false,
+    val strongboxSignOk: Boolean = false,
+    val strongboxCerts: Int = 0,
+    val teeAvailable: Boolean = false,
+    val teeName: String = "",
+    val teeAttestOk: Boolean = false,
+    val teeSignOk: Boolean = false,
+    val teeCerts: Int = 0,
+)
+
 /** Shared read-only base OEM image managed by `silicavm-ctl images`. */
 data class BaseImageInfo(
     val id: String,
@@ -108,6 +122,7 @@ data class ContainerInstance(
     val vcpus: Int,
     val thermalProfile: String,
     val strongboxMode: String,
+    val keyboxPath: String = "",
     val overlayDiskBytes: Long,
     val overlayLogicalBytes: Long,
     val ready: Boolean,

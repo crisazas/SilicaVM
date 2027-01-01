@@ -12,6 +12,7 @@ import org.silicavm.app.model.HostModules
 import org.silicavm.app.model.HostStatus
 import org.silicavm.app.model.ReturnMode
 import org.silicavm.app.model.StealthAuditReport
+import org.silicavm.app.model.StrongBoxProbeReport
 import org.silicavm.app.model.ThermalProfile
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -187,7 +188,8 @@ class RuntimeBridge(
                             drmId = o.optString("drm_id", ""),
                             vcpus = o.optInt("vcpus", 8),
                             thermalProfile = o.optString("thermal_profile", "auto"),
-                            strongboxMode = o.optString("strongbox_mode", "emu-keybox"),
+                            strongboxMode = o.optString("strongbox_mode", "host-bridge"),
+                            keyboxPath = o.optString("keybox_path", ""),
                             overlayDiskBytes = o.optLong("overlay_disk_bytes", 0L),
                             overlayLogicalBytes = o.optLong("overlay_logical_bytes", 0L),
                             ready = o.optBoolean("ready", false),
@@ -279,6 +281,51 @@ class RuntimeBridge(
             if (drmId.isNotBlank()) append(" --drm-id ").append(shellQuote(drmId.trim()))
         }
         return execSu(cmd)
+    }
+
+    suspend fun setContainerAttestation(
+        instanceId: String,
+        strongboxMode: String,
+        keyboxPath: String? = null,
+        clearKeybox: Boolean = false,
+    ): CommandResult {
+        val cmd = buildString {
+            append("$stageDir/runtime.sh instances set-attestation --id ").append(shellQuote(instanceId))
+            append(" --strongbox ").append(shellQuote(strongboxMode))
+            if (clearKeybox) {
+                append(" --clear-keybox")
+            } else if (!keyboxPath.isNullOrBlank()) {
+                append(" --keybox ").append(shellQuote(keyboxPath.trim()))
+            }
+        }
+        return execSu(cmd)
+    }
+
+    suspend fun probeHostStrongBox(): Pair<StrongBoxProbeReport?, String?> {
+        val res = execSu("$stageDir/runtime.sh strongbox-probe --json")
+        if (res.stdout.isBlank()) {
+            return null to (res.stderr.ifBlank { "Host StrongBox probe unavailable." })
+        }
+        return try {
+            val o = JSONObject(res.stdout)
+            val sb = o.optJSONObject("strongbox") ?: JSONObject()
+            val tee = o.optJSONObject("tee") ?: JSONObject()
+            StrongBoxProbeReport(
+                ok = o.optBoolean("ok", false),
+                strongboxAvailable = sb.optBoolean("available", false),
+                strongboxName = sb.optString("name", ""),
+                strongboxAttestOk = sb.optBoolean("attest_ok", false),
+                strongboxSignOk = sb.optBoolean("sign_ok", false),
+                strongboxCerts = sb.optInt("cert_chain_len", 0),
+                teeAvailable = tee.optBoolean("available", false),
+                teeName = tee.optString("name", ""),
+                teeAttestOk = tee.optBoolean("attest_ok", false),
+                teeSignOk = tee.optBoolean("sign_ok", false),
+                teeCerts = tee.optInt("cert_chain_len", 0),
+            ) to null
+        } catch (e: Exception) {
+            null to (e.message ?: "StrongBox probe JSON parse error")
+        }
     }
 
     suspend fun resetContainer(instanceId: String): CommandResult =

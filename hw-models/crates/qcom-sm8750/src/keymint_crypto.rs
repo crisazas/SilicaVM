@@ -1824,6 +1824,38 @@ pub fn extract_x509_subject_der(cert_der: &[u8]) -> Result<Vec<u8>, String> {
     Ok(subj_full.to_vec())
 }
 
+/// Extract the exact raw DER bytes of `subjectPublicKeyInfo` from an X.509 certificate.
+pub fn extract_x509_spki_der(cert_der: &[u8]) -> Result<Vec<u8>, String> {
+    let mut cur = DerCursor::new(cert_der);
+    let cert_seq = cur
+        .expect_tag(0x30)
+        .ok_or_else(|| "X.509 missing outer SEQUENCE".to_string())?;
+    let mut c_in = DerCursor::new(cert_seq);
+    let tbs = c_in
+        .expect_tag(0x30)
+        .ok_or_else(|| "X.509 missing TBSCertificate SEQUENCE".to_string())?;
+    let mut t = DerCursor::new(tbs);
+    let (first_tag, _, _) = t.next_tlv().ok_or("X.509 TBS empty")?;
+    if first_tag == 0xa0 {
+        // Explicit [0] version present -> next is serialNumber
+        t.next_tlv().ok_or("X.509 missing serial")?;
+    }
+    // signature AlgorithmIdentifier
+    t.next_tlv().ok_or("X.509 missing signature alg")?;
+    // issuer Name
+    t.next_tlv().ok_or("X.509 missing issuer")?;
+    // validity Validity
+    t.next_tlv().ok_or("X.509 missing validity")?;
+    // subject Name
+    t.next_tlv().ok_or("X.509 missing subject")?;
+    // subjectPublicKeyInfo SEQUENCE
+    let (spki_tag, _, spki_full) = t.next_tlv().ok_or("X.509 missing SPKI")?;
+    if spki_tag != 0x30 {
+        return Err("X.509 SPKI is not SEQUENCE".to_string());
+    }
+    Ok(spki_full.to_vec())
+}
+
 // ---------------------------------------------------------------------------
 // ASN.1 DER Encoding Helpers
 // ---------------------------------------------------------------------------

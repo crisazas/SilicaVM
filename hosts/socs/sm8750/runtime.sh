@@ -33,12 +33,14 @@ LOGS_DIR="${STAGE_DIR}/logs"
 CROSVM_BIN="${STAGE_DIR}/crosvm-android-arm64"
 CTL_BIN="${STAGE_DIR}/silicavm-ctl"
 CROSVM_SOCK="${STAGE_DIR}/crosvm.sock"
+STRONGBOX_SOCK="${STAGE_DIR}/strongbox.sock"
 PID_FILE="${STAGE_DIR}/crosvm.pid"
 ACTIVE_INST_FILE="${STAGE_DIR}/active_instance"
 GUARD_PID_FILE="${STAGE_DIR}/guard.pid"
 SUPERVISOR_PID_FILE="${STAGE_DIR}/supervisor.pid"
 FEEDER_PID_FILE="${STAGE_DIR}/console-feeder.pid"
 SPLITTER_PID_FILE="${STAGE_DIR}/logcat-splitter.pid"
+STRONGBOX_PID_FILE="${STAGE_DIR}/strongbox-bridge.pid"
 HOST_STATE_FILE="${STAGE_DIR}/host.state"
 ZRAM_STATE_FILE="${STAGE_DIR}/zram.state"
 STOPPED_SVCS_FILE="${STAGE_DIR}/stopped_svcs.state"
@@ -384,7 +386,8 @@ start_thermal_watchdog_guard() {
       ;;
   esac
 
-  # Release stuck Samsung SSRM/SIOP touch-boost votes and apply initial L0 envelope
+  # Release stuck Qualcomm msm_performance & Samsung SSRM/SIOP touch-boost votes and apply initial L0 envelope
+  echo "0:0 1:0 2:0 3:0 4:0 5:0 6:0 7:0" > /sys/kernel/msm_performance/parameters/cpu_min_freq 2>/dev/null || true
   echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
   echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
   echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
@@ -418,6 +421,7 @@ start_thermal_watchdog_guard() {
     n=0
     apply_tlevel() {
       lvl="$1"; bt_now="${2:-0}"
+      echo "0:0 1:0 2:0 3:0 4:0 5:0 6:0 7:0" > /sys/kernel/msm_performance/parameters/cpu_min_freq 2>/dev/null || true
       echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit 2>/dev/null || true
       echo -1 > /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 2>/dev/null || true
       echo 556800 > /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq 2>/dev/null || true
@@ -993,7 +997,7 @@ stop_vm_processes_only() {
     rm -f "${ACTIVE_INST_FILE}"
     echo "[INFO] No running VM found."
   fi
-  for pf in "${GUARD_PID_FILE}" "${FEEDER_PID_FILE}" "${SPLITTER_PID_FILE}"; do
+  for pf in "${GUARD_PID_FILE}" "${FEEDER_PID_FILE}" "${SPLITTER_PID_FILE}" "${STRONGBOX_PID_FILE}"; do
     if [ -f "${pf}" ]; then
       local p
       p="$(cat "${pf}" 2>/dev/null || true)"
@@ -1002,7 +1006,7 @@ stop_vm_processes_only() {
     fi
   done
   pkill -9 -f "tail -n \+1 -f ${LOGS_DIR}/" 2>/dev/null || true
-  rm -f "${LOGS_DIR}"/*-console.in "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
+  rm -f "${LOGS_DIR}"/*-console.in "${STAGE_DIR}/wpa_host.conf" "${STRONGBOX_SOCK}" 2>/dev/null || true
   teardown_host_tap_nat
 }
 
@@ -1190,7 +1194,7 @@ cmd_start() {
   fi
 
   local run_label="" kernel_img="" dtb_img="" initrd_img="" ufs_lun0="" ufs_overlay="" avb_cmdline_file=""
-  local oem="sony" platform="qcom-sm8750" seed="1" serial="" keybox=""
+  local oem="sony" platform="qcom-sm8750" seed="1" serial="" keybox="" strongbox_mode="emu-keybox"
   local ufs_serial="" wifi_mac="" bt_mac="" imei="" imei2="" android_id="" drm_id="" panel_serial="" boot_id_uuid=""
   local boot_devices="soc/1d84000.ufshc" bootdevice="1d84000.ufshc" soc_sku="sun" hw_sku=""
   local base_extra_cmdline="androidboot.hardware=qcom androidboot.force_normal_boot=1 androidboot.slot_suffix=_a"
@@ -1220,7 +1224,12 @@ cmd_start() {
     drm_id="$(json_str "${inst_json}" drm_id)"
     panel_serial="$(json_str "${inst_json}" panel_serial)"
     boot_id_uuid="$(json_str "${inst_json}" boot_id_uuid)"
+    strongbox_mode="$(json_str "${inst_json}" strongbox_mode)"
+    [ -z "${strongbox_mode}" ] && strongbox_mode="emu-keybox"
     keybox="$(json_str "${inst_json}" keybox_path)"
+    if [ -z "${keybox}" ] && [ -f "${inst_dir}/keybox.xml" ]; then
+      keybox="${inst_dir}/keybox.xml"
+    fi
     [ -z "${vcpus}" ] && vcpus="$(json_num "${inst_json}" vcpus)"
     [ -z "${thermal}" ] && thermal="$(json_str "${inst_json}" thermal_profile)"
 
@@ -1416,13 +1425,46 @@ cmd_start() {
   if [ -n "${drm_id}" ]; then export SILICAVM_DRM_ID="${drm_id}"; else unset SILICAVM_DRM_ID 2>/dev/null || true; fi
   if [ -n "${panel_serial}" ]; then export SILICAVM_PANEL_SERIAL="${panel_serial}"; else unset SILICAVM_PANEL_SERIAL 2>/dev/null || true; fi
   if [ -n "${boot_id_uuid}" ]; then export SILICAVM_BOOT_ID="${boot_id_uuid}"; else unset SILICAVM_BOOT_ID 2>/dev/null || true; fi
-  if [ -n "${keybox}" ] && [ -f "${keybox}" ]; then
-    export SILICAVM_KEYBOX="${keybox}"
-    export SILICAVM_KEYBOX_PATH="${keybox}"
-  else
-    unset SILICAVM_KEYBOX 2>/dev/null || true
-    unset SILICAVM_KEYBOX_PATH 2>/dev/null || true
+  if [ -f "${STRONGBOX_PID_FILE}" ]; then
+    kill -9 "$(cat "${STRONGBOX_PID_FILE}" 2>/dev/null || true)" 2>/dev/null || true
+    rm -f "${STRONGBOX_PID_FILE}"
   fi
+  rm -f "${STRONGBOX_SOCK}" 2>/dev/null || true
+  unset SILICAVM_KEYBOX SILICAVM_KEYBOX_PATH SILICAVM_STRONGBOX_SOCK 2>/dev/null || true
+
+  case "${strongbox_mode}" in
+    host-bridge)
+      if [ -x "${CTL_BIN}" ]; then
+        setsid "${CTL_BIN}" strongbox-bridge --socket "${STRONGBOX_SOCK}" --backend auto </dev/null >"${LOGS_DIR}/strongbox-bridge.log" 2>&1 &
+        echo "$!" > "${STRONGBOX_PID_FILE}"
+        local sb_wait=0
+        while [ "${sb_wait}" -lt 30 ] && [ ! -S "${STRONGBOX_SOCK}" ]; do
+          sleep 0.1
+          sb_wait=$((sb_wait + 1))
+        done
+        if [ -S "${STRONGBOX_SOCK}" ]; then
+          export SILICAVM_STRONGBOX_SOCK="${STRONGBOX_SOCK}"
+          echo "[OK] Host physical KeyMint/StrongBox bridge armed at ${STRONGBOX_SOCK}"
+        else
+          echo "[WARN] Host StrongBox bridge failed to bind ${STRONGBOX_SOCK}; see ${LOGS_DIR}/strongbox-bridge.log"
+        fi
+      else
+        echo "[WARN] ${CTL_BIN} missing; cannot start host StrongBox bridge"
+      fi
+      ;;
+    emu-keybox)
+      if [ -n "${keybox}" ] && [ -f "${keybox}" ]; then
+        export SILICAVM_KEYBOX="${keybox}"
+        export SILICAVM_KEYBOX_PATH="${keybox}"
+        echo "[OK] Attestation mode: emu-keybox (private container keybox configured)"
+      else
+        echo "[INFO] Attestation mode: emu-keybox (no keybox.xml configured; using fallback CA)"
+      fi
+      ;;
+    synthetic|*)
+      echo "[INFO] Attestation mode: synthetic (offline fallback CA)"
+      ;;
+  esac
 
   if [ -f "${dtb_img}" ]; then
     export SILICAVM_STEALTH_DTB="${dtb_img}"
@@ -1562,6 +1604,7 @@ case "${SUBCMD}" in
   smoke-test)           cmd_smoke_test "$@" ;;
   stealth-audit)        cmd_stealth_audit "$@" ;;
   probe-phase2)         cmd_ctl_passthrough probe-phase2 "$@" ;;
+  strongbox-probe)      cmd_ctl_passthrough strongbox-probe "$@" ;;
   images)               cmd_ctl_passthrough images "$@" ;;
   instances)            cmd_ctl_passthrough instances "$@" ;;
   start)                cmd_start "$@" ;;

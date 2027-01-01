@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Stop
@@ -91,10 +92,12 @@ import org.silicavm.app.model.HostStatus
 import org.silicavm.app.model.ReleaseUpdateInfo
 import org.silicavm.app.model.ReturnMode
 import org.silicavm.app.model.StealthAuditReport
+import org.silicavm.app.model.StrongBoxProbeReport
 import org.silicavm.app.model.ThermalProfile
 import org.silicavm.app.model.UpdateUiState
 import org.silicavm.app.runtime.RuntimeBridge
 import org.silicavm.app.updater.GitHubUpdater
+import java.io.File
 import java.util.Locale
 
 private const val PREFS_NAME = "silicavm_prefs"
@@ -160,6 +163,7 @@ fun MainScreen() {
     var hostStatus by remember { mutableStateOf(HostStatus()) }
     var hostError by remember { mutableStateOf<String?>(null) }
     var stealthAudit by remember { mutableStateOf<StealthAuditReport?>(null) }
+    var strongBoxProbe by remember { mutableStateOf<StrongBoxProbeReport?>(null) }
     var baseImages by remember { mutableStateOf<List<BaseImageInfo>>(emptyList()) }
     var instances by remember { mutableStateOf<List<ContainerInstance>>(emptyList()) }
     var selectedInstanceId by remember { mutableStateOf("") }
@@ -175,6 +179,9 @@ fun MainScreen() {
     var resizeTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var identityTargetId by remember { mutableStateOf<String?>(null) }
     var identityError by remember { mutableStateOf<String?>(null) }
+    var attestationTargetId by remember { mutableStateOf<String?>(null) }
+    var attestationError by remember { mutableStateOf<String?>(null) }
+    var pendingKeyboxPath by remember { mutableStateOf<String?>(null) }
     var resetTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var deleteContainerTarget by remember { mutableStateOf<ContainerInstance?>(null) }
     var deleteImageTarget by remember { mutableStateOf<BaseImageInfo?>(null) }
@@ -193,6 +200,28 @@ fun MainScreen() {
     }
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
     var bannerDismissed by remember { mutableStateOf(false) }
+
+    val keyboxPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val tmp = File(context.cacheDir, "import-keybox-${System.currentTimeMillis()}.xml")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (tmp.length() > 0L) {
+                    pendingKeyboxPath = tmp.absolutePath
+                    attestationError = null
+                } else {
+                    tmp.delete()
+                    attestationError = "Selected keybox.xml file is empty."
+                }
+            } catch (e: Exception) {
+                attestationError = e.message ?: "Failed to read selected keybox.xml"
+            }
+        }
+    }
 
     val firmwarePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -396,6 +425,11 @@ fun MainScreen() {
                         identityError = null
                         identityTargetId = it.id
                     },
+                    onAttestationClick = {
+                        attestationError = null
+                        pendingKeyboxPath = null
+                        attestationTargetId = it.id
+                    },
                     onResetClick = { resetTarget = it },
                     onDeleteClick = { deleteContainerTarget = it },
                     onSmokeTest = {
@@ -463,6 +497,20 @@ fun MainScreen() {
                     hostStatus = hostStatus,
                     hostError = hostError,
                     stealthAudit = stealthAudit,
+                    strongBoxProbe = strongBoxProbe,
+                    onRunStrongBoxProbe = {
+                        scope.launch {
+                            isBusy = true
+                            val (report, err) = bridge.probeHostStrongBox()
+                            strongBoxProbe = report
+                            lastConsoleOutput = if (report != null) {
+                                "Host StrongBox probe: ok=${report.ok}, StrongBox=${report.strongboxName} (${report.strongboxCerts} certs), TEE=${report.teeName} (${report.teeCerts} certs)"
+                            } else {
+                                err ?: "Host StrongBox probe failed"
+                            }
+                            isBusy = false
+                        }
+                    },
                     onRunStealthAudit = {
                         scope.launch {
                             isBusy = true
@@ -584,6 +632,83 @@ fun MainScreen() {
                         identityTargetId = null
                     } else {
                         identityError = res.stderr.ifBlank { res.stdout }
+                    }
+                    refreshAll()
+                }
+            },
+        )
+    }
+
+    // Container Attestation / Play Integrity Dialog (Host StrongBox, Local Keybox, or Synthetic)
+    val attestationTarget = instances.find { it.id == attestationTargetId }
+    if (attestationTarget != null) {
+        ContainerAttestationDialog(
+            instance = attestationTarget,
+            pendingKeyboxPath = pendingKeyboxPath,
+            probeReport = strongBoxProbe,
+            errorMessage = attestationError,
+            busy = isBusy,
+            onDismiss = {
+                pendingKeyboxPath?.let { File(it).delete() }
+                pendingKeyboxPath = null
+                attestationTargetId = null
+                attestationError = null
+            },
+            onPickKeybox = { keyboxPicker.launch(arrayOf("text/xml", "application/xml", "*/*")) },
+            onProbeStrongBox = {
+                scope.launch {
+                    isBusy = true
+                    attestationError = null
+                    val (report, err) = bridge.probeHostStrongBox()
+                    strongBoxProbe = report
+                    if (err != null) {
+                        attestationError = err
+                    }
+                    isBusy = false
+                }
+            },
+            onClearKeybox = { mode ->
+                scope.launch {
+                    isBusy = true
+                    attestationError = null
+                    pendingKeyboxPath?.let { File(it).delete() }
+                    pendingKeyboxPath = null
+                    val res = bridge.setContainerAttestation(
+                        instanceId = attestationTarget.id,
+                        strongboxMode = mode,
+                        clearKeybox = true,
+                    )
+                    lastConsoleOutput = listOf(res.stdout, res.stderr)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    if (res.exitCode != 0) {
+                        attestationError = res.stderr.ifBlank { res.stdout }
+                    }
+                    refreshAll()
+                }
+            },
+            onSave = { mode ->
+                scope.launch {
+                    isBusy = true
+                    attestationError = null
+                    val kbPath = pendingKeyboxPath
+                    val res = try {
+                        bridge.setContainerAttestation(
+                            instanceId = attestationTarget.id,
+                            strongboxMode = mode,
+                            keyboxPath = if (mode == "emu-keybox") kbPath else null,
+                        )
+                    } finally {
+                        kbPath?.let { File(it).delete() }
+                        pendingKeyboxPath = null
+                    }
+                    lastConsoleOutput = listOf(res.stdout, res.stderr)
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n")
+                    if (res.exitCode == 0) {
+                        attestationTargetId = null
+                    } else {
+                        attestationError = res.stderr.ifBlank { res.stdout }
                     }
                     refreshAll()
                 }
@@ -715,7 +840,7 @@ private fun CreateContainerDialog(
     var chosenImageId by remember(images) { mutableStateOf(images.firstOrNull()?.id ?: "") }
     var name by remember { mutableStateOf("") }
     var storageGb by remember { mutableIntStateOf(64) }
-    var strongbox by remember { mutableStateOf("emu-keybox") }
+    var strongbox by remember { mutableStateOf("host-bridge") }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -773,12 +898,19 @@ private fun CreateContainerDialog(
                         text = stringResource(R.string.container_strongbox_label),
                         style = MaterialTheme.typography.labelLarge,
                     )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("emu-keybox", "host-bridge").forEach { sb ->
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "host-bridge" to R.string.attestation_mode_host_bridge,
+                            "emu-keybox" to R.string.attestation_mode_emu_keybox,
+                            "synthetic" to R.string.attestation_mode_synthetic,
+                        ).forEach { (sb, labelRes) ->
                             FilterChip(
                                 selected = strongbox == sb,
                                 onClick = { strongbox = sb },
-                                label = { Text(sb) },
+                                label = { Text(stringResource(labelRes)) },
                             )
                         }
                     }
@@ -791,6 +923,162 @@ private fun CreateContainerDialog(
                 enabled = images.isNotEmpty() && chosenImageId.isNotBlank(),
             ) {
                 Text(stringResource(R.string.action_create))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ContainerAttestationDialog(
+    instance: ContainerInstance,
+    pendingKeyboxPath: String?,
+    probeReport: StrongBoxProbeReport?,
+    errorMessage: String?,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onPickKeybox: () -> Unit,
+    onProbeStrongBox: () -> Unit,
+    onClearKeybox: (String) -> Unit,
+    onSave: (String) -> Unit,
+) {
+    var mode by remember(instance) {
+        mutableStateOf(
+            when (instance.strongboxMode) {
+                "host-bridge", "emu-keybox", "synthetic" -> instance.strongboxMode
+                else -> "host-bridge"
+            }
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.container_attestation_title)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.container_attestation_body),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        "host-bridge" to R.string.attestation_mode_host_bridge,
+                        "emu-keybox" to R.string.attestation_mode_emu_keybox,
+                        "synthetic" to R.string.attestation_mode_synthetic,
+                    ).forEach { (key, labelRes) ->
+                        FilterChip(
+                            selected = mode == key,
+                            onClick = { mode = key },
+                            label = { Text(stringResource(labelRes)) },
+                        )
+                    }
+                }
+
+                val descRes = when (mode) {
+                    "host-bridge" -> R.string.attestation_desc_host_bridge
+                    "emu-keybox" -> R.string.attestation_desc_emu_keybox
+                    else -> R.string.attestation_desc_synthetic
+                }
+                Text(
+                    text = stringResource(descRes),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                if (mode == "host-bridge") {
+                    FilledTonalButton(
+                        onClick = onProbeStrongBox,
+                        enabled = !busy,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_probe_strongbox))
+                    }
+                    if (probeReport != null) {
+                        Text(
+                            text = buildString {
+                                append(if (probeReport.ok) "PASS • " else "FAIL • ")
+                                if (probeReport.strongboxAvailable) {
+                                    append("StrongBox: ${probeReport.strongboxName} (${probeReport.strongboxCerts} certs)")
+                                }
+                                if (probeReport.teeAvailable) {
+                                    if (probeReport.strongboxAvailable) append("\n")
+                                    append("TEE: ${probeReport.teeName} (${probeReport.teeCerts} certs)")
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (probeReport.ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                } else if (mode == "emu-keybox") {
+                    val hasKb = !pendingKeyboxPath.isNullOrBlank() || instance.keyboxPath.isNotBlank()
+                    Text(
+                        text = if (!pendingKeyboxPath.isNullOrBlank()) {
+                            "Ready to import selected keybox.xml on Save"
+                        } else if (instance.keyboxPath.isNotBlank()) {
+                            stringResource(R.string.attestation_keybox_status_set)
+                        } else {
+                            stringResource(R.string.attestation_keybox_status_none)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (hasKb) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onPickKeybox,
+                            enabled = !busy && !instance.running,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_pick_keybox))
+                        }
+                        if (instance.keyboxPath.isNotBlank()) {
+                            OutlinedButton(
+                                onClick = { onClearKeybox(mode) },
+                                enabled = !busy && !instance.running,
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                Text(stringResource(R.string.action_clear_keybox))
+                            }
+                        }
+                    }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(mode) },
+                enabled = !busy && !instance.running,
+            ) {
+                Text(stringResource(R.string.action_save))
             }
         },
         dismissButton = {
@@ -1071,6 +1359,7 @@ private fun ContainersTab(
     onReturnModeChange: (ReturnMode) -> Unit,
     onResizeClick: (ContainerInstance) -> Unit,
     onIdentityClick: (ContainerInstance) -> Unit,
+    onAttestationClick: (ContainerInstance) -> Unit,
     onResetClick: (ContainerInstance) -> Unit,
     onDeleteClick: (ContainerInstance) -> Unit,
     onSmokeTest: () -> Unit,
@@ -1191,7 +1480,7 @@ private fun ContainersTab(
                             label = { Text(stringResource(R.string.container_oem_chip, inst.oem.uppercase())) },
                         )
                         AssistChip(
-                            onClick = {},
+                            onClick = { if (!inst.running) onAttestationClick(inst) },
                             label = { Text(stringResource(R.string.container_strongbox_chip, inst.strongboxMode)) },
                         )
                     }
@@ -1201,6 +1490,16 @@ private fun ContainersTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        OutlinedButton(
+                            onClick = { onAttestationClick(inst) },
+                            enabled = !inst.running,
+                            shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_attestation))
+                        }
                         OutlinedButton(
                             onClick = { onIdentityClick(inst) },
                             enabled = !inst.running,
@@ -1601,6 +1900,8 @@ private fun HostTab(
     hostStatus: HostStatus,
     hostError: String?,
     stealthAudit: StealthAuditReport?,
+    strongBoxProbe: StrongBoxProbeReport?,
+    onRunStrongBoxProbe: () -> Unit,
     onRunStealthAudit: () -> Unit,
     onLoadModules: () -> Unit,
     onInstallKsuHugepage: () -> Unit,
@@ -1727,6 +2028,49 @@ private fun HostTab(
                     shape = RoundedCornerShape(16.dp),
                 ) {
                     Text(stringResource(R.string.action_stealth_audit))
+                }
+            }
+        }
+
+        item {
+            TelemetryCard(title = stringResource(R.string.host_card_strongbox)) {
+                if (strongBoxProbe != null) {
+                    KeyValueRow(
+                        stringResource(R.string.stealth_row_overall),
+                        if (strongBoxProbe.ok) "PASS" else "FAIL",
+                    )
+                    KeyValueRow(
+                        stringResource(R.string.strongbox_row_strongbox),
+                        if (strongBoxProbe.strongboxAvailable) {
+                            "${strongBoxProbe.strongboxName} (${if (strongBoxProbe.strongboxAttestOk && strongBoxProbe.strongboxSignOk) "${strongBoxProbe.strongboxCerts} certs" else "ERR"})"
+                        } else {
+                            stringResource(R.string.state_missing)
+                        },
+                    )
+                    KeyValueRow(
+                        stringResource(R.string.strongbox_row_tee),
+                        if (strongBoxProbe.teeAvailable) {
+                            "${strongBoxProbe.teeName} (${if (strongBoxProbe.teeAttestOk && strongBoxProbe.teeSignOk) "${strongBoxProbe.teeCerts} certs" else "ERR"})"
+                        } else {
+                            stringResource(R.string.state_missing)
+                        },
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.strongbox_not_probed),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = onRunStrongBoxProbe,
+                    enabled = hostStatus.rootActive && hostStatus.ctlStaged,
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_probe_strongbox))
                 }
             }
         }

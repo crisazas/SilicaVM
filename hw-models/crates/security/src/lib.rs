@@ -13,6 +13,10 @@ pub mod strongbox;
 pub use identity::{parse_mac, validate_hex, validate_imei, validate_serial, IdentityOverrides, SyntheticIdentity};
 pub use keybox::{KeyboxAlgorithm, KeyboxEntry, ParsedKeybox};
 pub use strongbox::{
-    AttestationRequest, AttestationResponse, EmuKeyboxStrongBox, HostBridgeStrongBox,
-    RootOfTrust, StrongBoxProvider, VerifiedBootState,
+    encode_svsb_v2_response, AttestationRequest, AttestationResponse, EmuKeyboxStrongBox,
+    HostBridgeStrongBox, HostKeyGenRequest, HostKeyGenResponse, HostProbeInfo, HostSignRequest,
+    RootOfTrust, StrongBoxProvider, VerifiedBootState, HOST_STRONGBOX_MAGIC,
+    HOST_STRONGBOX_VERSION, HOST_STRONGBOX_VERSION_V2, SVSB_FLAG_HAS_CREATION_DATETIME,
+    SVSB_FLAG_NO_AUTH_REQUIRED, SVSB_OP_DELETE_KEY, SVSB_OP_GENERATE_ATTESTED_KEY, SVSB_OP_PROBE,
+    SVSB_OP_SIGN,
 };
