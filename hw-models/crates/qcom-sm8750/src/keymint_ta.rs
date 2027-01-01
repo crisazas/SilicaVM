@@ -788,7 +788,13 @@ impl Sm8750KeyMintTa {
         };
 
         if let Some(ref xml) = cfg.keybox_xml {
-            let _ = ta.load_keybox_xml(xml);
+            match ta.load_keybox_xml(xml) {
+                Ok(()) => eprintln!(
+                    "[keymint] loaded private keybox.xml (ec={}, rsa={})",
+                    ta.keybox_loaded_ec, ta.keybox_loaded_rsa
+                ),
+                Err(e) => eprintln!("[keymint] failed to load keybox.xml: {e}"),
+            }
         }
         ta
     }
@@ -1481,6 +1487,10 @@ impl Sm8750KeyMintTa {
         }
 
         // Priority 3: Loaded keybox.xml chain (or deterministic fallback TEE CA)
+        let is_keybox = match algorithm {
+            KM_ALGORITHM_RSA => self.keybox_loaded_rsa,
+            _ => self.keybox_loaded_ec,
+        };
         let ca = if algorithm == KM_ALGORITHM_RSA {
             self.ensure_rsa_ca()?
         } else {
@@ -1501,6 +1511,18 @@ impl Sm8750KeyMintTa {
         let mut chain = Vec::with_capacity(1 + ca.cert_chain_der.len());
         chain.push(leaf);
         chain.extend(ca.cert_chain_der);
+        eprintln!(
+            "[keymint] {} attested cert signed (alg={}, certs={}, os_ver={}, os_pl={}, vendor_pl={}, boot_pl={}, locked={}, vb_state={})",
+            if is_keybox { "emu-keybox" } else { "fallback-ca" },
+            algorithm,
+            chain.len(),
+            self.os_version,
+            self.os_patchlevel,
+            self.vendor_patchlevel,
+            self.boot_patchlevel,
+            self.device_locked,
+            self.verified_boot_state
+        );
         Ok(chain)
     }
 
@@ -1598,18 +1620,42 @@ impl Sm8750KeyMintTa {
                         }
                     } else if *k == u64::from(KM_TAG_OS_PATCHLEVEL) {
                         if let CborVal::Uint(pl) = v {
-                            self.os_patchlevel = *pl as u32;
+                            let raw = *pl as u32;
+                            // KeyMint AuthorizationList [706] osPatchLevel MUST be 6-digit YYYYMM.
+                            // Some Qualcomm HALs pass 8-digit YYYYMMDD in CMD_KM_CONFIGURE.
+                            if raw > 999_999 {
+                                self.os_patchlevel = raw / 100;
+                                if self.boot_patchlevel == 20261105 {
+                                    self.boot_patchlevel = raw;
+                                }
+                            } else if raw > 0 {
+                                self.os_patchlevel = raw;
+                            }
                         }
                     } else if *k == u64::from(KM_TAG_VENDOR_PATCHLEVEL) {
                         if let CborVal::Uint(pl) = v {
-                            self.vendor_patchlevel = *pl as u32;
+                            let raw = *pl as u32;
+                            if raw > 0 && raw <= 999_999 {
+                                self.vendor_patchlevel = raw * 100 + 1;
+                            } else if raw > 0 {
+                                self.vendor_patchlevel = raw;
+                            }
                         }
                     } else if *k == u64::from(KM_TAG_BOOT_PATCHLEVEL) {
                         if let CborVal::Uint(pl) = v {
-                            self.boot_patchlevel = *pl as u32;
+                            let raw = *pl as u32;
+                            if raw > 0 && raw <= 999_999 {
+                                self.boot_patchlevel = raw * 100 + 1;
+                            } else if raw > 0 {
+                                self.boot_patchlevel = raw;
+                            }
                         }
                     }
                 }
+                eprintln!(
+                    "[keymint] configure: os_ver={} os_pl={} vendor_pl={} boot_pl={}",
+                    self.os_version, self.os_patchlevel, self.vendor_patchlevel, self.boot_patchlevel
+                );
                 Self::frame_cbor_rsp(0, &cbor_to_bytes(&CborVal::Map(vec![])))
             }
 

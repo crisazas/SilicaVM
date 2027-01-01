@@ -1961,6 +1961,16 @@ pub fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
     der_wrap(0x03, &body)
 }
 
+/// Canonical DER BIT STRING for a single-byte named bit list (e.g. X.509 KeyUsage),
+/// setting `unused_bits = byte.trailing_zeros()` per X.690 §11.2.2.
+pub fn der_named_bit_string_u8(byte: u8) -> Vec<u8> {
+    if byte == 0 {
+        return vec![0x03, 0x01, 0x00];
+    }
+    let unused = byte.trailing_zeros() as u8;
+    vec![0x03, 0x02, unused, byte]
+}
+
 pub fn der_oid(arcs: &[u32]) -> Vec<u8> {
     let mut body = Vec::new();
     if arcs.len() >= 2 {
@@ -2195,9 +2205,9 @@ pub fn build_x509_v3_cert(
         ext.extend_from_slice(&der_octet_string(&bc_val));
         exts.extend_from_slice(&der_wrap(0x30, &ext));
     }
-    // keyUsage (2.5.29.15), critical=true
+    // keyUsage (2.5.29.15), critical=true (canonical DER named BIT STRING)
     {
-        let ku_bits = der_bit_string(&[key_usage_byte]);
+        let ku_bits = der_named_bit_string_u8(key_usage_byte);
         let mut ext = der_oid(&[2, 5, 29, 15]);
         ext.extend_from_slice(&der_bool(true));
         ext.extend_from_slice(&der_octet_string(&ku_bits));
