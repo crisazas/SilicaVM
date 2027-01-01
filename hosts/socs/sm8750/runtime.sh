@@ -951,6 +951,7 @@ setup_host_tap_nat() {
   echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
   echo 0 > /proc/sys/net/ipv4/conf/"${tap_dev}"/rp_filter 2>/dev/null || true
   ip rule add pref 90 to 10.200.0.0/24 lookup main 2>/dev/null || true
+  ip rule add pref 94 from all lookup main 2>/dev/null || true
   ip rule add pref 95 iif "${tap_dev}" lookup main 2>/dev/null || true
   ip rule add pref 96 iif "${tap_dev}" lookup wlan0 2>/dev/null || true
   iptables -t nat -I POSTROUTING 1 -s 10.200.0.0/24 ! -o "${tap_dev}" -j MASQUERADE 2>/dev/null || true
@@ -966,6 +967,7 @@ teardown_host_tap_nat() {
   iptables -t nat -D POSTROUTING -s 10.200.0.0/24 ! -o "${tap_dev}" -j MASQUERADE 2>/dev/null || true
   ip rule del pref 96 2>/dev/null || true
   ip rule del pref 95 2>/dev/null || true
+  ip rule del pref 94 2>/dev/null || true
   ip rule del pref 90 2>/dev/null || true
   ip link set dev "${tap_dev}" down 2>/dev/null || true
   ip tuntap del dev "${tap_dev}" mode tap 2>/dev/null || true
@@ -1283,9 +1285,11 @@ cmd_start() {
     trap '' HUP PIPE
     [ -w /sys/fs/cgroup/cgroup.procs ] && echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
     [ -w /acct/uid_0/tasks ] && echo $$ > /acct/uid_0/tasks 2>/dev/null || true
-    # Snapshot the host's currently connected Wi-Fi SSID BEFORE stopping One UI so we can
-    # keep host wlan0 associated with real Internet uplink while One UI WifiService is stopped.
-    local host_active_ssid=""
+    # Snapshot the host's currently connected Wi-Fi SSID and IPv4 lease BEFORE stopping One UI
+    # so we can keep host wlan0 associated with real Internet uplink while One UI WifiService is stopped.
+    local host_active_ssid="" host_wlan_cidr="" host_wlan_gw=""
+    host_wlan_cidr="$(ip -4 addr show dev wlan0 2>/dev/null | sed -n 's/.*inet \([0-9./]*\).*/\1/p' | head -n 1 || true)"
+    host_wlan_gw="$(ip route show table all dev wlan0 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1 || true)"
     if command -v cmd >/dev/null 2>&1; then
       host_active_ssid="$(cmd wifi status 2>/dev/null | sed -n 's/.*SSID: "\([^"]*\)".*/\1/p' | head -n 1 || true)"
     fi
@@ -1373,6 +1377,20 @@ cmd_start() {
         chmod 600 "${STAGE_DIR}/wpa_host.conf" 2>/dev/null || true
         /vendor/bin/hw/wpa_supplicant -i wlan0 -c "${STAGE_DIR}/wpa_host.conf" -D nl80211 -B >/dev/null 2>&1 || true
       fi
+      cat > "${STAGE_DIR}/udhcpc-hook.sh" <<'DHCP_EOF'
+#!/system/bin/sh
+case "$1" in
+  bound|renew)
+    [ -n "$ip" ] && ip addr replace "$ip/${mask:-24}" dev "$interface" 2>/dev/null || true
+    if [ -n "$router" ]; then
+      gw="${router%% *}"
+      ip route replace default via "$gw" dev "$interface" onlink 2>/dev/null || true
+    fi
+    ip rule add pref 94 from all lookup main 2>/dev/null || true
+    ;;
+esac
+DHCP_EOF
+      chmod 0755 "${STAGE_DIR}/udhcpc-hook.sh" 2>/dev/null || true
       (
         sleep 1
         /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 enable_network 0 >/dev/null 2>&1 || true
@@ -1380,6 +1398,25 @@ cmd_start() {
         /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 scan >/dev/null 2>&1 || true
         sleep 2
         /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 reconnect >/dev/null 2>&1 || true
+        # Wait up to 20s for host wlan0 Layer-2 association, then ensure Layer-3 IPv4 + default route
+        local wtry=0
+        while [ "${wtry}" -lt 20 ]; do
+          if /vendor/bin/wpa_cli -p /data/vendor/wifi/wpa/sockets -i wlan0 status 2>/dev/null | grep -q "^wpa_state=COMPLETED"; then
+            break
+          fi
+          sleep 1
+          wtry=$((wtry + 1))
+        done
+        if ! ip route show table main 2>/dev/null | grep -q "^default "; then
+          if [ -x /data/adb/ksu/bin/busybox ]; then
+            /data/adb/ksu/bin/busybox udhcpc -i wlan0 -q -n -f -t 6 -s "${STAGE_DIR}/udhcpc-hook.sh" >/dev/null 2>&1 || true
+          fi
+          if ! ip route show table main 2>/dev/null | grep -q "^default " && [ -n "${host_wlan_cidr}" ] && [ -n "${host_wlan_gw}" ]; then
+            ip addr replace "${host_wlan_cidr}" dev wlan0 2>/dev/null || true
+            ip route replace default via "${host_wlan_gw}" dev wlan0 onlink 2>/dev/null || true
+            ip rule add pref 94 from all lookup main 2>/dev/null || true
+          fi
+        fi
       ) &
     fi
     export SILICAVM_DISPLAY_PRESENT="${SILICAVM_DISPLAY_PRESENT:-1}"
