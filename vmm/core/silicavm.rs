@@ -2415,7 +2415,7 @@ struct AdrenoGpuAdapter {
     mirror_sync: GpuMirrorSyncState,
     trace_budget: u32,
     gpu_exec_log_budget: u32,
-    gpu_err_log_budget: u32,
+    gpu_err_count: u64,
 }
 
 impl AdrenoGpuAdapter {
@@ -2436,7 +2436,7 @@ impl AdrenoGpuAdapter {
             mirror_sync: GpuMirrorSyncState::default(),
             trace_budget: 16,
             gpu_exec_log_budget: 8,
-            gpu_err_log_budget: 16,
+            gpu_err_count: 0,
         }
     }
 
@@ -2494,10 +2494,12 @@ impl AdrenoGpuAdapter {
                 }
             };
             base::info!(
-                "[silicavm-gpu] created shared 1:1 Adreno830 host mirror (mode={}, arena={:#x}..{:#x}, flags={:#x}, coherent={}, first ttbr0={:#x} tsz={} spans={})",
+                "[silicavm-gpu] created shared 1:1 Adreno830 host mirror (mode={}, arena={:#x}..{:#x}, vbos={} ({} GiB), flags={:#x}, coherent={}, first ttbr0={:#x} tsz={} spans={})",
                 if m.is_zero_copy_vbo() { "zero-copy-vbo" } else { "shadow-arena" },
                 m.non_svm_base(),
                 m.non_svm_end(),
+                m.vbo_count(),
+                m.vbo_total_bytes() / (1024 * 1024 * 1024),
                 m.arena_flags(),
                 m.arena_coherent(),
                 pt_ttbr0,
@@ -2528,19 +2530,31 @@ impl AdrenoGpuAdapter {
         sync_st.wr_pages.clear();
 
         if vbo_mode {
+            // Hard safety barrier: never execute an IB when any guest non-SVM span (`>= non_svm_base`)
+            // exceeds the host sparse VBO window. Addresses above `non_svm_end` belong to host
+            // `import_useraddr` guest-RAM backing chunks; letting the physical GPU dereference them
+            // would DMA-corrupt guest kernel DRAM.
+            if let Some((bad_va, bad_sz)) = mirror.find_uncovered_non_svm_span(&spans) {
+                return Err(format!(
+                    "guest non-SVM span {bad_va:#x}..{:#x} outside host VBO ({non_svm_base:#x}..{non_svm_end:#x}, vbos={}); refusing submission to prevent DMA corruption",
+                    bad_va.saturating_add(bad_sz),
+                    mirror.vbo_count(),
+                ));
+            }
+
             // Zero-Copy Direct-DMA VBO path: bind changed guest SMMU VA->PA ranges directly
-            // into the 8 GiB host VBO backed by Gunyah-shared guest DRAM (0 CPU copies, 0 hashing).
+            // into the host sparse VBO(s) backed by Gunyah-shared guest DRAM (0 CPU copies, 0 hashing).
             let (rebound, vbo_missed) = mirror
                 .sync_vbo_spans(pt_ttbr0, &spans)
                 .map_err(|e| format!("sync_vbo_spans failed: {e}"))?;
             synced_in = rebound;
             missed += vbo_missed;
 
-            // Handle any rare SVM allocations outside `[non_svm_base, non_svm_end)`, pruning
-            // stale host KGSL shmem objects first so `KgslShmemUsage` remains bounded.
+            // Handle genuine SVM allocations strictly below `non_svm_base` (`< 0x40_0000_0000`),
+            // pruning stale host KGSL shmem objects first so `KgslShmemUsage` remains bounded.
             let active_svm_spans: Vec<(u64, u64)> = spans
                 .iter()
-                .filter(|&&(va, _, sz, _)| va < non_svm_base || va + sz > non_svm_end)
+                .filter(|&&(va, _, _, _)| va < non_svm_base)
                 .map(|&(va, _, sz, _)| (va, sz))
                 .collect();
             let (evicted_cnt, evicted_bytes) = mirror.begin_svm_submission(&active_svm_spans);
@@ -2555,7 +2569,7 @@ impl AdrenoGpuAdapter {
                 );
             }
             for &(va, pa, sz, wr) in &spans {
-                if va >= non_svm_base && va + sz <= non_svm_end {
+                if va >= non_svm_base {
                     continue;
                 }
                 mirror.ensure_svm_range(va, sz as usize);
@@ -2755,7 +2769,7 @@ impl AdrenoGpuAdapter {
         let mirror_sync = &mut self.mirror_sync;
         let mem_exec = &self.mem;
         let exec_log_budget = &mut self.gpu_exec_log_budget;
-        let err_log_budget = &mut self.gpu_err_log_budget;
+        let err_count = &mut self.gpu_err_count;
         let retires = self.inner.process_context_queues(
             move |iova| {
                 let pa = SmmuSharedState::walk_ttbr0(ctx_qr.ttbr0, ctx_qr.tcr, iova, &|p| {
@@ -2807,7 +2821,7 @@ impl AdrenoGpuAdapter {
                             if *exec_log_budget > 0 {
                                 *exec_log_budget -= 1;
                             }
-                            let (svm_cnt, svm_mb, chunks, ctxs) = host_mirror
+                            let (svm_cnt, svm_mb, chunks, ctxs, vbo_ent, vbo_mb) = host_mirror
                                 .as_ref()
                                 .map(|m| {
                                     (
@@ -2815,11 +2829,13 @@ impl AdrenoGpuAdapter {
                                         m.svm_total_bytes() / (1024 * 1024),
                                         m.imported_ram_chunks(),
                                         m.guest_ctx_count(),
+                                        m.bound_vbo_entries(),
+                                        m.bound_vbo_bytes() / (1024 * 1024),
                                     )
                                 })
-                                .unwrap_or((0, 0, 0, 0));
+                                .unwrap_or((0, 0, 0, 0, 0, 0));
                             base::info!(
-                                "[silicavm-gpu] EXEC OK #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
+                                "[silicavm-gpu] EXEC OK #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} host_ts={} ibs={} ib0={:#x} bytes={} in={} out={} miss={} t={}us/{}us/{}us va={:#x}..{:#x} svm={}/{}MB vbo={}/{}MB chunks={} ctxs={} head=[{:#x},{:#x},{:#x},{:#x}]",
                                 mirror_sync.submit_count,
                                 pt_ttbr0,
                                 ctxt_id,
@@ -2839,6 +2855,8 @@ impl AdrenoGpuAdapter {
                                 max_va,
                                 svm_cnt,
                                 svm_mb,
+                                vbo_ent,
+                                vbo_mb,
                                 chunks,
                                 ctxs,
                                 head[0],
@@ -2849,10 +2867,11 @@ impl AdrenoGpuAdapter {
                         }
                     }
                     Err(e) => {
-                        if *err_log_budget > 0 {
-                            *err_log_budget -= 1;
+                        *err_count += 1;
+                        if *err_count <= 16 || *err_count % 100 == 0 {
                             base::warn!(
-                                "[silicavm-gpu] EXEC ERR ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
+                                "[silicavm-gpu] EXEC ERR #{} ttbr0={:#x} ctxt={} flags={:#x} guest_ts={} ib0={:#x} bytes={}: {}",
+                                *err_count,
                                 pt_ttbr0,
                                 ctxt_id,
                                 ctx_flags,
