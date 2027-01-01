@@ -1022,8 +1022,8 @@ fn cmd_button_sentinel(args: &[String]) -> io::Result<()> {
                     std::process::exit(2);
                 }
             }
-            println!("[SENTINEL] VM pid {vm_pid} exited -> triggering One UI return.");
-            return Ok(());
+            println!("[SENTINEL] VM pid {vm_pid} exited on its own.");
+            std::process::exit(3);
         }
 
         if let Some(t0) = chord_start {

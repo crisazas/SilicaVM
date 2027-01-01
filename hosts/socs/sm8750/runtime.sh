@@ -1281,8 +1281,8 @@ cmd_start() {
     # Ignore HUP/PIPE and migrate out of any Android app cgroup because stopping
     # One UI / zygote terminates the launching SilicaVM app and its cgroup.
     trap '' HUP PIPE
-    echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
-    echo $$ > /acct/uid_0/tasks 2>/dev/null || true
+    [ -w /sys/fs/cgroup/cgroup.procs ] && echo $$ > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+    [ -w /acct/uid_0/tasks ] && echo $$ > /acct/uid_0/tasks 2>/dev/null || true
     # Snapshot the host's currently connected Wi-Fi SSID BEFORE stopping One UI so we can
     # keep host wlan0 associated with real Internet uplink while One UI WifiService is stopped.
     local host_active_ssid=""
@@ -1575,21 +1575,56 @@ cmd_start() {
     ' _ "${log_file}" "${logcat_file}" </dev/null >/dev/null 2>&1 &
     echo "$!" > "${SPLITTER_PID_FILE}"
   fi
-  # Spawn detached hardware button sentinel (Vol+ + Vol- held 1.5s OR VM exit -> full One UI return)
+  # Spawn detached hardware button sentinel:
+  #   - Vol+ + Vol- held 1.5s (rc=0) -> always return to One UI
+  #   - skip-restore flag (rc=2)      -> silent stop (manual restart)
+  #   - VM exited on its own (rc=3)   -> if guest requested clean reboot (`vcpu requested reset`)
+  #                                      after >= 15s uptime (and < 3 consecutive resets), restart
+  #                                      the guest VM seamlessly in-place; otherwise return to One UI.
   if [ "${switch_mode}" = "full" ] && [ -x "${CTL_BIN}" ]; then
     if [ -f "${SUPERVISOR_PID_FILE}" ]; then
       kill -9 "$(cat "${SUPERVISOR_PID_FILE}" 2>/dev/null || true)" 2>/dev/null || true
       rm -f "${SUPERVISOR_PID_FILE}"
     fi
     local sup_log="${LOGS_DIR}/return-supervisor.log"
+    local vm_start_ts resets_count target_flag target_val
+    vm_start_ts="$(date +%s)"
+    resets_count="${SILICAVM_INPLACE_RESETS:-0}"
+    if [ -n "${instance_id}" ]; then
+      target_flag="--instance"
+      target_val="${instance_id}"
+    else
+      target_flag="--guest"
+      target_val="${guest_id}"
+    fi
     setsid sh -c '
       CTL="$1"; VM_PID="$2"; SKIP_FLAG="$3"; RT="$4"; RMODE="$5"; SUP_LOG="$6"
+      VMM_LOG="$7"; START_TS="$8"; RESETS="$9"; shift 9
+      TFLAG="$1"; TVAL="$2"; VCPUS="$3"; THERMAL="$4"
       "${CTL}" button-sentinel --pid "${VM_PID}" --hold-ms 1500 --skip-flag "${SKIP_FLAG}" >>"${SUP_LOG}" 2>&1
       rc=$?
       if [ "${rc}" -eq 0 ]; then
         sh "${RT}" stop --from-supervisor --restore-host --return-mode "${RMODE}" >>"${SUP_LOG}" 2>&1 || true
+      elif [ "${rc}" -eq 3 ]; then
+        now_ts="$(date +%s)"
+        uptime=$((now_ts - START_TS))
+        if [ "${uptime}" -ge 15 ] && [ "${RESETS}" -lt 3 ] && tail -n 30 "${VMM_LOG}" 2>/dev/null | grep -q "vcpu requested reset"; then
+          next_resets=$((RESETS + 1))
+          echo "[SUPERVISOR] Guest requested clean reboot (uptime=${uptime}s, reset #${next_resets}/3) -> restarting VM in-place..." >>"${SUP_LOG}" 2>&1
+          sh "${RT}" stop --from-supervisor >>"${SUP_LOG}" 2>&1 || true
+          sleep 1
+          SILICAVM_INPLACE_RESETS="${next_resets}" sh "${RT}" start "${TFLAG}" "${TVAL}" --cpus "${VCPUS}" --thermal "${THERMAL}" --mode full --return-mode "${RMODE}" >>"${SUP_LOG}" 2>&1 || {
+            echo "[SUPERVISOR] In-place restart failed -> returning to One UI." >>"${SUP_LOG}" 2>&1
+            sh "${RT}" stop --from-supervisor --restore-host --return-mode "${RMODE}" >>"${SUP_LOG}" 2>&1 || true
+          }
+        else
+          echo "[SUPERVISOR] VM exited (uptime=${uptime}s, resets=${RESETS}) -> returning to One UI." >>"${SUP_LOG}" 2>&1
+          sh "${RT}" stop --from-supervisor --restore-host --return-mode "${RMODE}" >>"${SUP_LOG}" 2>&1 || true
+        fi
       fi
     ' _ "${CTL_BIN}" "${vm_pid}" "${SKIP_RESTORE_FLAG}" "${STAGE_DIR}/runtime.sh" "${return_mode}" "${sup_log}" \
+        "${vmm_log_file}" "${vm_start_ts}" "${resets_count}" \
+        "${target_flag}" "${target_val}" "${vcpus}" "${thermal}" \
       </dev/null >/dev/null 2>&1 &
     echo "$!" > "${SUPERVISOR_PID_FILE}"
   fi
