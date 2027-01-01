@@ -460,6 +460,8 @@ impl HostKgslDevice {
             ptr: 0,
             obj_type: 0,
             id,
+            len: 0,
+            padding: 0,
         };
         do_ioctl(self.file.as_raw_fd(), IOCTL_KGSL_GPUOBJ_FREE, &mut req)
     }
@@ -653,8 +655,9 @@ impl HostKgslContextMirror {
     /// Maximum number of sparse VBOs chained if host KGSL caps a single VBO below 256 GiB.
     const MAX_CHUNKS_VBO: usize = 16;
     /// Preferred sparse VBO window sizes (256 GiB -> 2 GiB) at zero RAM cost.
-    const VBO_FALLBACK_SIZES: [u64; 10] = [
+    const VBO_FALLBACK_SIZES: [u64; 11] = [
         256 * 1024 * 1024 * 1024,
+        240 * 1024 * 1024 * 1024,
         224 * 1024 * 1024 * 1024,
         192 * 1024 * 1024 * 1024,
         128 * 1024 * 1024 * 1024,
@@ -742,29 +745,32 @@ impl HostKgslContextMirror {
             }));
         }
 
-        // If host KGSL capped the first single VBO below `TARGET_VBO_TOTAL_BYTES` (e.g. 16/32 GiB
-        // per-object cap), opportunistically chain additional sparse VBOs up to 256 GiB while
-        // preserving `ram_headroom` for `import_useraddr`.
-        while total_vbo_bytes < Self::TARGET_VBO_TOTAL_BYTES && vbos.len() < Self::MAX_CHUNKS_VBO {
-            let remaining = Self::TARGET_VBO_TOTAL_BYTES - total_vbo_bytes;
-            let mut added = false;
-            for &sz in &Self::VBO_FALLBACK_SIZES {
-                if sz > remaining {
-                    continue;
-                }
-                if let Ok(obj) = dev.alloc_vbo(sz) {
-                    if Self::has_non_svm_headroom(&dev, ram_headroom) {
-                        total_vbo_bytes = total_vbo_bytes.saturating_add(obj.size);
-                        vbos.push(obj);
-                        added = true;
-                        break;
-                    } else {
-                        let _ = dev.free_gpuobj_id(obj.id);
+        // If host KGSL capped the first single VBO below 128 GiB (e.g. 16/32 GiB per-object cap),
+        // opportunistically chain additional sparse VBOs up to 256 GiB while preserving
+        // `ram_headroom` for `import_useraddr`. When a single VBO already covers >= 128 GiB
+        // (e.g. 240–256 GiB), keep it as one contiguous gap-free VBO.
+        if total_vbo_bytes < 128 * 1024 * 1024 * 1024 {
+            while total_vbo_bytes < Self::TARGET_VBO_TOTAL_BYTES && vbos.len() < Self::MAX_CHUNKS_VBO {
+                let remaining = Self::TARGET_VBO_TOTAL_BYTES - total_vbo_bytes;
+                let mut added = false;
+                for &sz in &Self::VBO_FALLBACK_SIZES {
+                    if sz > remaining {
+                        continue;
+                    }
+                    if let Ok(obj) = dev.alloc_vbo(sz) {
+                        if Self::has_non_svm_headroom(&dev, ram_headroom) {
+                            total_vbo_bytes = total_vbo_bytes.saturating_add(obj.size);
+                            vbos.push(obj);
+                            added = true;
+                            break;
+                        } else {
+                            let _ = dev.free_gpuobj_id(obj.id);
+                        }
                     }
                 }
-            }
-            if !added {
-                break;
+                if !added {
+                    break;
+                }
             }
         }
         vbos.sort_by_key(|v| v.gpuaddr);

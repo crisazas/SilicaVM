@@ -119,7 +119,11 @@ pub struct KgslGpuobjFree {
     pub ptr: u64,
     pub obj_type: u32,
     pub id: u32,
+    pub len: u32,
+    pub padding: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<KgslGpuobjFree>() == 32);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
