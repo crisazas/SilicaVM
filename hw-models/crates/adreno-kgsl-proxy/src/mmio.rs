@@ -526,8 +526,10 @@ impl Adreno830MmioProxy {
             if qbase == 0 {
                 continue;
             }
-            let size_dw = read_gmu_u32(qbase + 0x04).unwrap_or(0);
-            if size_dw < 16 || size_dw > 65536 {
+            let Some(size_dw) = read_gmu_u32(qbase + 0x08) else {
+                continue;
+            };
+            if size_dw < 16 || size_dw > 4096 {
                 continue;
             }
             let mut ridx = read_gmu_u32(qbase + 0x14).unwrap_or(0);
@@ -616,12 +618,9 @@ impl Adreno830MmioProxy {
             return false;
         }
         let qtbl = u64::from(self.hfi_qtbl_gmuaddr);
-        let msg_data_base = u64::from(read_gmu_u32(qtbl + 0x5c).unwrap_or(0));
-        let msgq_size = read_gmu_u32(qtbl + 0x60).unwrap_or(0);
-        if msg_data_base == 0 || msgq_size < 16 || msgq_size > 16384 {
-            return false;
-        }
+        let msgq_size = read_gmu_u32(qtbl + 0x54).unwrap_or(0x400).max(16);
         let mut msg_widx = read_gmu_u32(qtbl + 0x74).unwrap_or(0);
+        let msg_data_base = qtbl + 0x1350;
 
         if cmd.msg_id == 130 {
             if cmd.sop_gpuaddr != 0 {

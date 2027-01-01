@@ -2668,7 +2668,7 @@ impl KgslWorkerClient {
             init_buf.extend_from_slice(&0u32.to_le_bytes());
         }
 
-        let mut worker = Self {
+        let worker = Self {
             slot,
             child,
             ipc_fd: parent_fd,
@@ -3623,8 +3623,8 @@ impl BusDevice for AdrenoGpuAdapter {
 
     fn write(&mut self, info: BusAccessInfo, data: &[u8]) {
         let val = read_le_value(data);
-        // Before halting/resetting the GMU (suspend/reset), drain any in-flight async GPU jobs.
-        if (info.offset & !3) == 0x1f820 * 4 && val != 0 {
+        // Before halting/resetting the GMU (`REG_GMU_CM3_SYSRESET = 0x1f800 * 4`), drain any in-flight async GPU jobs.
+        if (info.offset & !3) == 0x1f800 * 4 && val != 0 {
             self.sync_gpu_worker();
         }
         let (prev_hfi_irq, cur_hfi_irq, cur_kgsl_irq) = match self.inner.lock() {
